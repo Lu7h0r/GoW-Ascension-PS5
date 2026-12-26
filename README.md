@@ -131,8 +131,9 @@ pack is slower and stops more often.
    from the home screen.
 
 > [!NOTE]
-> Checked on 2026-12-26 from a clean copy of this repository: steps 2 and 3 run through, and the translated code
-> is the same as in the version measured above. Step 1 was not run again on a fresh machine as a whole.
+> Checked on 2026-12-26 from a clean copy of this repository: steps 2 and 3 run through, and the translated
+> code is the same as in the version measured above. `build-radv-gowa.sh` was run again too. Not checked:
+> step 1 as a whole on a fresh machine, and the title from that clean build on the console.
 
 **Optional, for speed**
 
