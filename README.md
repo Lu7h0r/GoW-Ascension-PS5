@@ -267,8 +267,6 @@ This port stands on the work of many people. Thank you to all of them.
 - [Sean Barrett](https://github.com/nothings) for the stb libraries, Sam Lantinga for SDL, Łukasz Dziedzic for the Lato font and Natanael Gama for Cinzel.
 - The **LLVM** project for the compiler.
 
-And everyone who plays, tests and reports problems, and who keeps PS5 homebrew going. Is a name missing or wrong? Please open an issue.
-
 PS5 port by **[iHaiDeeZ](https://github.com/iHaiDeeZ)**.
 
 ## License and disclaimer
