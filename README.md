@@ -256,6 +256,8 @@ This port stands on the work of many people. Thank you to all of them.
 - **WineHQ** for [vkd3d](https://gitlab.winehq.org/wine/vkd3d): Józef Kucia, Henri Verbeet, Conor McCarthy, Giovanni Mascellani, Francisco Casas and the
   rest of its authors.
 - **AMD GPUOpen** for FidelityFX Super Resolution.
+- **[Sword](https://github.com/Swordpdf)** for [FGNG](https://github.com/Swordpdf/ps5-fgng) (first called ps5-mvfg), which showed how well FSR 3 frame generation
+  runs on a PS5. Its design notes helped this port's own: AMD's shaders run directly in Vulkan, and two generated frames for 40 to 120.
 - **SMAA**: [Jorge Jimenez](https://github.com/iryoku), Jose I. Echevarria, Belen Masia, Fernando Navarro and Diego Gutierrez.
 
 **Knowledge, sound, video and text**
