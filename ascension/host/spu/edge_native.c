@@ -23,6 +23,8 @@ void edge_hook_name(int id, const char* name)
         s_count = id + 1;
 }
 
+int edge_hook_id(const char* name)   /* -1: no such hook (v01.06) */
+{ for (int i = 0; i < s_count; i++) if (s_names[i] && !strcmp(s_names[i], name)) return i; return -1; }
 static const char* hook_name(int id) { return (id >= 0 && id < s_count && s_names[id]) ? s_names[id] : "?"; }
 
 static int any_off(void)

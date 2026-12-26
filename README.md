@@ -45,8 +45,9 @@ out to be too slow for this game; the PS5 is not.
 - **Single player on a base PS5**, drawn at 2560 x 1440 by default. 1280 x 720 and 3840 x 2160 can be
   chosen in the quick menu.
 - **Most of the heavy PS3 work is native x86-64 code.** Whole EDGE geometry jobs, joint animation, fog
-  noise and audio jobs were rewritten or generated as native code. Each one is checked against the
-  translated original by the tests beside it (`ascension/host/spu/edge_gowa/tests`).
+  noise, the sea's waves, audio jobs and the job manager that starts them all were rewritten or generated as
+  native code. Each one is checked against the translated original by the tests beside it
+  (`ascension/host/spu/edge_gowa/tests`).
 - **The game's vertex programs that stream in during play are translated too**, 70 of them, so fights no
   longer fall back to the SPU interpreter.
 - **A quick menu over the game** for resolution, upscaling, frame-rate limit, picture and logs.
@@ -57,28 +58,29 @@ out to be too slow for this game; the PS5 is not.
 
 ## How fast it runs
 
-Measured on a base PS5 (firmware 13.60) with version 01.05, at 2560 x 1440, limited to 60 fps, with the
-profile-guided build and the whole game's shader pack. Each line is one scene, played for 36 to 45 seconds with
+Measured on a base PS5 (firmware 13.60) with version 01.06, at 2560 x 1440, limited to 60 fps, with the
+profile-guided build and the whole game's shader pack. Each line is one scene, played for about 40 seconds with
 random input. "Lowest" is the slowest 5 to 6 seconds.
 
-| Scene | Average | Lowest | Version 01.04 (average / lowest) |
+| Scene | Average | Lowest | Version 01.05 (average / lowest) |
 |---|---|---|---|
-| Chapter 10 | 56.7 fps | 48.8 fps | 54.2 / 44.4 |
-| Chapter 12 | 59.8 fps | 58.8 fps | 59.1 / 55.8 |
-| Chapter 17 | 60.0 fps | 59.9 fps | 59.4 / 55.7 |
-| Chapter 18 | 59.0 fps | 55.4 fps | 53.4 / 49.5 |
-| Chapter 20 | 56.8 fps | 54.6 fps | 52.5 / 47.2 |
-| Chapter 21 | 60.0 fps | 59.3 fps | 53.7 / 49.6 |
-| Chapter 27 | 60.0 fps | 59.8 fps | 58.2 / 54.4 |
-| Chapter 28 | 57.0 fps | 48.5 fps | 56.8 / 47.3 |
-| Chapter 30 | 57.4 fps | 53.3 fps | 58.2 / 51.3 |
-| Megaera fight | 59.6 fps | 57.8 fps | 54.4 / 36.9 |
-| Giant fight | 59.8 fps | 59.4 fps | 58.8 / 53.7 |
-| Arena | 59.9 fps | 59.6 fps | 59.4 / 55.3 |
+| Chapter 10 | 60.0 fps | 59.9 fps | 56.7 / 48.8 |
+| Chapter 12 | 60.0 fps | 59.9 fps | 59.8 / 58.8 |
+| Chapter 17 | 60.0 fps | 59.9 fps | 60.0 / 59.9 |
+| Chapter 18 | 59.2 fps | 53.9 fps | 59.0 / 55.4 |
+| Chapter 20 | 60.0 fps | 59.9 fps | 56.8 / 54.6 |
+| Chapter 21 | 59.7 fps | 59.1 fps | 60.0 / 59.3 |
+| Chapter 27 | 59.9 fps | 59.5 fps | 60.0 / 59.8 |
+| Chapter 28 | 58.5 fps | 49.6 fps | 57.0 / 48.5 |
+| Chapter 30 | 59.4 fps | 58.3 fps | 57.4 / 53.3 |
+| Megaera fight | 59.9 fps | 59.5 fps | 59.6 / 57.8 |
+| Giant fight | 60.0 fps | 59.9 fps | 59.8 / 59.4 |
+| Arena | 60.0 fps | 59.9 fps | 59.9 / 59.6 |
 
-These are the slow ones: with version 01.02, 14 of the 24 chapter starts from 7 to 30 already held 60 fps. It is
-not a steady 60 everywhere, and a large view that appears for the first time can still stop the picture for about
-a tenth of a second. A build without the profile or without the shader pack is slower and stops more often.
+These are the slow ones: with version 01.02, 14 of the 24 chapter starts from 7 to 30 already held 60 fps. One run
+a scene, and the random input is not the same twice, so differences of a few tenths mean nothing. It is not a steady
+60 everywhere, and a large view that appears for the first time can still stop the picture for about a tenth of a
+second. A build without the profile or without the shader pack is slower and stops more often.
 
 ## Getting started
 
@@ -116,7 +118,7 @@ a tenth of a second. A build without the profile or without the shader pack is s
 3. Build the title folder, `out/ps5/PPSA98200`:
 
    ```bash
-   GOWA_VERSION=01.05 bash scripts/ps5/build-gowa-ps5.sh
+   GOWA_VERSION=01.06 bash scripts/ps5/build-gowa-ps5.sh
    ```
 
 4. Copy your disc's `PS3_GAME` folder to `game/PS3_GAME`, put the European `EBOOT.ELF`

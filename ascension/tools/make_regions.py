@@ -39,19 +39,38 @@ REGIONS = {   # header: (module, spu_region.py's arguments; @JT: the table of 99
         "--ext reg=3,4,126 --consts 17308-17560"),
     "w2_sort_gen.h": ("jobmod_23a470ab7f23_e2508", "57B0 w2srt --self 3,4,5,6 " + " ".join("--icall %s=3,4:4080" % a for a in W2.split())),
 }
+PM_FLOW = "--first 16D0 --window 2350=2360 --window 2DA0=r0 --window 2964=2968 --off 296C --hook 8000 --cases 2F1C=1BE8,1CC0,2340,2200,22A0,2300"
+FLOWS = {   # header: (raw SPU code in the executable: address, bytes, LS address; tools/spu_flow.py's arguments; tools/spu_region.py's)
+    "pm_irq_gen.h": (0x0077CA80, 0x3000, "A00", "--root irq=2390 --exit A90=0 " + PM_FLOW,
+        "10000 pmi --out 62 --consts 39E0-39F0 --lqa --own 8000"),
+    "pm_main_gen.h": (0x0077CA80, 0x3000, "A00", "--root loop=2CD0 --root back=3368:1570=2D18 --exit 3360=1 --exit 2DB0=3 " + PM_FLOW + " --quiet 1600 --quiet 15E0",
+        "10000,12890 pmm --out 3,4,5,48 --consts 39E0-39F0 --lqa --own 8000"),
+}
+def at(elf, addr, n):   # n bytes of a loaded segment (ELF64, big-endian)
+    off, = struct.unpack_from(">Q", elf, 0x20); size, num = struct.unpack_from(">HH", elf, 0x36)
+    for i in range(num):
+        t, _, o, va, _, fs = struct.unpack_from(">IIQQQQ", elf, off + i * size)
+        if t == 1 and va <= addr and addr + n <= va + fs: return elf[o + addr - va:o + addr - va + n]
+    sys.exit("make_regions: 0x%08X is in no segment" % addr)
 def main():
     av = [a for a in sys.argv[1:] if a != "--check"]; check = "--check" in sys.argv
     if not av: sys.exit(__doc__)
-    mods = modules(open(av[0], "rb").read()); want = av[1:] or list(REGIONS)
+    elf = open(av[0], "rb").read(); mods = modules(elf); want = av[1:] or list(REGIONS) + list(FLOWS)
     man = {m["name"]: m for m in json.load(open(os.path.join(ASC, "src", "spu", "jobmods_manifest.json")))}
     tmp = tempfile.mkdtemp(prefix="regions")
     def one(h):
-        mod, args = REGIONS[h]; m = man[mod]; sig = bytes.fromhex(m["sig"]); ls = bytearray(2048 + 0x40000)
-        hit = [full[:m["size"]] for _, b, full in mods if b[:16] == sig]
-        if not hit: return h, 1, "module %s is not in the executable" % mod
-        b = hit[0]; ls[2048 + m["base"]:2048 + m["base"] + len(b)] = b
-        st = os.path.join(tmp, h + ".bin"); open(st, "wb").write(ls)
-        jt = ",".join("%X" % ((struct.unpack_from(">I", ls, 2048 + 0x5AB4 + 4 * i)[0] + 0x5AB4) & 0x3FFFF) for i in range(99))
+        st = os.path.join(tmp, h + ".bin")
+        if h in FLOWS:
+            addr, n, base, flow, args = FLOWS[h]; jt = ""; im = st + ".img"; open(im, "wb").write(at(elf, addr, n))
+            r = subprocess.run([sys.executable, os.path.join(HERE, "spu_flow.py"), im, base, st] + flow.split(), capture_output=True); os.remove(im)
+            if r.returncode: return h, 1, r.stderr.decode(errors="replace")[-400:]
+        else:
+            mod, args = REGIONS[h]; m = man[mod]; sig = bytes.fromhex(m["sig"]); ls = bytearray(2048 + 0x40000)
+            hit = [full[:m["size"]] for _, b, full in mods if b[:16] == sig]
+            if not hit: return h, 1, "module %s is not in the executable" % mod
+            b = hit[0]; ls[2048 + m["base"]:2048 + m["base"] + len(b)] = b
+            open(st, "wb").write(ls)
+            jt = ",".join("%X" % ((struct.unpack_from(">I", ls, 2048 + 0x5AB4 + 4 * i)[0] + 0x5AB4) & 0x3FFFF) for i in range(99))
         a = [x.replace("@JT", jt).replace("''", "") for x in args.split()]
         r = subprocess.run([sys.executable, os.path.join(HERE, "spu_region.py"), st] + a, capture_output=True)
         os.remove(st)

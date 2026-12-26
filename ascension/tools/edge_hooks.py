@@ -46,6 +46,8 @@ SA = "jobmod_31107645db58_e16A80"   # SCREAM aux, the audio mixer (v00.34)
 SM = "jobmod_3a88c1cb87a9_e11A08"   # SCREAM mp3, the decoder (v00.34)
 BF = "jobmod_bf8bf67dc387_e6978"   # (v00.35: its 0x4048, boxes against five-plane records)
 NZ = "jobmod_0be5cb89a80c_e41E8"   # General6's noise job (v00.52: its noise body 0x4AB0)
+PM = "spu_wws_pm_at_0077CA80"      # the job manager (v01.06: the loop between jobs and its interrupt)
+WV = "jobmod_e2b4f0813802_e77C8"   # moved vertices: the sea (v01.06: its waves, 0xA7D8)
 MARK = "/* EDGE_NATIVE */"
 LOOPMARK = "/* LOOPREGS */"
 INC_AFTER = '#include "../../runtime/spu/spu_helpers.h"'
@@ -287,6 +289,11 @@ HOOKS = [
     # and the grid the tiles look into: a whole call of 0x5980 ----
     J("R12/5980", "edge_gowa/rj12_tiles.h", "rj12_cells_5980", "00005980", mod="jobmod_c7742cdceab6_e8F70", kind="entrada"),
     # RenJob12's culling (edge_gowa/rj12_cull.h; tests/run_rj12_cull.sh): the instances of a chunk against the view ----
+    J("PM/2CD0", "edge_gowa/pm_native.h", "pm_loop", "00002CD0", mod=PM, kind="entrada_vai", destinos=["00002DB0"]),
+    J("WV/A7D8", "edge_gowa/waves_e2b4f0813802.h", "wv_a7d8", "0000A388", mod=WV, kind="multi", pos="antes",
+      rotulo="loc_0000A7D8", destinos=["loc_0000AE38", "0000A7D8"]),
+    J("WV/A7D8e", "edge_gowa/waves_e2b4f0813802.h", "wv_a7d8", "0000A7D8", mod=WV, kind="entrada_vai",
+      destinos=["0000AE38", "0000A7D8"]),
     J("R12/A074", "edge_gowa/rj12_cull.h", "rj12_items_a074", "0000A074", mod="jobmod_c7742cdceab6_e8F70", kind="entrada_vai",
       destinos=["0000A19C"]),
     # what 0x6A80 does before and after its tile loop (R12/6F88) ----
@@ -393,7 +400,7 @@ def apply_module(lines, mod, hooks, check):
     for _, h in hooks:
         if h["cab"] not in cabs:
             cabs.append(h["cab"])
-    k = find(lines, 0, len(lines), lambda l: l.strip() == INC_AFTER, f"{mod}: the spu_helpers.h include")
+    k = find(lines, 0, len(lines), lambda l: l.strip() in (INC_AFTER, '#include "spu_helpers.h"'), f"{mod}: the spu_helpers.h include")
     add = [f'#include "edge_hook.h" {MARK}']
     add += [f'#include "{c if "/" in c else "edge_otavix/" + c}" {MARK}' for c in cabs]
     add.append("__attribute__((constructor)) static void edge_hook_names_register(void) { " +

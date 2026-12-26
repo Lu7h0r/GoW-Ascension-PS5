@@ -543,6 +543,7 @@ int spu_irq_regs_maybe_restore(spu_context* ctx)
     return 0;
 }
 
+int (*volatile g_spu_irq_native)(spu_context* ctx, uint32_t target);   /* in spu_take_interrupt */
 typedef void (*(*spu_irq_vector_fn)(spu_context*))(spu_context*);
 spu_irq_vector_fn volatile g_spu_irq_vector_hook;   /* see the end of spu_take_interrupt */
 void (*spu_take_interrupt(spu_context* ctx,
@@ -600,6 +601,10 @@ void (*spu_take_interrupt(spu_context* ctx,
                     ctx->event_status, ctx->event_mask, w);
         return tf;
     }
+    /* v01.06: a title's native handler for the interrupt whole (God of War: Ascension, host/spu/pm_native.c): 1 when it has done
+     * the work, to where the iret would be. Nothing of the interrupted code has changed then, and it goes on. */
+    { int (*const h)(spu_context*, uint32_t) = g_spu_irq_native;
+      if (h && !g_spu_iojrn_ever && h(ctx, target & SPU_LS_MASK)) return tf; }
     ctx->srr0 = ctx->pc;             /* resume point for iret */
     ctx->int_enable = 0;
     /* A recorded or replayed SPU function run (spu_iojrn.h) notes it. */

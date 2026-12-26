@@ -1387,6 +1387,7 @@ class Emit:
                 if e is None: e = 'spu_xw(spu_xv(spu_rotqbyi(rgn_lq(ctx, ls, %s), %d)))' % (A, c)
                 s.line('%s = %s;' % (s.temp(('ex', w), 'uint32_t'), e))
             return
+        if op == 'rchcnt': s.assign(v, 'spu_rchcnt(ctx, %s)' % i.ch, 'S'); return
         if op == 'rdch':
             if i.ch == 'SPU_RdMachStat': e = '(uint32_t)(ctx->int_enable != 0)'
             else: e = 'spu_rdch%s(ctx, %s)._u32[0]' % ('_k' if i.ch in ('MFC_RdTagStat', 'MFC_RdAtomicStat') else '', i.ch)
