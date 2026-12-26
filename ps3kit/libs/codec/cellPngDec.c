@@ -25,6 +25,7 @@ extern uint8_t* vm_base;
  * e.g. the real CellPngDecSrc.fileName is a char* at +4, not an inline array).
  * The real SDK <cell/codec/pngdec.h> is the ABI source of truth. */
 #include "../../runtime/ppu/ppu_memory.h"
+#include "../../runtime/spu/tex_swatch.h"   /* tex_swatch_wrote: a write through a host pointer (LD_TEX_SWATCH) */
 
 /* Read a NUL-terminated guest string into a host buffer. */
 static void vm_read_str(u32 addr, char* dst, size_t cap)
@@ -496,6 +497,7 @@ s32 cellPngDecDecodeData(CellPngDecMainHandle mainHandle,
         for (u32 y = 0; y < (u32)h; y++)
             memcpy(vm_base + data_addr + (u64)y * dst_pitch,
                    pixels + (u64)y * row_bytes, row_bytes);
+        tex_swatch_wrote(data_addr, (u64)h * dst_pitch);
         stbi_image_free(pixels);
 
         printf("[cellPngDec]   decoded %ux%u -> guest 0x%08X (pitch %llu, row %u)\n",

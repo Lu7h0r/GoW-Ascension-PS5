@@ -134,6 +134,21 @@ static void trophy_save(TrophyContext* ctx)
     }
 }
 
+/* v01.03: the set's state for the host's own trophy list (g_np_trophy_state_hook) */
+static void trophy_state_out(const TrophyContext* ctx)
+{
+    char g[NP_TROPHY_DATA_MAX]; unsigned char h[NP_TROPHY_DATA_MAX]; unsigned long long t[NP_TROPHY_DATA_MAX];
+    const int n = np_trophy_data_count();
+    if (!g_np_trophy_state_hook || !ctx->has_data || n < 1 || n > NP_TROPHY_DATA_MAX) return;
+    for (int i = 0; i < n; i++) {
+        const np_trophy_def* d = np_trophy_data_get(i);
+        if (!d) return;   /* ids with a gap: not a set the host's list can hold */
+        g[i] = d->grade; h[i] = d->hidden != 0;
+        t[i] = !ctx->unlocked[i] ? 0 : ctx->unlock_time[i] ? ctx->unlock_time[i] : 1;
+    }
+    g_np_trophy_state_hook(n, g, h, t);
+}
+
 /* host/trophies: the platinum is the system's: given when every trophy that counts for it is unlocked.
  * Returns its id when it was given now, else -1. */
 static s32 trophy_platinum_check(TrophyContext* ctx)
@@ -396,6 +411,7 @@ s32 sceNpTrophyRegisterContext(SceNpTrophyContext context,
             for (int i = 0; i < n; i++) have += c->unlocked[i] ? 1u : 0u;
             printf("[trophy] %u of %d unlocked (%s)\n", have, n, full);
             if (trophy_platinum_check(c) >= 0) trophy_save(c);   /* older saves that already had every other trophy */
+            trophy_state_out(c);
         }
     }
     np_trophy_unlock();
@@ -599,6 +615,7 @@ s32 sceNpTrophyUnlockTrophy(SceNpTrophyContext context,
 
     /* Save immediately */
     trophy_save(&s_contexts[context]);
+    trophy_state_out(&s_contexts[context]);
     np_trophy_unlock();
 
     if (platinumId)

@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <immintrin.h>
+#include "../edge_gowa/edge3_e3c4.h"   /* edge3: GOWA_E3C4_REG, the blocks in registers */
 
 #ifndef GOWA_EDGE_NATIVO_ON_DEF
 #define GOWA_EDGE_NATIVO_ON_DEF
@@ -59,6 +60,7 @@ static __attribute__((noinline)) int fn_0000DCC0_e3c4_nativo(spu_context* ctx)
         for (int b = 0; b < 16; b++) if (ls[t23 + 16u * (uint32_t)c + (uint32_t)b] >= 0x20u) return 0;
     }
     __m128i P = _mm_setzero_si128();
+    const int e3r = edge3_e3c4_on();   /* edge3 (GOWA_E3C4_REG) */
     for (uint32_t v = 0; v < n; v++) {
         const int cur = (int)(v & 1u);
         cw[cur] = e3c4_u16(ls + ctl + 2u * v);
@@ -70,6 +72,18 @@ static __attribute__((noinline)) int fn_0000DCC0_e3c4_nativo(spu_context* ctx)
         if (v == 0) continue;
         const int ant = cur ^ 1;
         uint32_t qo = desl[ant];
+        if (e3r) {   /* edge3: the same four shufb results, merged in registers */
+            __m128i R[4];
+            for (int j = 0; j < 4; j++) {
+                const uint32_t k = (cw[ant] >> (12 - 4 * j)) & 15u;
+                const __m128i N = _mm_loadu_si128((const __m128i*)(jan[ant] + qo));
+                P = _mm_blendv_epi8(_mm_shuffle_epi8(P, T[k]), _mm_shuffle_epi8(N, T[k]), _mm_slli_epi16(T[k], 3));
+                R[j] = P;
+                qo += adv[k];
+            }
+            e3c4r_bloco(ls + out + 48u * (v - 1u), R[0], R[1], R[2], R[3]);
+            continue;
+        }
         uint8_t tmp[64];
         for (int j = 0; j < 4; j++) {
             const uint32_t k = (cw[ant] >> (12 - 4 * j)) & 15u;

@@ -758,7 +758,7 @@ static int fsr3_fg_ui(ID3D12Resource* res)
         if (res) { s_fsr3.ui_fail = 1; printf("[fsr3] UI layer not taken by the swap chain (ffx %u): overlay drawn into the frame, generation rests under the panel\n", (unsigned)rc); }
         return 0;
     }
-    if (res && !s_fsr3.ui_reg) { static int logs; if (logs++ < 4) printf("[fsr3] UI layer on: the overlay is composed onto real and generated frames\n"); fflush(stdout); }
+    if (res && !s_fsr3.ui_reg) { static unsigned logs; if (logs++ < 4) printf("[fsr3] UI layer on: the overlay is composed onto real and generated frames\n"); fflush(stdout); }
     s_fsr3.ui_reg = res != NULL;
     return 1;
 }
@@ -992,7 +992,7 @@ static int fsr3_upscale(ID3D12GraphicsCommandList* l, ID3D12Resource* src, unsig
     D3D12_RESOURCE_DESC d; src->lpVtbl->GetDesc(src, &d);
     const uint32_t fmt = fsr3_ffx_format(d.Format);
     if (fmt == FFX_API_SURFACE_FORMAT_UNKNOWN) {
-        static int logs; if (logs++ < 2) printf("[fsr3] upscaling: colour format %d not handled\n", (int)d.Format);
+        static unsigned logs; if (logs++ < 2) printf("[fsr3] upscaling: colour format %d not handled\n", (int)d.Format);
         s_fsr3.win_up_skip++; return 0;
     }
     const int reset = fsr3_frame_camera() || !s_fsr3.up_prev_ok;

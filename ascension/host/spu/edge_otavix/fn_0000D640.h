@@ -18,7 +18,6 @@
  * Conferido pelo oráculo scripts_edge/spu_interp_c.py e pela conferência dos jobs. GOWA_EDGE_NATIVO=1. */
 #ifndef GOWA_FN_0000D640_H
 #define GOWA_FN_0000D640_H
-#include "../gowa_avx2_emu.h"   /* PS4 v00.22: GOWA_AVX2/GOWA_FMA, the AVX2/FMA intrinsics on the Jaguar */
 #include <stdlib.h>
 #include <string.h>
 #include <immintrin.h>
@@ -50,7 +49,7 @@ static inline __m512i d640_bswap32(__m512i v)
     return _mm512_shuffle_epi8(v, _mm512_set4_epi32(0x0C0D0E0F, 0x08090A0B, 0x04050607, 0x00010203));
 }
 static inline __m512i d640_ld(const uint8_t* ls, __m512i off) { return d640_bswap32(_mm512_i32gather_epi32(off, (const int*)ls, 1)); }
-#elif defined(SPU_SX_RZ) && defined(GOWA_AVX2) && defined(GOWA_FMA)
+#elif defined(SPU_SX_RZ) && defined(__AVX2__) && defined(__FMA__)
 #define D640_VETOR 1
 #define D640_L 8
 static inline __m256i d640_ld(const uint8_t* ls, __m256i off)
@@ -202,6 +201,10 @@ static void d640_grade_da_escala(spu_context* ctx)
     }
 }
 
+#if D640_VETOR
+#include "../edge_gowa/d640_fast.h" /* v00.99: GOWA_D640_PACK, GOWA_D640_CULL */
+#endif
+
 static __attribute__((noinline)) int fn_0000D640_laco_nativo(spu_context* ctx)
 {
     d640_grade_da_escala(ctx);
@@ -224,15 +227,19 @@ static __attribute__((noinline)) int fn_0000D640_laco_nativo(spu_context* ctx)
     if ((ib & 15u) || g[47]._u32[0] != 0 || g[34]._u32[0] != ng + 2u || ng > 2048u || ib + 24u * ng + 160u > SPU_LS_SIZE)
         return 0;
     /* a decisão de todos os grupos (bit 3 = 1o triângulo; 1 = sai; triângulos que faltam no último = 1) */
-    static SPU_THREAD_LOCAL uint8_t mascara[2048 + 4];
-    if (!d640_decide(ls, ib, pb, nt, ng, mascara, esc)) return 0;
+    uint8_t mascara[2048 + 8];   /* v00.99: on the stack (a thread-local is a call on the PS5) */
+    if (!d640f_cull(ls, ib, pb, nt, ng, mascara, esc)) return 0;
+    /* v00.99 (d640_fast.h): all groups but the last two or three; the loop below does the rest, from this pass. 0: all */
+    d640f_chk* chk;
+    uint32_t volta0 = d640f_begin(ctx, ls, ib, ng, mascara, &chk);
+    do {
     /* o caminho dos dados do original (mesma ordem; gb(r7) = a máscara do grupo da volta anterior) */
     u128 r2, r3 = g[3], r4, r5 = g[5], r8 = g[8], r9 = g[9], r10 = g[10], r11, r12 = g[12], r14, r18, r19, r20, r23,
          r25, r28, r30 = g[30], r31 = g[31], r32 = g[32], r33 = g[33], r34 = g[34], r41 = g[41], r46 = g[46],
          r47 = g[47], r48 = g[48], r51, r52, r54 = g[54], r64 = g[64], r72, r73, r75, r76, r77, r78, r82;
     const u128 r35 = g[35], r58 = g[58], r59 = g[59], r60 = g[60], r61 = g[61], r62 = g[62], r65 = g[65],
                r66 = g[66], r67 = g[67], r68 = g[68], r69 = g[69], r71 = g[71];
-    for (uint32_t volta = 0;; volta++) {
+    for (uint32_t volta = volta0;; volta++) {
         r51 = spu_or(r31, r5);
         r8 = spu_ls_read128(ctx, r61._u32[0] + r8._u32[0]);
         r75 = spu_shli(r51, 4);
@@ -293,6 +300,7 @@ static __attribute__((noinline)) int fn_0000D640_laco_nativo(spu_context* ctx)
     g[46] = r46; g[2] = r2; g[3] = r3; g[4] = r4; g[5] = r5; g[8] = r8; g[9] = r9; g[10] = r10; g[11] = r11;
     g[12] = r12; g[30] = r30; g[31] = r31; g[32] = r32; g[33] = r33; g[34] = r34; g[41] = r41; g[47] = r47;
     g[48] = r48; g[54] = r54; g[64] = r64; g[51] = r51; g[52] = r52; g[72] = r72; g[73] = r73; g[75] = r75;
+    } while (d640f_again(ctx, &chk, ng, &volta0));   /* check mode only: once more without it, and compared */
     return 1;
 #else
     (void)ctx;

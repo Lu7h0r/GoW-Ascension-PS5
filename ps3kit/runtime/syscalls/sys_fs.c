@@ -5,6 +5,7 @@
 #include "sys_fs.h"
 #include "../../libs/filesystem/edat.h"
 #include "../memory/vm.h"
+#include "../spu/tex_swatch.h"   /* tex_swatch_wrote: a write through a host pointer (LD_TEX_SWATCH) */
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -118,7 +119,7 @@ static void ps3_vfs_mod_overlay(char* path, size_t cap)
                 snprintf(alt + n, sizeof alt - n, "/%s", rel);
                 fs_normalize_sep(alt);
                 if (stat(alt, &st) == 0) {
-                    static int logged = 0;
+                    static unsigned logged = 0;
                     if (logged++ < 32) printf("[mods] %s -> %s\n", rel, alt);
                     snprintf(path, cap, "%s", alt);
                     return;
@@ -527,7 +528,9 @@ int64_t sys_fs_read(ppu_context* ctx)
     extern void ps4_vm_watch_io(uint32_t addr, uint64_t size, int begin);
     if (size) ps4_vm_watch_io(buf_addr, size, 1);
 #endif
+    tex_swatch_wrote(buf_addr, size);   /* LD_TEX_SWATCH: on both sides of the read */
     size_t nread = fread(buf, 1, (size_t)size, f->fp);
+    tex_swatch_wrote(buf_addr, size);
 #if defined(__ORBIS__)
     if (size) ps4_vm_watch_io(buf_addr, size, 0);
 #endif

@@ -19,9 +19,11 @@
  * psdevwiki; RPCS3 as a read-only fact oracle only.
  */
 
+#include "ps3emu/ps3_trace.h"
 #include "../../runtime/platform/host_thread_name.h"   /* ps3_host_thread_name */
 #include <math.h>
 #include "rsx_live_draw.h"
+#include "gcm_walk.h"   /* g_gcm_walk_line, W2_FRUN */
 #include "ps3emu/yz_runtime_config.h"
 #include "ps3emu/yz_frontier_trace.h"
 
@@ -74,8 +76,10 @@ volatile int g_occl_apply;   /* OCCL (Windows only) */
 int  rsx_live_draw_occl_get(u32 off, u32 rea, u32* val) { (void)off; (void)rea; (void)val; return -1; }
 void rsx_live_draw_occl_read(u32 ea) { (void)ea; }
 void rsx_live_draw_occl_pass_end(void) {}
+int rsx_live_draw_occl_poll(void) { return 0; }
 void rsx_live_draw_occl_freeze_dump(const char* why) { (void)why; }
 volatile int g_ld_split_want = -1;   /* LD_SPLIT (rsx_ld_split.h): the lab's switch; no recorder thread here */
+volatile int g_ld_split_present_want = -1;   /* LD_SPLIT_PRESENT (rsx_ld_present.h): so is this */
 /* The live path's A/B switches and hooks the GCM, SPURS and audio code read:
  * at the values the Windows build starts with, so those callers behave as
  * they do there with every A/B off. */
@@ -99,10 +103,16 @@ int  rsx_live_draw_w2_nop(u32 count, u32 last_arg) { (void)count; (void)last_arg
 volatile int g_w2_run, g_w2_run_act;   /* W2_RUN: never active here (the walker keeps its per-word loop) */
 u32  rsx_live_draw_method_run(u32 method, u32 step, u32 dea0, u32 count)
 { (void)method; (void)step; (void)dea0; (void)count; return 0; }
+volatile int g_w2_frun;   /* W2_FRUN (rsx_fifo_run.h): never on here */
+int  rsx_live_draw_fifo_run(const gcm_frun_ctx* c, u32 put, int budget) { (void)c; (void)put; return budget; }
+void rsx_live_draw_fifo_check(const gcm_frun_ctx* c, u32 put, int budget) { (void)c; (void)put; (void)budget; }
+void rsx_live_draw_fifo_check_end(const gcm_frun_ctx* c) { (void)c; }
 /* GOWA_EDGE_GPU (rsx_edge_light.h): no pass here, so the title never skips its lighting stage */
 volatile int g_ld_eg_want, g_ld_eg_ready, g_ld_eg_diag;
 volatile int g_ld_eg_bin_want, g_ld_eg_bin_ready;   /* v00.36 (GOWA_EDGE_GPU_BIN): never ready here */
+volatile int g_ld_eg_nt_want, g_ld_eg_nt_ready;     /* edge-gpu3 (GOWA_EDGE_GPU_NT): never ready here */
 int (*volatile g_ld_eg_lookup)(const unsigned char* v0, void* out, unsigned cap);
+volatile int g_ld_eg_skip, g_ld_vtx_run;            /* rsx_vtx_late.h, rsx_vtx_run.h: nothing to switch here */
 void rsx_eg_report(char* out, size_t size)
 { static const char m[] = "  renderer: no D3D12 in this build\n"; size_t i = 0; for (; size && m[i] && i + 1 < size; i++) out[i] = m[i]; if (size) out[i] = 0; }
 
@@ -186,7 +196,9 @@ static int ld_ps4_signal_event(void* event) { return SetEvent((HANDLE)event) ? 0
  * "rsx record": the walker records into proxy command lists, the recorder makes the calls in order. Off unless
  * LD_SPLIT=1; LD_SPLIT_CHECK=1 / LD_SPLIT_LOG=<file> check it. */
 #include "rsx_ld_split.h"
-#if defined(PS3RECOMP_VKD3D)
+#if defined(__PROSPERO__)
+#include "rsx_fsr3_ps5.h"   /* the PS5: FSR 3 frame generation in its swap chain, FSR 1 (rsx_fsr1_ps5.h) */
+#elif defined(PS3RECOMP_VKD3D)
 #include "rsx_fsr3_ps4.h"   /* no FSR 3 on the PS4: the same state, every entry point a no-op */
 #else
 #include "rsx_fsr3.h"   /* FSR3_FG: AMD FSR 3.1 frame generation (ar-fsr) */
@@ -200,6 +212,20 @@ static void ld_menu_after_present(void);
 static int s_ld_vibrance_v = -1;                  /* LD_VIBRANCE: -1 not read yet, 0..100 */
 static int s_ld_aniso_v = -1;                     /* PS3_ANISO / LD_ANISO: -1 not read yet, 0 (the game's) or 2..16 */
 static int s_ld_perf_on = -1, s_ld_perf_draw = 1; /* LD_PERF_OVERLAY: measured (and logged) / drawn */
+/* LD_PERF_LOG (quick menu, 2026-12-03; the in-game menu's "Performance log"): the [perf] / [flush] / [cap] lines every
+ * 5 s and the [fps] heartbeat. Unset (-1): as before, [perf] with the counter (LD_PERF_OVERLAY), [fps] always;
+ * 1: measured and logged even with the counter off; 0: neither line. */
+static int s_ld_perf_log = -2;                    /* -2 not read yet */
+static void ld_perf_init(void)
+{
+    if (s_ld_perf_log == -2) { const char* l = getenv("LD_PERF_LOG"); s_ld_perf_log = l && l[0] ? l[0] != '0' : -1; }
+    if (s_ld_perf_on < 0) {
+        const char* e = getenv("LD_PERF_OVERLAY");
+        const int ov = e && e[0] && e[0] != '0';
+        s_ld_perf_on = ov || s_ld_perf_log == 1;
+        if (!ov) s_ld_perf_draw = 0;   /* measured for the log only */
+    }
+}
 static double s_ld_perf_native;                   /* the counter's target rate (LD_PERF_OVERLAY_FPS; 0: not set yet) */
 static volatile long s_ld_menu_shot_req;          /* LD_MENU_SCRIPT "shot": frame dumps asked for */
 static unsigned s_ld_menu_shot_n;
@@ -211,6 +237,11 @@ int rsx_live_draw_request_shot(void)
     const char* dir = getenv("LD_FRAME_DUMP");
     if (!dir || !dir[0]) return -1;
     const int n = (int)(2000000u + s_ld_menu_shot_n);
+    /* 2026-12-19: a file of this number left by an earlier run (or an LD_MENU_SCRIPT shot, which counts on the same
+     * numbers) was sent at once instead of the new frame: gone before the frame is asked for */
+    char p[600];
+    snprintf(p, sizeof p, "%s/frame_%06d_window.ppm", dir, n); remove(p);
+    snprintf(p, sizeof p, "%s/frame_%06d.ppm", dir, n); remove(p);
     __atomic_store_n(&s_ld_menu_shot_req, 1, __ATOMIC_RELEASE);
     return n;
 }
@@ -234,7 +265,7 @@ extern volatile unsigned long long g_yz_auto_start_tick;
 /* Three, so a vsync Present rarely blocks the RSX thread (which also feeds
  * the SPU job pipeline its reports) waiting for a buffer to come free. */
 #define LD_SWAP_BUFFERS  3
-static int g_ld_vsync = 1, g_ld_tearing = 0;   /* PS3_VSYNC, set when the swap chain is made */
+int g_ld_vsync = 1; static int g_ld_tearing = 0;   /* PS3_VSYNC, set when the swap chain is made */
 volatile long long g_ld_present_us;            /* time spent inside Present, for the [flush] line */
 /* Frame pacing, for the [flush] line: the longest gap between two presents
  * and how many gaps exceeded 50 ms (a visible hitch) in the window. */
@@ -276,8 +307,40 @@ extern volatile unsigned long long g_ps3_last_fs_read_us;
 static void ld_pso_hold_load(int loading);   /* LD_PSO_LOAD_HOLD */
 extern double ps3_load_turbo_hz(void);
 extern volatile long long g_ld_draws_total;
+/* v00.90: the About line on the game's main menu. The game's front end -- the boot screens, the title
+ * and the main menu -- is everything before gameplay's first 2 s (120 frames) of 650+ draws a frame. Measured on the
+ * PS5 (v00.90 test boot, and every play log since v00.10): the main menu's 3D scene draws 350-480 a frame (hours of it
+ * idle at 470-481), the Game Profiles screen ~157, loading ~34; play 650-2800 (under 650 a few % of windows, cutscenes
+ * and moves between places). The About line (ld_credit_draw, mode 2) shows only there and not over a movie, and the
+ * quick menu opened there starts on its About page. Once play has begun it stays off for the run.
+ * v01.02: never during play. Quiet rooms draw no more than
+ * the menu does (the heavy hall 560 a frame, chapter 7's start 480), so the line stayed on there. The title now says itself
+ * when a game starts: g_ld_game_started, set where New Game or a save becomes a load request (gowa_start_shortcut). The
+ * count of draws stays as the second way. */
+volatile int g_ld_game_started;
+static int s_ld_front_end = 1, s_ld_in_movie;
+static void ld_front_end_update(int movie)
+{
+    static long long last;
+    static int run;
+    s_ld_in_movie = movie;
+    if (!s_ld_front_end) return;
+    if (g_ld_game_started) {
+        s_ld_front_end = 0;
+        fprintf(stderr, "[about] a game was started or loaded: the About line is off for this run\n");
+        return;
+    }
+    const long long d = g_ld_draws_total - last;
+    last = g_ld_draws_total;
+    run = !movie && d >= 650 ? run + 1 : 0;
+    if (run >= 120) {
+        s_ld_front_end = 0;
+        fprintf(stderr, "[about] gameplay began: the About line is off for this run\n");
+    }
+}
 static void ld_turbo_update(int movie)
 {
+    ld_front_end_update(movie);
     static int on = -1;
     if (on < 0) { const char* e = getenv("LD_TURBO_LOAD"); on = !(e && e[0] == '0'); }
     if (!on) return;
@@ -352,11 +415,14 @@ static void ld_pacing_note(IDXGISwapChain3* sc, int vsync, unsigned long long no
     win0 = now_us; sync0 = st.SyncRefreshCount; qpc0 = st.SyncQPCTime;
 }
 
+#include "rsx_ld_present.h"   /* LD_SPLIT_PRESENT: the Present on the recorder thread too */
 static HRESULT ld_present(IDXGISwapChain3* sc)
 {
     extern unsigned long long ps3_qpc_us(void);
     ldr_wait_last_submit();   /* LD_RECORDER=2: the frame's lists are on the queue first */
-    lrs_wait_queue();         /* LD_SPLIT: the frame's ExecuteCommandLists and Signal are made first */
+    const int pq = ld_pq_begin();   /* LD_SPLIT_PRESENT: 1 = this Present goes through the ring, behind them */
+    if (pq < 0) return s_pq.r_hr;   /* the last one failed on the recorder: reported now */
+    if (!pq) lrs_wait_queue();      /* LD_SPLIT: the frame's ExecuteCommandLists and Signal are made first */
     lrs_frame();              /* LD_SPLIT: LD_SPLIT_AB windows and the lab's switch (g_ld_split_want), between frames */
     lrs_tick();               /* LD_SPLIT: the [split] line every 5 s */
     { static u32 n_; if (s_lrs.logging) lrs_note(++n_); }   /* LD_SPLIT_LOG: a mark at every Present */
@@ -374,11 +440,17 @@ static HRESULT ld_present(IDXGISwapChain3* sc)
       last = t0; }
     const int vsync = g_ld_vsync && !g_ps3_load_turbo;   /* LD_TURBO_LOAD: never wait on the loading screen */
     { extern void cellGcm_pace_note_present(void); cellGcm_pace_note_present(); }   /* [pace] (cellGcmSys.c) */
+    if (pq && ld_pq_queue(sc, vsync, t0)) return S_OK;   /* LD_SPLIT_PRESENT: its result comes back as the recorder's */
+#if defined(__PROSPERO__)
+    ps5_upscaler_frame();   /* PS5: an upscaler choice from another thread (rsx_upscaler_request) */
+#endif
     if (s_fsr3.on || s_fsr3.scale_on) fsr3_fg_before_present(s_fsr3_game_frame && !g_ps3_load_turbo);   /* FSR3_FG / FSR3_SCALE */
+    const unsigned long long t_pq = ps3_qpc_us();
     const HRESULT hr = sc->lpVtbl->Present(sc, vsync ? 1 : 0,
                                            !vsync && g_ld_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
     ld_pacing_note(sc, vsync, t0);
     g_ld_present_us += (long long)(ps3_qpc_us() - t0);
+    ld_pq_direct(vsync, t_pq);
     return hr;
 }
 #define MAX_SURFACES     64
@@ -433,7 +505,11 @@ static HRESULT ld_present(IDXGISwapChain3* sc)
 /* The renderer's own full-screen passes (ld_pp_*): an LD_PP_* target's view
  * at SRV_PP_BASE + k (its RTV at LD_RTV_PP + k), a copy's source after them. */
 #define SRV_PP_BASE       (SRV_REMAP_BASE + MAX_SURFACES)
-#define SRV_CPU_HEAP_SLOTS (SRV_PP_BASE + 21)   /* LD_AO: + its target and depth view; + 1 the trophy popup (host/trophies) */
+/* LD_FX_BOX: the averaged copies the blurs read (ld_fx_box_srv). */
+#define LD_FXB_N          16
+#define SRV_FXBOX_BASE    (SRV_PP_BASE + 21)
+#define UAV_FXBOX_BASE    (SRV_FXBOX_BASE + LD_FXB_N)
+#define SRV_CPU_HEAP_SLOTS (UAV_FXBOX_BASE + LD_FXB_N)   /* LD_AO: + its target and depth view; + 1 the trophy popup (host/trophies) */
 #define LD_RTV_PP         (LD_SWAP_BUFFERS + MAX_SURFACES)
 #define LD_PP_FMTS        8
 enum { LD_PP_COLOR, LD_PP_EDGES, LD_PP_BLEND, LD_PP_OUT, LD_PP_MOVIE, LD_PP_SHARP, LD_PP_RESOLVE, LD_PP_AREA,
@@ -568,6 +644,8 @@ typedef struct {
     u32 tw_gen;                /* LD_TEX_WATCH: watch generation when its pages were armed just before its last
                                 * hash; 0 = its last hash had no arming before it (no skip on the watch) */
     u32 tw_strikes;            /* LD_TEX_WATCH: checks that found its pages written but its content the same */
+    u32 sw_ok, sw_sum, sw_frame;   /* LD_TEX_SWATCH: its last hash (made in sw_frame) is a baseline; its blocks'
+                                    * written counts then */
 } texcache_t;
 typedef struct {
     u32 location, offset, format, width, height, pitch;
@@ -692,6 +770,9 @@ static u32   g_ld_cur_fx_units;
  * target size ratio in x and y and the source surface's scale (0: the unit is
  * no downsample source); key material. */
 static float g_ld_cur_fx_ds[16][3];
+/* LD_FX_BOX: the units among g_ld_cur_fx_units whose taps read an averaged copy, and their gamma masks, 4 bits a unit. */
+static u32   g_ld_cur_fx_box;
+static u64   g_ld_cur_fx_gm;
 
 static int s_gp_probe;   /* GP_PULL: get_pso_full answers NULL instead of waiting for a pipeline being built */
 #define PSO_INDEX_BITS 16u   /* 65536 slots for at most MAX_PSOS (32768) */
@@ -795,6 +876,7 @@ typedef struct {
     ID3D12RootSignature*       depth_pack_rootsig;
     ID3D12PipelineState*       depth_pack_pso;
     ID3D12PipelineState*       half2_pso;     /* shares depth_pack_rootsig */
+    ID3D12PipelineState*       fxbox_pso;     /* LD_FX_BOX: the same */
     ID3D12RootSignature*       zeta_keep_rootsig;   /* LD_ZETA_KEEP */
     ID3D12PipelineState*       zeta_keep_pso;
     psocache_t                 psos[MAX_PSOS];
@@ -1514,10 +1596,27 @@ static void ld_present_measure_record(u32 guest_frame)
         ld_present_measure_dump();
 }
 
+/* LD_PRESENT_CSV (v00.85): the present-time samples to scratch\present_qpc_<pid>.csv at guest frame 2293 / exit.
+ * =1 on, =0 off; default off in the console builds (one file a run piled up in /data/GOWA/scratch: ~250 of them, read
+ * by nothing there), on elsewhere. */
+static int ld_present_csv_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("LD_PRESENT_CSV");
+#if defined(PS3RECOMP_VKD3D)
+        on = e && e[0] == '1';
+#else
+        on = !(e && e[0] == '0');
+#endif
+    }
+    return on;
+}
+
 static void ld_present_measure_dump(void)
 {
     if (g_ld_present_dumped || g_ld_present_total == 0 ||
-        g_ld_qpc_frequency <= 0)
+        g_ld_qpc_frequency <= 0 || !ld_present_csv_on())
         return;
     g_ld_present_dumped = 1;
 
@@ -2967,7 +3066,7 @@ static void uav_write_zdepth(u32 slot, ID3D12Resource* tex)
 static int ld_rec_filter(void);
 /* LD_SRV_CACHE (default on; =0 off; with LD_STATE_FILTER, as the one-table reuse below): srv_table copies a draw's
  * 16 SRV descriptors into the next table of the shader-visible ring (vkd3d CopyDescriptors: 16 descriptor copies and
- * their Vulkan descriptor writes, ~0.5 us a draw at the user's save) unless the table just made has the same slots.
+ * their Vulkan descriptor writes, ~0.5 us a draw at the test save) unless the table just made has the same slots.
  * This keeps the tables made in the current ring part, by their slots, in a 1024-entry direct-mapped cache: a table
  * made since the last write to any CPU-side SRV (g_ld_srv_cpu_gen: every write bumps it) and in the current ring
  * part (g_ld_srv_ring_epoch: the part is only reset with it) holds exactly the descriptors a new copy would, and the
@@ -3328,6 +3427,13 @@ static void ld_wb_log(const char* what, const surface_t* s, int pair, const u8* 
             ld_wb_half((u32)now[1] | ((u32)now[2] << 8)), ld_wb_half((u32)now[3] | ((u32)now[0] << 8)));
 }
 
+#include "../../runtime/spu/tex_swatch.h"   /* tex_swatch_wrote: guest writes through host pointers (LD_TEX_SWATCH) */
+static void ld_guest_wrote(const u8* p, u64 n)   /* p: guest_ptr's; after the bytes are there */
+{
+    extern uint8_t* vm_base;
+    if (vm_base && p >= vm_base) tex_swatch_wrote((u32)(p - vm_base), n);
+}
+
 static void ld_wb_mark(u32 target)
 {
     if (target >= MAX_SURFACES || !ld_wb_enabled()) return;
@@ -3396,6 +3502,7 @@ static void ld_wb_store(const surface_t* s, ID3D12Resource* buf, int pair)
             u8* d = dst + (y * s->w + x) * 4u;
             d[0] = p[3]; d[1] = p[0]; d[2] = p[1]; d[3] = p[2];
         }
+    ld_guest_wrote(dst, (u64)s->w * s->h * 4u);
     ld_wb_log("store", s, pair, prev, dst);
     D3D12_RANGE wr = {0, 0};
     buf->lpVtbl->Unmap(buf, 0, &wr);
@@ -3510,6 +3617,7 @@ static void ld_wb_write(void)
                 u8* d = dst + (y * s->w + x) * 4u;
                 d[0] = p[3]; d[1] = p[0]; d[2] = p[1]; d[3] = p[2];
             }
+        ld_guest_wrote(dst, (u64)s->w * s->h * 4u);
         ld_wb_log("store", s, -1, prev, dst);
         D3D12_RANGE wr = {0, 0};
         s->wb->lpVtbl->Unmap(s->wb, 0, &wr);
@@ -3742,6 +3850,7 @@ static void ld_hs_report(unsigned hitch_n, unsigned long long from_us) { (void)h
 #endif
 
 static int s_ld_hitch_quiet;   /* LD_PSO_PRECOMPILE's progress screen: its 10 Hz presents are no game frames */
+static int s_ld_hitch_reprime; /* the in-game menu's "Hitch log" switched it back on: this frame only takes the counts */
 static void ld_hitch_frame(long long gap_us)
 {
     ld_vkp_window();   /* [vk-pipe] (LD_VKPIPE_LOG) */
@@ -3753,6 +3862,7 @@ static void ld_hitch_frame(long long gap_us)
     static unsigned long long w0[8], fw0, pr0, dr0, vk0[LD_VKP_N];
     static long long dqu0, dqn0;
     static int primed;
+    if (s_ld_hitch_reprime) { s_ld_hitch_reprime = 0; primed = 0; }   /* the sums since it was off are no frame's */
     unsigned long long w[8];
     for (int i = 0; i < 8; i++) w[i] = g_gcm_walk_cum_us[i];
     /* the walk pass this present is in: its walking so far (g_gcm_walk_cum_us gets it only at the pass's end) */
@@ -4233,9 +4343,167 @@ static int ld_rec_om_is(int have, UINT hn, const D3D12_CPU_DESCRIPTOR_HANDLE* h,
     for (UINT k = 0; k < n; k++) if (h[k].ptr != rtvs[k].ptr) return 0;
     return 1;
 }
+/* LD_GPU_PASS=1 (diagnostic, off by default): where the GPU's time goes. A timestamp each time the render targets change
+ * (and at each list's start and end); every 5 s the log gets the milliseconds a frame spent between them, by target.
+ * The stamps are written at the end of the pipe, so a pass counts from the previous one's last pixel to its own.
+ * LD_GPU_PASS=2: also at every pipeline change, by target and pipeline. */
+#define LD_GP_N 65536u
+#define LD_GP_KEYS 1024u
+typedef struct { u32 loc, off, fmt, dsv; u16 w, h; u8 sc, n, dw, dh; u64 pso; } ld_gp_key;
+static struct {
+    int on;                    /* -1 not tried */
+    ID3D12QueryHeap* heap; ID3D12Resource* rb; const u64* mapped; double us_per_tick;
+    u32 head, start, tail;     /* marks: written, the open list's first, read */
+    int open;
+    struct { u32 a, b; u64 fence; } seg[1024]; u32 seg_head, seg_tail;
+    ld_gp_key key[LD_GP_N]; u32 draws[LD_GP_N];
+    ld_gp_key cur;
+    ld_gp_key tk[LD_GP_KEYS]; double us[LD_GP_KEYS]; u32 cnt[LD_GP_KEYS], drw[LD_GP_KEYS]; u32 nk;
+    u32 last_frames; u64 lost;
+} s_gp = { -1 };
+static int ld_gp_on(void)
+{
+    if (s_gp.on >= 0) return s_gp.on;
+    if (!g.dev || !g.queue) return 0;
+    s_gp.on = 0;
+    const char* e = getenv("LD_GPU_PASS");
+    if (!e || (e[0] != '1' && e[0] != '2')) return 0;
+    UINT64 freq = 0;
+    if (FAILED(g.queue->lpVtbl->GetTimestampFrequency(g.queue, &freq)) || !freq) return 0;
+    D3D12_QUERY_HEAP_DESC qd; memset(&qd, 0, sizeof qd);
+    qd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qd.Count = LD_GP_N;
+    D3D12_HEAP_PROPERTIES hp; memset(&hp, 0, sizeof hp); hp.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC rd; memset(&rd, 0, sizeof rd);
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = LD_GP_N * 8ull; rd.Height = 1; rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1; rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    void* m = NULL;
+    if (FAILED(g.dev->lpVtbl->CreateQueryHeap(g.dev, &qd, &IID_ID3D12QueryHeap, (void**)&s_gp.heap)) ||
+        FAILED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                      NULL, &IID_ID3D12Resource, (void**)&s_gp.rb)) ||
+        FAILED(s_gp.rb->lpVtbl->Map(s_gp.rb, 0, NULL, &m)) || !m) return 0;
+    s_gp.mapped = (const u64*)m; s_gp.us_per_tick = 1e6 / (double)freq;
+    s_gp.on = e[0] - '0';
+    fprintf(stderr, "[gpu-pass] timing the GPU's passes (LD_GPU_PASS=%d)%c", s_gp.on, 10);
+    return s_gp.on;
+}
+static void ld_gp_mark(void)
+{
+    if (!s_gp.open) return;
+    if (s_gp.head - s_gp.tail >= LD_GP_N - 2u) { s_gp.lost++; return; }
+    const u32 i = s_gp.head % LD_GP_N;
+    s_gp.key[i] = s_gp.cur; s_gp.draws[i] = (u32)g_ld_draws_total;
+    g.list->lpVtbl->EndQuery(g.list, s_gp.heap, D3D12_QUERY_TYPE_TIMESTAMP, i);
+    s_gp.head++;
+}
+/* The targets change: what follows belongs to (rtvs, dsv). */
+static void ld_gp_targets(UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* r, const D3D12_CPU_DESCRIPTOR_HANDLE* d)
+{
+    if (ld_gp_on() <= 0) return;
+    ld_gp_key k; memset(&k, 0, sizeof k);
+    k.n = (u8)n; k.dsv = ~0u;
+    if (n && r) {
+        D3D12_CPU_DESCRIPTOR_HANDLE h0; g.rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(g.rtv_heap, &h0);
+        const size_t idx = (r[0].ptr - h0.ptr) / g.rtv_step;
+        if (r[0].ptr >= h0.ptr && idx < LD_SWAP_BUFFERS) { k.loc = 9u; k.off = (u32)idx; }
+        else if (r[0].ptr >= h0.ptr && idx - LD_SWAP_BUFFERS < MAX_SURFACES) {
+            const surface_t* sf = &g.surfaces[idx - LD_SWAP_BUFFERS];
+            k.loc = sf->location; k.off = sf->offset; k.w = (u16)sf->w; k.h = (u16)sf->h; k.fmt = (u32)sf->fmt; k.sc = (u8)ld_sc(sf);
+        } else { k.loc = 8u; k.off = (u32)(r[0].ptr >> 4); }
+    }
+    if (d) {
+        D3D12_CPU_DESCRIPTOR_HANDLE h0; g.dsv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(g.dsv_heap, &h0);
+        const size_t s = (d->ptr - h0.ptr) / g.dsv_step;
+        k.dsv = s < MAX_SURFACES ? g.zdepths[s].offset : 0xFFFFFFFEu;
+        if (!n && s < MAX_SURFACES) { k.w = (u16)g.zdepths[s].w; k.h = (u16)g.zdepths[s].h; k.sc = (u8)ld_zsc(&g.zdepths[s]); }
+    }
+    ld_gp_mark();
+    s_gp.cur = k;
+}
+/* Something other than a draw into the targets (a compute pass): kind 1..., a number for the log. */
+static void ld_gp_other(u32 kind)
+{
+    if (ld_gp_on() <= 0) return;
+    ld_gp_mark();
+    memset(&s_gp.cur, 0, sizeof s_gp.cur);
+    s_gp.cur.loc = 7u; s_gp.cur.off = kind; s_gp.cur.dsv = ~0u;
+}
+static void ld_gp_pso(u64 id)
+{
+    if (s_gp.on < 2 || s_gp.cur.pso == id) return;
+    ld_gp_mark();
+    s_gp.cur.pso = id;
+}
+static void ld_gp_begin(void)
+{
+    if (ld_gp_on() <= 0 || s_gp.open) return;
+    if (s_gp.seg_head - s_gp.seg_tail >= 1024u) return;
+    s_gp.start = s_gp.head; s_gp.open = 1;
+    ld_gp_mark();
+}
+static void ld_gp_end(u64 fence)
+{
+    if (s_gp.on <= 0 || !s_gp.open) return;
+    ld_gp_mark();
+    s_gp.open = 0;
+    u32 a = s_gp.start, b = s_gp.head;
+    if (b - a < 2u) return;
+    for (u32 at = a; at != b;) {
+        const u32 i = at % LD_GP_N; u32 c = b - at;
+        if (c > LD_GP_N - i) c = LD_GP_N - i;
+        g.list->lpVtbl->ResolveQueryData(g.list, s_gp.heap, D3D12_QUERY_TYPE_TIMESTAMP, i, c, s_gp.rb, (u64)i * 8u);
+        at += c;
+    }
+    const u32 q = s_gp.seg_head % 1024u;
+    s_gp.seg[q].a = a; s_gp.seg[q].b = b; s_gp.seg[q].fence = fence;
+    s_gp.seg_head++;
+}
+static void ld_gp_collect(void)
+{
+    if (s_gp.on <= 0) return;
+    const u64 done = g.fence->lpVtbl->GetCompletedValue(g.fence);
+    while (s_gp.seg_tail != s_gp.seg_head) {
+        const u32 q = s_gp.seg_tail % 1024u;
+        if (s_gp.seg[q].fence > done) break;
+        for (u32 at = s_gp.seg[q].a; at + 1u != s_gp.seg[q].b; at++) {
+            const u32 i = at % LD_GP_N, j = (at + 1u) % LD_GP_N;
+            const u64 t0 = s_gp.mapped[i], t1 = s_gp.mapped[j];
+            if (t1 <= t0 || t1 - t0 > (u64)(1e6 / s_gp.us_per_tick)) continue;
+            const ld_gp_key* k = &s_gp.key[j];   /* a mark closes what came before it */
+            u32 e = 0;
+            while (e < s_gp.nk && memcmp(&s_gp.tk[e], k, sizeof *k) != 0) e++;
+            if (e == s_gp.nk) { if (e == LD_GP_KEYS) { s_gp.lost++; continue; } s_gp.tk[e] = *k; s_gp.nk++; s_gp.us[e] = 0; s_gp.cnt[e] = s_gp.drw[e] = 0; }
+            s_gp.us[e] += (double)(t1 - t0) * s_gp.us_per_tick; s_gp.cnt[e]++; s_gp.drw[e] += s_gp.draws[j] - s_gp.draws[i];
+        }
+        s_gp.tail = s_gp.seg[q].b;
+        s_gp.seg_tail++;
+    }
+}
+static void ld_gp_report(void)
+{
+    if (s_gp.on <= 0) return;
+    ld_gp_collect();
+    const u32 fr = g_ld_frames - s_gp.last_frames; s_gp.last_frames = g_ld_frames;
+    if (!fr) return;
+    double tot = 0; for (u32 e = 0; e < s_gp.nk; e++) tot += s_gp.us[e];
+    fprintf(stderr, "[gpu-pass] %u frames, %.2f ms a frame in %u kinds of pass (lost %llu)%c", fr, tot / 1000.0 / fr, s_gp.nk,
+            (unsigned long long)s_gp.lost, 10);
+    for (int r = 0; r < 40; r++) {
+        u32 b = ~0u;
+        for (u32 e = 0; e < s_gp.nk; e++) if (s_gp.us[e] > 0 && (b == ~0u || s_gp.us[e] > s_gp.us[b])) b = e;
+        if (b == ~0u || s_gp.us[b] < tot * 0.004) break;
+        const ld_gp_key* k = &s_gp.tk[b];
+        fprintf(stderr, "[gpu-pass]  %6.3f ms  %5.1f passes %6.1f draws  %s%08X %ux%u x%u fmt %u n%u z %08X pso %016llX%c",
+                s_gp.us[b] / 1000.0 / fr, (double)s_gp.cnt[b] / fr, (double)s_gp.drw[b] / fr,
+                k->loc == 9u ? "swap " : k->loc == 8u ? "other " : k->loc == 7u ? "compute " : k->loc ? "main " : "vram ", k->off,
+                k->w, k->h, k->sc, k->fmt, k->n, k->dsv, (unsigned long long)k->pso, 10);
+        s_gp.us[b] = 0;
+    }
+    s_gp.nk = 0;
+}
 static void ld_rec_seen_om(UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rtvs, BOOL single, const D3D12_CPU_DESCRIPTOR_HANDLE* dsv)
 {
     g_ld_rec.rec_sets++;
+    if (s_gp.on) ld_gp_targets(n, rtvs, dsv);   /* LD_GPU_PASS */
     if (g_ld_rec.held_rt) {   /* the first set after a view was written */
         if (!single && ld_rec_om_is(1, g_ld_rec.held_n, g_ld_rec.held, g_ld_rec.held_has_dsv, &g_ld_rec.held_dsv, n, rtvs, dsv))
             g_ld_rec.rt_stale_avoided++;   /* the same handles: comparing handles alone would have skipped it */
@@ -4372,7 +4640,7 @@ static int ld_split_check(void)
  * lists one after another, so they do not overlap. The parked lists LD_FLOOR_DEFER runs ahead of a flush's own list
  * are not counted (pipelines still being built). LD_GPU_TIME=2: this figure even where the system's counter works
  * (to compare the two). */
-#define LD_GT_PAIRS 256u
+#define LD_GT_PAIRS 2048u
 static struct {
     ID3D12QueryHeap* heap; ID3D12Resource* rb; const u64* mapped; double us_per_tick;
     int state;                 /* 0 not tried, 1 on, -1 off */
@@ -4420,6 +4688,7 @@ static int ld_gt_on(void)
 /* The open list's first timestamp: after each Reset. */
 static void ld_gt_begin(void)
 {
+    if (s_gp.on) ld_gp_begin();   /* LD_GPU_PASS */
     if (!ld_gt_on() || s_gt.open || s_gt.head - s_gt.tail >= LD_GT_PAIRS) return;   /* ring full: untimed */
     const u32 p = s_gt.head % LD_GT_PAIRS;
     s_gt.fence[p] = 0;
@@ -4429,6 +4698,7 @@ static void ld_gt_begin(void)
 /* Before the list's Close: its last timestamp and the pair's resolve; v = the value the flush will signal. */
 static void ld_gt_end(u64 v)
 {
+    if (s_gp.on) ld_gp_end(v);   /* LD_GPU_PASS */
     if (s_gt.state <= 0 || !s_gt.open) return;
     const u32 p = s_gt.head % LD_GT_PAIRS;
     g.list->lpVtbl->EndQuery(g.list, s_gt.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2u * p + 1u);
@@ -5058,7 +5328,7 @@ static ID3D12Resource* ld_tex_placed(const D3D12_RESOURCE_DESC* rd0)
                 s_th_n++;
                 s_ths.heap_bytes += hsz;
                 got = ld_th_take(h, ai.SizeInBytes, ai.Alignment, &off);
-                static int logged;
+                static unsigned logged;
                 if (logged++ < 8)
                     fprintf(stderr, "[tex-heap] heap %u: %llu MB for placed textures%c", h,
                             (unsigned long long)(hsz >> 20), 10);
@@ -5516,7 +5786,7 @@ static u32 ld_dirty_sync_body(const u8* p, u32 span)
  * =1 also where it lacks AVX2, with the scalar form): texture_content_hash's mutation detector, three to four times
  * the throughput of the 4-lane FNV. That one is bound by its lanes' multiply chains (AVX2 has no 64-bit multiply:
  * three 32-bit multiplies a step, ~10 cycles per 32 bytes on Zen 2, ~11 GB/s -- ~63 us for each of the ~44
- * textures checked a frame at the user's save, 1.5 us a draw); this one keeps sixteen 64-bit lanes over 128-byte
+ * textures checked a frame at the test save, 1.5 us a draw); this one keeps sixteen 64-bit lanes over 128-byte
  * stripes, each step s = x ^ (x >> 32), x = (s ^ w) * 0x9E3779B1, two 32-bit multiplies and no long chain, so it
  * runs at what memory gives. Every step is a bijection of the lane given the word (an odd multiplier, an
  * xorshift) and the fold is a bijection in each lane, so a change confined to one 8-byte word is always seen,
@@ -5565,13 +5835,16 @@ static u64 ld_th2_hash_scalar(const u8* src, u32 span)
                                             _mm256_slli_epi64(_mm256_mul_epu32(_mm256_srli_epi64(x_, 32), km), 32)); \
         (acc) = _mm256_xor_si256(m_, _mm256_srli_epi64(m_, 32));                                             \
     } while (0)
+extern int g_ld_prefetch;
 __attribute__((target("avx2"))) static u64 ld_th2_hash_avx2(const u8* src, u32 span)
 {
     const __m256i km = _mm256_set1_epi64x((long long)LD_TH2_M);
     __m256i a0 = _mm256_loadu_si256((const __m256i*)(ld_th2_seed + 0)), a1 = _mm256_loadu_si256((const __m256i*)(ld_th2_seed + 4));
     __m256i a2 = _mm256_loadu_si256((const __m256i*)(ld_th2_seed + 8)), a3 = _mm256_loadu_si256((const __m256i*)(ld_th2_seed + 12));
     u32 i = 0;
+    const u32 pf = g_ld_prefetch ? 1024u : 0u;   /* LD_PREFETCH (rsx_vertex_compact.c) */
     for (; i + 128 <= span; i += 128) {
+        _mm_prefetch((const char*)src + i + pf, _MM_HINT_T0); _mm_prefetch((const char*)src + i + pf + 64u, _MM_HINT_T0);
         const __m256i w0 = _mm256_loadu_si256((const __m256i*)(src + i));
         const __m256i w1 = _mm256_loadu_si256((const __m256i*)(src + i + 32));
         const __m256i w2 = _mm256_loadu_si256((const __m256i*)(src + i + 64));
@@ -5588,45 +5861,6 @@ __attribute__((target("avx2"))) static u64 ld_th2_hash_avx2(const u8* src, u32 s
     return ld_th2_finish(lane, src, i, span);
 }
 #undef LD_TH2_V_STEP
-/* The same in SSE2 (PS4 v00.22): lane k in register k / 2, half k % 2, as the scalar's lane k */
-#define LD_TH2_S_STEP(acc, w)                                                                                \
-    do {                                                                                                     \
-        const __m128i x_ = _mm_xor_si128((acc), (w));                                                        \
-        const __m128i m_ = _mm_add_epi64(_mm_mul_epu32(x_, km),                                              \
-                                         _mm_slli_epi64(_mm_mul_epu32(_mm_srli_epi64(x_, 32), km), 32));     \
-        (acc) = _mm_xor_si128(m_, _mm_srli_epi64(m_, 32));                                                   \
-    } while (0)
-static u64 ld_th2_hash_sse2(const u8* src, u32 span)
-{
-    const __m128i km = _mm_set1_epi64x((long long)LD_TH2_M);
-    __m128i a0 = _mm_loadu_si128((const __m128i*)(ld_th2_seed + 0)), a1 = _mm_loadu_si128((const __m128i*)(ld_th2_seed + 2));
-    __m128i a2 = _mm_loadu_si128((const __m128i*)(ld_th2_seed + 4)), a3 = _mm_loadu_si128((const __m128i*)(ld_th2_seed + 6));
-    __m128i a4 = _mm_loadu_si128((const __m128i*)(ld_th2_seed + 8)), a5 = _mm_loadu_si128((const __m128i*)(ld_th2_seed + 10));
-    __m128i a6 = _mm_loadu_si128((const __m128i*)(ld_th2_seed + 12)), a7 = _mm_loadu_si128((const __m128i*)(ld_th2_seed + 14));
-    u32 i = 0;
-    for (; i + 128 <= span; i += 128) {
-        const u8* p = src + i;
-        LD_TH2_S_STEP(a0, _mm_loadu_si128((const __m128i*)(p + 0)));
-        LD_TH2_S_STEP(a1, _mm_loadu_si128((const __m128i*)(p + 16)));
-        LD_TH2_S_STEP(a2, _mm_loadu_si128((const __m128i*)(p + 32)));
-        LD_TH2_S_STEP(a3, _mm_loadu_si128((const __m128i*)(p + 48)));
-        LD_TH2_S_STEP(a4, _mm_loadu_si128((const __m128i*)(p + 64)));
-        LD_TH2_S_STEP(a5, _mm_loadu_si128((const __m128i*)(p + 80)));
-        LD_TH2_S_STEP(a6, _mm_loadu_si128((const __m128i*)(p + 96)));
-        LD_TH2_S_STEP(a7, _mm_loadu_si128((const __m128i*)(p + 112)));
-    }
-    for (; i + 32 <= span; i += 32) {   /* lanes 0-3 */
-        LD_TH2_S_STEP(a0, _mm_loadu_si128((const __m128i*)(src + i)));
-        LD_TH2_S_STEP(a1, _mm_loadu_si128((const __m128i*)(src + i + 16)));
-    }
-    u64 lane[16];
-    _mm_storeu_si128((__m128i*)(lane + 0), a0); _mm_storeu_si128((__m128i*)(lane + 2), a1);
-    _mm_storeu_si128((__m128i*)(lane + 4), a2); _mm_storeu_si128((__m128i*)(lane + 6), a3);
-    _mm_storeu_si128((__m128i*)(lane + 8), a4); _mm_storeu_si128((__m128i*)(lane + 10), a5);
-    _mm_storeu_si128((__m128i*)(lane + 12), a6); _mm_storeu_si128((__m128i*)(lane + 14), a7);
-    return ld_th2_finish(lane, src, i, span);
-}
-#undef LD_TH2_S_STEP
 #endif
 static int s_ld_th2 = -1;   /* 0 off, 1 scalar, 2 AVX2 */
 static int ld_tex_hash2(void)
@@ -5638,16 +5872,9 @@ static int ld_tex_hash2(void)
 #else
         const int avx2 = 0;
 #endif
-        /* PS4 v00.22: on without AVX2 too, in SSE2 (the Jaguar: no 64-bit multiply chains, ~6x the old FNV's rate) */
-#if defined(__x86_64__) || defined(_M_X64)
-        const int on = e && *e ? *e != '0' : 1;
-        s_ld_th2 = on ? (avx2 ? 2 : 3) : 0;
-#else
-        const int on = e && *e ? *e != '0' : 0;
-        s_ld_th2 = on ? 1 : 0;
-#endif
-        fprintf(stderr, "[tex] LD_TEX_HASH2 %d (texture checks: %s)%c", on,
-                !on ? "the 4-lane FNV" : s_ld_th2 == 2 ? "16 lanes, AVX2" : s_ld_th2 == 3 ? "16 lanes, SSE2" : "16 lanes, scalar", 10);
+        const int on = e && *e ? *e != '0' : avx2;
+        s_ld_th2 = on ? (avx2 ? 2 : 1) : 0;
+        fprintf(stderr, "[tex] LD_TEX_HASH2 %d (texture checks: %s)%c", on, !on ? "the 4-lane FNV" : avx2 ? "16 lanes, AVX2" : "16 lanes, scalar", 10);
     }
     return s_ld_th2;
 }
@@ -5655,7 +5882,6 @@ static u64 ld_th2_hash(const u8* src, u32 span)
 {
 #if defined(__x86_64__) || defined(_M_X64)
     if (s_ld_th2 == 2) return ld_th2_hash_avx2(src, span);
-    if (s_ld_th2 == 3) return ld_th2_hash_sse2(src, span);
 #endif
     return ld_th2_hash_scalar(src, span);
 }
@@ -5697,6 +5923,7 @@ static int ld_tw_on(void)
     }
     return s_ld_tw;
 }
+#include "rsx_tex_swatch.h"   /* LD_TEX_SWATCH: the same skip from the stores' own line marks, without page faults */
 volatile long long g_ld_tex_audits, g_ld_tex_audit_changed;   /* LD_TEX_AUDIT rehashes; those that found new content */
 volatile long long g_ld_tex_verify_binds, g_ld_tex_verify_stale;   /* LD_TEX_VERIFY */
 volatile long long g_ld_tex_intraframe;   /* LD_TEX_INTRAFRAME rehashes forced within a frame */
@@ -6750,6 +6977,21 @@ static int ld_tex_dedup_on(void)
     if (on < 0) { const char* e = getenv("LD_TEX_DEDUP"); on = !(e && e[0] == '0'); }
     return on;
 }
+/* LD_TEX_MISS_CRC (default 1): on a host with no write watch no entry is ever offered for sharing (crc_valid is taken
+ * back right after the decode, see texture_srv_slot), so no new texture can find one, and the CRC of its bytes and the
+ * look into s_dd were for nothing: not made there. 0: made, as before; 2: made, and a match, which the above says
+ * cannot be, is counted ([tex-swatch]'s window prints [tex-miss-crc]). Hosts with a write watch are as they were. */
+volatile int g_ld_tex_miss_crc = -1;
+static long long s_miss_crc_no, s_miss_crc_made, s_miss_crc_match;
+static int ld_tex_miss_crc(void)   /* 1: make it */
+{
+    int m = g_ld_tex_miss_crc;
+    if (m < 0) { const char* e = getenv("LD_TEX_MISS_CRC"); g_ld_tex_miss_crc = m = e && (*e == '0' || *e == '2') ? *e - '0' : 1; }
+    if (ld_dirty_enabled()) return 1;
+    if (m == 1) { s_miss_crc_no++; return 0; }
+    s_miss_crc_made++;
+    return 1;
+}
 static int ld_tex_dedup_verify_on(void)
 {
     static int on = -1;
@@ -6928,6 +7170,13 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
             } else g_ld_tw_refused++;
         }
 #endif
+        /* LD_TEX_SWATCH (rsx_tex_swatch.h): the same static texture in RSX local memory, from the marks its writers'
+         * stores take off; sets last_hash_frame when nothing wrote it. */
+        u32 sw = 0, sw_sum = 0;
+        const int sw_mode = refresh_enabled && t->location == 0u && entry->tex && entry->last_hash_frame != g_ld_frames &&
+                            (!entry->dynamic_frame || g_ld_frames - entry->dynamic_frame > 60u) && s_ld_tw <= 0 &&
+                            !ld_dirty_enabled() ? ld_tsw_mode() : 0;
+        if (sw_mode > 0) sw = ld_tsw_check(entry, t, i, sw_mode, &sw_sum);
         int audit_only = 0;   /* the watch saw no write: only LD_TEX_AUDIT hashes it */
         if (refresh_enabled && entry->tex &&
             entry->last_hash_frame != g_ld_frames && entry->dirty_gen && ld_dirty_enabled()) {
@@ -6959,9 +7208,10 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
             const unsigned long long hh0 = ld_hitch_clock();   /* LD_HITCH_MS */
             const u64 hash = texture_content_hash(t, &readable);
             if (hh0) g_ld_ht.tex_hash_us += ld_hitch_clock() - hh0;
+            if (sw) sw = ld_tsw_hashed(entry, t, sw, sw_mode, readable, hash);   /* LD_TEX_SWATCH: as the marks said? */
             if (tw_armed) g_ld_tw_armed++;   /* LD_TEX_WATCH (its baseline is set at the end of this block) */
             if (tw_verify && readable && hash != entry->content_hash) {
-                static int said;
+                static unsigned said;
                 g_ld_tw_vbad++;
                 if (said++ < 16)
                     fprintf(stderr, "[tex-watch] VERIFY: frame %u: %u:0x%08X fmt 0x%02X %ux%u span %u changed with no write "
@@ -7018,7 +7268,7 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
             if (audit_only) {   /* [tex-audit]: did the audit find what the watch missed? */
                 g_ld_tex_audits++;
                 if (readable && hash != entry->content_hash) {
-                    static int logged;
+                    static unsigned logged;
                     g_ld_tex_audit_changed++;
                     if (logged++ < 24)
                         fprintf(stderr, "[tex-audit] frame %u: %u:0x%08X fmt 0x%02X %ux%u mips %u span %u changed with no write seen%c",
@@ -7060,6 +7310,10 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
             /* LD_TEX_WATCH: a later check may skip only if the pages were armed just before this hash and the entry
              * now holds what it read (not after a failed decode, nor for an unreadable span). */
             entry->tw_gen = tw_armed && readable && hash == entry->content_hash ? tw_gen_new : 0u;
+            /* LD_TEX_SWATCH: likewise, and only with the marks long in place (TSW_TRUST) */
+            entry->sw_ok = (sw & TSW_TRUST) != 0u && readable && hash == entry->content_hash;
+            entry->sw_sum = sw_sum;
+            entry->sw_frame = g_ld_frames;
         }
         /* LD_TEX_VERIFY=<n> (diagnostic, off): every n-th frame each bind
          * hashes the guest memory again and compares it with what the cache
@@ -7071,7 +7325,7 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
               const u64 h = texture_content_hash(t, &rd);
               g_ld_tex_verify_binds++;
               if (rd && h != entry->content_hash) {
-                  static int logged;
+                  static unsigned logged;
                   g_ld_tex_verify_stale++;
                   if (logged++ < 32)
                       fprintf(stderr, "[tex-verify] frame %u: %u:0x%08X fmt 0x%02X %ux%u mips %u stale (hashed frame %u, dirty gen %u)%c",
@@ -7185,7 +7439,7 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
             const u32 span = texture_source_span(t);
             (void)ld_dirty_sync(span ? guest_ptr(t->location, t->offset, span) : NULL, span);
             replacement.dirty_gen = s_dirty_gen;
-        }
+        } else ld_tsw_new(t);   /* LD_TEX_SWATCH */
         const unsigned long long hh0 = ld_hitch_clock();   /* LD_HITCH_MS */
         const unsigned long long lh0 = ps3_qpc_us();
         replacement.content_hash = texture_content_hash(t, &readable);
@@ -7212,7 +7466,7 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
           if (lds) g_lds_dupscan_us += ps3_qpc_us() - ds0; }
         /* LD_TEX_DEDUP: the CRC of the same bytes, and the cached texture with
          * this content and description if there is one. */
-        if (ld_tex_dedup_on() && readable && t->dimension == 2) {
+        if (ld_tex_dedup_on() && readable && t->dimension == 2 && ld_tex_miss_crc()) {   /* LD_TEX_MISS_CRC */
             const unsigned long long dh0 = ps3_qpc_us();
             const u32 span = texture_source_span(t);
             const u8* src = span ? guest_ptr(t->location, t->offset, span) : NULL;
@@ -7235,6 +7489,7 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
                                             t->location, t->offset, t->format & 0xFF, t->width, t->height, k - 1u, 10);
                             }
                         }
+                        if (!ld_dirty_enabled()) s_miss_crc_match++;   /* LD_TEX_MISS_CRC: cannot be */
                         if (ok) { o->tex->lpVtbl->AddRef(o->tex); dedup_tex = o->tex; }
                     }
                 }
@@ -7822,13 +8077,14 @@ static u32 ld_surface_remap_srv(u32 i, ID3D12Resource* res, const rsx_dsp_textur
  * packed depth or as colour depending on the pass order of the moment.
  * Writes are ordered by g_ld_write_seq. LD_ZREAD_RECENT=0: the zeta always. */
 static u32 g_ld_write_seq;
+#include "rsx_ld_surfkeys.h"   /* LD_SURF_KEYS, LD_SURF_PROBE_MEMO: the surfaces' addresses in one array */
 static int ld_color_written_after(u32 location, u32 offset, u32 depth_seq)
 {
     static int on = -1;
     if (on < 0) { const char* e = getenv("LD_ZREAD_RECENT"); on = !(e && e[0] == '0'); }
     if (!on) return 0;
-    for (u32 i = 0; i < g.n_surfaces; i++) {
-        const surface_t* s = &g.surfaces[i];
+    for (u64 sm = ld_surf_at(location, offset); sm; sm &= sm - 1u) {   /* LD_SURF_KEYS */
+        const surface_t* s = &g.surfaces[LD_SURF_BIT(sm)];
         if (s->tex && s->location == location && s->offset == offset && s->color_seq > depth_seq)
             return 1;
     }
@@ -8001,6 +8257,7 @@ static int ld_surface_grow(u32 i, u32 w, u32 h)
     retire_texture(s->tex);
     ld_surface_retire_aux(s);
     s->tex = tex; s->w = w; s->h = h; s->sc = (u8)nsc;
+    ld_surf_shape_moved();   /* LD_SURF_PROBE_MEMO */
 #if !defined(YZ_PERF_CLEAN)
     s->resource_serial = ++g_ld_surface_resource_serial;
 #endif
@@ -8087,6 +8344,7 @@ static u32 surface_get_alias(u32 location, u32 offset, u32 pitch, u32 want_w, u3
     s->tex = tex; s->sc = sc;
     s->location = location; s->offset = offset; s->w = want_w; s->h = want_h;
     s->fmt = want_fmt; s->pitch = ld_surf_alias_pitch(pitch); s->last_use = g_ld_frames;
+    ld_surf_key_set(slot, location, offset);   /* LD_SURF_KEYS */
 #if !defined(YZ_PERF_CLEAN)
     s->resource_serial = ++g_ld_surface_resource_serial;
 #endif
@@ -8212,6 +8470,7 @@ static u32 surface_get(u32 location, u32 offset, u32 pitch, u32 want_w, u32 want
         NULL, rtv_handle(LD_SWAP_BUFFERS + slot));
     srv_write(SRV_SURFACE_BASE + slot, s->tex);
     if (slot == g.n_surfaces) g.n_surfaces++;
+    ld_surf_key_set(slot, location, offset);   /* LD_SURF_KEYS */
     return slot;
 }
 
@@ -8352,6 +8611,7 @@ static int ld_surface_to_guest(u32 loc, u32 abs, u32 pitch, u32 w, u32 h)
             u8* o = dst + (size_t)y * pitch;
             for (u32 x = 0; x < w; x++, q += 4, o += 4) { o[0] = q[3]; o[1] = q[0]; o[2] = q[1]; o[3] = q[2]; }
         }
+        ld_guest_wrote(dst, (u64)pitch * (h - 1u) + w * 4u);
         D3D12_RANGE wr = {0, 0};
         rb->lpVtbl->Unmap(rb, 0, &wr);
         ok = 1;
@@ -8586,7 +8846,7 @@ static u32 current_surface(void)
  * the scale is a constant there, so only WHICH units scale is in the key. */
 /* LD_SURF_UNITS_1PASS (default on; =0 off): the same mask with one pass over the surface table for all the units
  * instead of one pass per unit. The table is 64 large entries, out of L1 by the time a draw asks; a draw sampling
- * 3-4 units read it 3-4 times (0.23 us a draw at the user's save). For each unit the pass looks at the same
+ * 3-4 units read it 3-4 times (0.23 us a draw at the test save). For each unit the pass looks at the same
  * surfaces in the same order and stops looking at the same one (the first of a size other than the texture's),
  * so "found" and the mask are the per-unit loop's. */
 static int s_ld_surf1 = -1;
@@ -8628,6 +8888,7 @@ static u32 ld_surf_scale_units(const rsx_dsp_texture* tex16, u32 units)
     rsx_dsp_get_surface(&g.rsx, &sf);
     const u32 cw = sf.clip_w ? sf.clip_w : g.width, ch = sf.clip_h ? sf.clip_h : g.height;
     const u32 n_rt = ld_rt_count(sf.color_target);
+    if (ld_surf_keys_mode()) return ld_surf_scale_units_keys(tex16, units, &sf, cw, ch, n_rt);   /* LD_SURF_KEYS */
     if (s_ld_surf1 < 0) { const char* e = getenv("LD_SURF_UNITS_1PASS"); s_ld_surf1 = !(e && e[0] == '0'); }
     if (s_ld_surf1) return ld_surf_scale_units_1pass(tex16, units, &sf, cw, ch, n_rt);
     u32 mask = 0;
@@ -8764,8 +9025,8 @@ static u32 ld_fx_units(const rsx_dsp_texture* tex16, u32 units)
         const rsx_dsp_texture* t = &tex16[u];
         if (!t->enabled || !t->width || !t->height || t->cubemap) continue;
         if (((t->filter >> 24) & 7u) != 2u) continue;          /* mag LINEAR */
-        for (u32 i = 0; i < g.n_surfaces; i++) {
-            const surface_t* s = &g.surfaces[i];
+        for (u64 sm = ld_surf_at(t->location, t->offset); sm; sm &= sm - 1u) {   /* LD_SURF_KEYS */
+            const surface_t* s = &g.surfaces[LD_SURF_BIT(sm)];
             if (!s->tex || s->location != t->location || s->offset != t->offset) continue;
             if (s->w != t->width || s->h != t->height) break;  /* a view of other size */
             if (ld_sc(s) > 1u) {
@@ -8783,6 +9044,67 @@ static u32 ld_fx_units(const rsx_dsp_texture* tex16, u32 units)
     }
     return mask;
 }
+/* LD_FX_BOX (default on; =0: as before): the blurs' boxes of host texels, averaged once.
+ *
+ * ld_fxb read a box of (scale + 1)^2 host texels at every tap of a blur, each one decoded from sRGB, and encoded the
+ * mean again for the program to decode: at 3x (4K) the glow chain's 25-tap program did 400 reads and ~1,300 pow()s a
+ * pixel. In God of War: Ascension that was half of the GPU's frame (11.8 of 22.7 ms in the third area, for a dozen
+ * draws). The box a tap wants, w texels wide at any place, is the blend of the two whole-texel boxes next to it (the
+ * box of a stepwise function is linear in its place), in x and y alike: exactly what a bilinear read of a texture
+ * holding the whole-texel boxes returns. So one compute pass makes that texture (linear light, float16, two texels of
+ * border so that taps past the edge meet the edge texel as they did), and each tap is one bilinear read of it.
+ * The copy sits in a unit the program does not use; the unit itself keeps its texture (the ubershader twins read it).
+ * LD_FX_BOX_AB=1: on and off in turns, a [draws] window each. */
+static volatile int g_ld_fx_box_off;   /* LD_FX_BOX_AB */
+static volatile long long g_ld_fxb_made, g_ld_fxb_miss;
+static int ld_fx_box_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("LD_FX_BOX"); on = !(e && e[0] == '0'); }
+    return on && g.fxbox_pso && !g_ld_fx_box_off;
+}
+/* The next unit nothing uses, from the top; the shader and the binding ask in the same order. */
+static u32 ld_fx_spare(u32* used)
+{
+    for (u32 v = 16u; v-- > 0u;) if (!((*used >> v) & 1u)) { *used |= 1u << v; return v; }
+    return 16u;
+}
+static int ld_fp1_taps(const u8* fp_uc, u32 fp_size, u8 taps[16]);   /* LD_FP_1PASS: rsx_fp_texture_taps, kept */
+/* Which of the units `fx` (ld_fx_units) of this program are blurs that can read an averaged copy. */
+static u32 ld_fx_box_units(u32 fx, const u8* fp_uc, u32 fp_size, const u8 gamma_masks[16])
+{
+    g_ld_cur_fx_gm = 0;
+    if (!fx || !ld_fx_box_on() || g_ld_rs < 2u || g_ld_rs > 4u) return 0;
+    u8 taps[16];
+    if (!ld_fp1_taps(fp_uc, fp_size, taps)) return 0;
+    u32 m = 0, used = g_ld_cur_fp_units;
+    for (u32 u = 0; u < 16u; u++) {
+        if (!((fx >> u) & 1u) || taps[u] == 255u || (int)taps[u] < ld_fullres_fx_taps()) continue;
+        if (ld_fx_spare(&used) > 15u) return 0;   /* no unit left */
+        m |= 1u << u;
+        g_ld_cur_fx_gm |= (u64)(gamma_masks[u] & 15u) << (4u * u);
+    }
+    return m;
+}
+/* The program decodes each fetch itself: `_rsx_gamma_input(ld_fxbU(...), <gm>u)`. When every one of the unit's fetches
+ * sits in one, they become `_rsx_gamma_passt(...)` (same length), which hands the linear mean on. 1: done. */
+static int ld_fx_skip_decode(char* hlsl, u32 u, u32 gm)
+{
+    static const char dec[] = "_rsx_gamma_input(";
+    char call[16], tail[16];
+    snprintf(call, sizeof call, "ld_fxb%u(", u);
+    snprintf(tail, sizeof tail, ", %uu)", gm);
+    const size_t dl = sizeof dec - 1u;
+    for (int pass = 0; pass < 2; pass++)
+        for (char* q = hlsl; (q = strstr(q, call)) != NULL; q++) {
+            if ((size_t)(q - hlsl) < dl || memcmp(q - dl, dec, dl) != 0) return 0;
+            int depth = 0; const char* e = q;
+            for (; *e; e++) { if (*e == '(') depth++; else if (*e == ')' && --depth == 0) break; }
+            if (!*e || strncmp(e + 1, tail, strlen(tail)) != 0) return 0;
+            if (pass) memcpy(q - dl, "_rsx_gamma_passt(", dl);
+        }
+    return 1;
+}
 /* Rewrites `rsx_tex[u].Sample(rsx_samp[u], C)` into `ld_fxbU(rsx_tex[u],
  * rsx_samp[u], C)`: a box of host texels read one by one (Load) around C.
  *  - a unit sampled >= taps times (a blur): a box of `scale` host texels (one
@@ -8799,8 +9121,9 @@ static u32 ld_fx_units(const rsx_dsp_texture* tex16, u32 units)
  *    averaged more than the PS3 and made the bright pass 9 % weaker.
  * Programs that pack or unpack data (pk2h/up4ub...: the luminance / exposure
  * chain) are left alone. Returns the sites rewritten, -1 when it does not fit. */
-static int ld_apply_fullres_fx(char* hlsl, size_t cap, u32 mask, u32 scale, const u8 gamma_masks[16])
+static int ld_apply_fullres_fx(char* hlsl, size_t cap, u32 mask, u32 scale, const u8 gamma_masks[16], u32 box)
 {
+    u32 box_used = g_ld_cur_fp_units;
     if (strstr(hlsl, "_rsx_pk") || strstr(hlsl, "_rsx_up")) return 0;
     int patched = 0;
     static char fns[16384];
@@ -8810,7 +9133,8 @@ static int ld_apply_fullres_fx(char* hlsl, size_t cap, u32 mask, u32 scale, cons
         if (!((mask >> u) & 1u)) continue;
         char from[40], to[48];
         snprintf(from, sizeof from, "rsx_tex[%u].Sample(", u);
-        snprintf(to, sizeof to, "ld_fxb%u(rsx_tex[%u], ", u, u);
+        const u32 bv = ((box >> u) & 1u) ? ld_fx_spare(&box_used) : 16u;   /* LD_FX_BOX: the averaged copy's unit */
+        snprintf(to, sizeof to, "ld_fxb%u(rsx_tex[%u], ", u, bv < 16u ? bv : u);
         int n = 0;
         for (const char* q = hlsl; (q = strstr(q, from)) != NULL; q++) n++;
         float wx = 0.0f, wy = 0.0f; u32 gm = gamma_masks ? (gamma_masks[u] & 15u) : 0u;
@@ -8869,6 +9193,23 @@ static int ld_apply_fullres_fx(char* hlsl, size_t cap, u32 mask, u32 scale, cons
          * tap sits on a host texel centre, so the box is a 1/4-1/2-1/4 tent
          * (round 2 tried an exact 2-texel box picked by pixel parity: it made
          * 2x2 blocks, dottiness 3-4x worse, so the tent stays). */
+        if (bv < 16u) {   /* LD_FX_BOX: one bilinear read of the whole-texel boxes (2 texels of border) */
+            const int lin = gm && ld_fx_skip_decode(hlsl, u, gm);
+            const int k = snprintf(fns + fn_used, sizeof fns - fn_used,
+                 "%s"
+                 "float4 ld_fxb%u(Texture2D t, SamplerState s, float2 uv) {\n"
+                 "    float w, h; t.GetDimensions(w, h);\n"
+                 "    float2 S = float2(w, h);\n"
+                 "    float2 q = clamp(uv * (S - 4.0) + %.9g, 0.5, S - 0.5);\n"
+                 "    float4 a = t.SampleLevel(s, q / S, 0.0);\n"
+                 "    return ld_fxenc(a, %uu);\n"
+                 "}\n",
+                 lin && !strstr(fns, "_rsx_gamma_passt") ? "float4 _rsx_gamma_passt(float4 v, uint mask) { return v; }\n" : "",
+                 u, (scale & 1u) ? 2.0 : 1.5, lin ? 0u : gm);
+            if (k < 0 || (size_t)k >= sizeof fns - fn_used) return -1;
+            fn_used += (size_t)k;
+            continue;
+        }
         const int nx = (int)ceilf(wx - 1e-4f), ny = (int)ceilf(wy - 1e-4f);
         const int k = snprintf(fns + fn_used, sizeof fns - fn_used,
              "float4 ld_fxb%u(Texture2D t, SamplerState s, float2 uv) {\n"
@@ -9295,6 +9636,7 @@ static int zdepth_snapshot(u32 slot)
     LD_CL(SetComputeRootSignature, g.depth_snapshot_rootsig);
     LD_CL(SetComputeRootDescriptorTable, 0, source_table);
     LD_CL(SetComputeRootDescriptorTable, 1, destination_table);
+    if (s_gp.on) { ld_gp_other(1u); s_gp.cur.dsv = z->offset; s_gp.cur.w = (u16)z->snapshot_w; s_gp.cur.h = (u16)z->snapshot_h; s_gp.cur.sc = (u8)ld_zsc(z); }   /* LD_GPU_PASS */
     LD_CL(Dispatch, (z->snapshot_w * ld_zsc(z) + 7u) / 8u,
         (z->snapshot_h * ld_zsc(z) + 7u) / 8u, 1);
 
@@ -9424,6 +9766,7 @@ static int zdepth_pack(u32 slot, u32 remap)
     LD_CL(SetComputeRootDescriptorTable, 0, src);
     LD_CL(SetComputeRootDescriptorTable, 1, dst);
     LD_CL(SetComputeRoot32BitConstant, 2, remap, 0);
+    if (s_gp.on) ld_gp_other(2u);   /* LD_GPU_PASS */
     LD_CL(Dispatch, (z->packed_w * ld_zsc(z) + 7u) / 8u, (z->packed_h * ld_zsc(z) + 7u) / 8u, 1);
 
     D3D12_RESOURCE_BARRIER uav_done = {0};
@@ -9504,6 +9847,7 @@ static u32 surface_half2_srv(u32 i)
     LD_CL(SetComputeRootDescriptorTable, 0, src);
     LD_CL(SetComputeRootDescriptorTable, 1, dst);
     LD_CL(SetComputeRoot32BitConstant, 2, 0, 0);
+    if (s_gp.on) ld_gp_other(3u);   /* LD_GPU_PASS */
     LD_CL(Dispatch, (sf->w * ld_sc(sf) + 7u) / 8u, (sf->h * ld_sc(sf) + 7u) / 8u, 1);
     D3D12_RESOURCE_BARRIER uav_done = {0};
     uav_done.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -9515,6 +9859,110 @@ static u32 surface_half2_srv(u32 i)
     bars[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     LD_CL(ResourceBarrier, 2, bars);
     return SRV_HALF2_BASE + i;
+}
+
+/* LD_FX_BOX: the averaged copy of what SRV slot `slot` shows, for the ord-th blurred unit of this draw. A copy is used
+ * by the draw it is made for only, so a few textures (by size) serve every blur of the frame in turn. */
+static struct { ID3D12Resource* tex; u32 w, h, ord, use; } s_fxb[LD_FXB_N];
+static u32 s_fxb_use;
+static u32 ld_fx_box_srv(u32 slot, u32 gm, u32 ord)
+{
+    ID3D12Resource* src = NULL;
+    D3D12_RESOURCE_STATES st = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+#define LD_FXB_IN(base) (slot >= (base) && slot < (base) + MAX_SURFACES)
+    if (LD_FXB_IN(SRV_SURFACE_BASE)) { src = g.surfaces[slot - SRV_SURFACE_BASE].tex; st = D3D12_RESOURCE_STATE_RENDER_TARGET; }
+    else if (LD_FXB_IN(SRV_REMAP_BASE)) {
+        src = g_ld_remap_res[slot - SRV_REMAP_BASE];
+        if (src && src == g.surfaces[slot - SRV_REMAP_BASE].tex) st = D3D12_RESOURCE_STATE_RENDER_TARGET;   /* else its feedback copy */
+    }
+    else if (LD_FXB_IN(SRV_FEEDBACK_BASE)) src = g.surfaces[slot - SRV_FEEDBACK_BASE].fb_tex;
+    else if (LD_FXB_IN(SRV_HALF2_BASE)) src = g.surfaces[slot - SRV_HALF2_BASE].half2;
+    else if (LD_FXB_IN(SRV_ZPACK_BASE)) src = g.zdepths[slot - SRV_ZPACK_BASE].packed;
+    else if (LD_FXB_IN(SRV_ZDEPTH_BASE)) src = g.zdepths[slot - SRV_ZDEPTH_BASE].snapshot;
+#undef LD_FXB_IN
+    if (!src) {
+        if (g_ld_fxb_miss++ < 8) fprintf(stderr, "[fx-box] slot %u is no render target: not averaged%c", slot, 10);
+        return slot;
+    }
+    D3D12_RESOURCE_DESC rd; src->lpVtbl->GetDesc(src, &rd);
+    const u32 w = (u32)rd.Width + 4u, h = rd.Height + 4u;
+    u32 i = LD_FXB_N, old = 0;
+    for (u32 k = 0; k < LD_FXB_N; k++) {
+        if (s_fxb[k].tex && s_fxb[k].w == w && s_fxb[k].h == h && s_fxb[k].ord == ord) { i = k; break; }
+        if (s_fxb[k].use < s_fxb[old].use) old = k;
+    }
+    if (i == LD_FXB_N) {
+        i = old;
+        D3D12_HEAP_PROPERTIES hp = {0};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        memset(&rd, 0, sizeof rd);
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rd.Width = w; rd.Height = h; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+        rd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        rd.SampleDesc.Count = 1;
+        rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        ID3D12Resource* tex = NULL;
+        if (FAILED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, NULL, &IID_ID3D12Resource, (void**)&tex))) {
+            if (g_ld_fxb_miss++ < 8) fprintf(stderr, "[fx-box] no %ux%u texture%c", w, h, 10);
+            return slot;
+        }
+        if (s_fxb[i].tex) retire_texture(s_fxb[i].tex);
+        s_fxb[i].tex = tex; s_fxb[i].w = w; s_fxb[i].h = h; s_fxb[i].ord = ord;
+        srv_write(SRV_FXBOX_BASE + i, tex);
+        D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {0};
+        ud.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        g_ld_srv_cpu_gen++;
+        g.dev->lpVtbl->CreateUnorderedAccessView(g.dev, tex, NULL, &ud, srv_cpu(UAV_FXBOX_BASE + i));
+        fprintf(stderr, "[fx-box] #%u: %ux%u averaged for the blurs%c", i, w - 4u, h - 4u, 10);
+    }
+    s_fxb[i].use = ++s_fxb_use;
+    D3D12_GPU_DESCRIPTOR_HANDLE from, to;
+    if (!compute_descriptors(slot, UAV_FXBOX_BASE + i, &from, &to)) { g_ld_fxb_miss++; return slot; }
+    D3D12_RESOURCE_BARRIER bars[2] = {0};
+    for (int k = 0; k < 2; k++) {
+        bars[k].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bars[k].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    }
+    bars[0].Transition.pResource = src;
+    bars[0].Transition.StateBefore = st;
+    bars[0].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    bars[1].Transition.pResource = s_fxb[i].tex;
+    bars[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    bars[1].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    LD_CL(ResourceBarrier, 2, bars);
+    ID3D12DescriptorHeap* heaps[] = {g.srv_heap, g.smp_heap};
+    LD_CL(SetDescriptorHeaps, 2, heaps);
+    LD_CL(SetPipelineState, g.fxbox_pso); g_ld_rec.pso = NULL;
+    LD_CL(SetComputeRootSignature, g.depth_pack_rootsig);
+    LD_CL(SetComputeRootDescriptorTable, 0, from);
+    LD_CL(SetComputeRootDescriptorTable, 1, to);
+    LD_CL(SetComputeRoot32BitConstant, 2, (gm & 15u) | (g_ld_rs << 4), 0);
+    if (s_gp.on) { ld_gp_other(5u); s_gp.cur.w = (u16)w; s_gp.cur.h = (u16)h; }   /* LD_GPU_PASS */
+    LD_CL(Dispatch, (w + 7u) / 8u, (h + 7u) / 8u, 1);
+    D3D12_RESOURCE_BARRIER uav_done = {0};
+    uav_done.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    uav_done.UAV.pResource = s_fxb[i].tex;
+    LD_CL(ResourceBarrier, 1, &uav_done);
+    bars[0].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    bars[0].Transition.StateAfter = st;
+    bars[1].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    bars[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    LD_CL(ResourceBarrier, 2, bars);
+    g_ld_fxb_made++;
+    return SRV_FXBOX_BASE + i;
+}
+/* The draw's table: each blurred unit's averaged copy in the spare unit its shader reads. */
+static void ld_fx_box_bind(u32 slots[SRV_TABLE_SIZE])
+{
+    u32 used = g_ld_cur_fp_units, ord = 0;
+    for (u32 u = 0; u < 16u; u++) {
+        if (!((g_ld_cur_fx_box >> u) & 1u)) continue;
+        const u32 v = ld_fx_spare(&used);
+        if (v > 15u) return;
+        slots[v] = ld_fx_box_srv(slots[u], (u32)(g_ld_cur_fx_gm >> (4u * u)) & 15u, ord++);
+    }
 }
 
 /* ---------------------------------------------------------------------------
@@ -9609,6 +10057,7 @@ volatile int g_w2_run, g_w2_run_act;
 volatile long long g_w2_idx_draws, g_w2_idx_indices, g_w2_idx_fallback[4], g_w2_idx_vchecks, g_w2_idx_vbad, g_w2_idx_mat;
 INT g_w2_bv;   /* the BaseVertexLocation of the draw being recorded (0 unless W2_IDX took it) */
 volatile long long g_w2_fifo_pk[4], g_w2_fifo_words[4], g_w2_fifo_vchecks, g_w2_fifo_vbad, g_w2_fifo_fallback;
+static void fr_env(void), fr_stats_line(void);   /* W2_FRUN (rsx_fifo_run.h) */
 static void w2_cut_switch(void);
 static int w2_ab_init(void)
 {
@@ -9637,6 +10086,7 @@ static int w2_ab_init(void)
     e = getenv("W2_LEAN");       g_w2_lean = e && *e == '1';
     e = getenv("W2_RUN");        g_w2_run = !(e && *e == '0');
     s_w2_lm_trace = getenv("RSX_VERTEX_STATE_TRACE") ? 1 : 0;
+    fr_env();
     w2_cut_switch();
     fprintf(stderr, "[w2] W2_AB %d, occl arms %d, noread_all %d, wwmeas %d, pkstats %d, fifo %d (verify %d), idx %d (verify %d), lean %d%c",
             g_w2_ab, g_w2_occl_narms, g_w2_noread_all, g_w2_wwmeas, g_w2_pkstats, g_w2_fifo, g_w2_fifo_verify, g_w2_idx,
@@ -9802,6 +10252,48 @@ static int shader_disk_cache_path(
     return length > 0 && length < MAX_PATH;
 }
 
+#ifndef _WIN32
+#include <fcntl.h>
+/* The file's bytes (malloc'd; NULL: larger than max, or cut short), *found: it could be opened. Without stdio. */
+static unsigned char* ld_file_whole(const char* path, size_t max, size_t* size, int* found)
+{
+    *size = 0;
+    const int fd = open(path, O_RDONLY);
+    *found = fd >= 0;
+    if (fd < 0) return NULL;
+    struct stat st;
+    unsigned char* bytes = NULL;
+    if (fstat(fd, &st) == 0 && st.st_size > 0 && (unsigned long long)st.st_size <= max && (bytes = (unsigned char*)malloc((size_t)st.st_size))) {
+        size_t at = 0;
+        while (at < (size_t)st.st_size) {
+            const ssize_t n = read(fd, bytes + at, (size_t)st.st_size - at);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            at += (size_t)n;
+        }
+        if (at == (size_t)st.st_size) *size = at;
+        else { free(bytes); bytes = NULL; }
+    }
+    close(fd);
+    return bytes;
+}
+/* n pieces into a new file; 1: all written */
+static int ld_file_write(const char* path, const void* const* piece, const size_t* size, int n)
+{
+    const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) return 0;
+    int ok = 1;
+    for (int i = 0; i < n && ok; i++)
+        for (size_t at = 0; at < size[i];) {
+            const ssize_t w = write(fd, (const char*)piece[i] + at, size[i] - at);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) { ok = 0; break; }
+            at += (size_t)w;
+        }
+    return close(fd) == 0 && ok;
+}
+#endif
+
 static ID3DBlob* shader_disk_cache_load(
     u32 stage, const char* source, u32 source_length, u64 hash)
 {
@@ -9810,6 +10302,38 @@ static ID3DBlob* shader_disk_cache_load(
     if (!shader_disk_cache_path(path, stage, hash, source_length))
         return NULL;
 
+#ifndef _WIN32
+    /* v01.02: the file whole, by one read() into the game's own memory. A FILE took a 64 KiB buffer from the PS5's C
+     * library, whose memory is libkernel's small pool (ps5/kit/ps5_kobj.c): with four builders reading shaders at once
+     * for a new area, the pool ran empty -- buffers of one byte then (a second a shader), and a crash in the next lock. */
+    ID3DBlob* blob = NULL;
+    size_t file_size = 0;
+    int found = 0;
+    unsigned char* const bytes = ld_file_whole(path, sizeof(shader_disk_cache_header) + 256u * 1024u + SHADER_DISK_CACHE_MAX_BLOB,
+                                               &file_size, &found);
+    if (!found) {
+        const u64 value = ++g_ld_shader_disk_misses[stage_index];
+        shader_disk_cache_progress(value);
+        return NULL;
+    }
+    shader_disk_cache_header header;
+    memset(&header, 0, sizeof(header));
+    int valid = bytes && file_size >= sizeof(header);
+    if (valid) memcpy(&header, bytes, sizeof(header));
+    valid = valid && header.magic == SHADER_DISK_CACHE_MAGIC &&
+        header.version == SHADER_DISK_CACHE_VERSION &&
+        header.stage == stage && header.source_hash == hash &&
+        header.source_length == source_length && source_length <= 256u * 1024u &&
+        header.blob_length > 0 &&
+        header.blob_length <= SHADER_DISK_CACHE_MAX_BLOB &&
+        file_size >= sizeof(header) + (size_t)source_length + header.blob_length &&
+        memcmp(bytes + sizeof(header), source, source_length) == 0;
+    if (valid) {
+        valid = SUCCEEDED(D3DCreateBlob(header.blob_length, &blob)) && blob;
+        if (valid) memcpy(blob->lpVtbl->GetBufferPointer(blob), bytes + sizeof(header) + source_length, header.blob_length);
+    }
+    free(bytes);
+#else
     FILE* file = fopen(path, "rb");
     if (!file) {
         const u64 value = ++g_ld_shader_disk_misses[stage_index];
@@ -9842,6 +10366,7 @@ static ID3DBlob* shader_disk_cache_load(
     free(stored_source);
     fclose(file);
 
+#endif
     if (!valid) {
         if (blob)
             blob->lpVtbl->Release(blob);
@@ -9885,6 +10410,11 @@ static void shader_disk_cache_store(
     header.blob_length = (u32)blob_length;
     header.source_hash = hash;
 
+#ifndef _WIN32   /* v01.02: no FILE (ld_file_whole's reason) */
+    const void* const pieces[3] = { &header, source, blob->lpVtbl->GetBufferPointer(blob) };
+    const size_t sizes[3] = { sizeof(header), source_length, blob_length };
+    const int wrote = ld_file_write(temporary, pieces, sizes, 3);
+#else
     FILE* file = fopen(temporary, "wb");
     if (!file)
         return;
@@ -9894,6 +10424,7 @@ static void shader_disk_cache_store(
                blob_length, file) == blob_length &&
         fflush(file) == 0;
     fclose(file);
+#endif
     if (!wrote || !MoveFileExA(
             temporary, path,
             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
@@ -11551,7 +12082,7 @@ static void ld_pso_diag_window(void) { if (ld_pso_diag_on()) ld_pso_diag_print("
 
 /* The shader blobs D3DCompile and D3DCreateBlob make count their references
  * without atomics: four threads doing AddRef/Release on one blob corrupt the
- * heap within seconds (scratchpad blobrace test, 2026-11-01). build_pso runs on
+ * heap within seconds (blob race test, 2026-11-01). build_pso runs on
  * the RSX thread, the pipeline builders (LD_PSO_ASYNC / LD_PSO_LIB_ASYNC) and
  * the start-up warm-up (LD_PSO_WARM) at once, all sharing the cached blobs, so
  * a reference lost in that race freed a blob still in the cache and the next
@@ -12060,6 +12591,170 @@ static char* ld_vs_precise_text(const char* src, u32 len)
     return out;
 }
 
+/* The lab's "d3dbench [n [threads]]" (v00.84; threads v00.85): vkd3d's HLSL compile time on this console. The first n
+ * (by name; 200) shader requests the kit saved (<dir>/src/*.req: ps4_d3dcompile.c keeps every text vkd3d compiled
+ * here) compiled again by vkd3d's D3DCompile2 itself (no pack, cache or helper; vkd3d writes out vertex set-up loops
+ * itself, LD_VS_UNROLL_TEXT, as for the game's compiles), on `threads` threads at once (1-16; 1), each taking the
+ * next request: the time of each compile and the requests done a second (how a frame hold's builders and helpers
+ * scale). Nothing runs unless the lab asks. */
+#if defined(PS3RECOMP_VKD3D) && !defined(_WIN32)
+#include <dirent.h>
+#include <pthread.h>
+static int ld_bench_name_cmp(const void* a, const void* b) { return strcmp(*(char* const*)a, *(char* const*)b); }
+typedef struct {
+    const char* dir;
+    char** names;
+    size_t count;
+    long max;
+    long next;    /* the next name to take */
+    long taken;   /* requests started */
+    pthread_mutex_t lock;
+    unsigned n[3], failed;   /* 0 pixel, 1 vertex with set-up loops, 2 other vertex */
+    unsigned long long us[3], top[3];
+} ld_bench_t;
+/* One request: 1 compiled, 0 failed, -1 not a request, -2 the n are taken */
+static int ld_bench_one(ld_bench_t* bt, size_t i, int* kind_out, unsigned long long* us_out)
+{
+    extern unsigned long long ps3_qpc_us(void);
+    char path[512];
+    snprintf(path, sizeof path, "%s/src/%s", bt->dir, bt->names[i]);
+    FILE* f = fopen(path, "rb");
+    if (!f) return -1;
+    unsigned char* b = NULL;
+    long sz = 0;
+    if (fseek(f, 0, SEEK_END) == 0 && (sz = ftell(f)) > 60 && fseek(f, 0, SEEK_SET) == 0 &&
+        (b = (unsigned char*)malloc((size_t)sz + 1)) && fread(b, 1, (size_t)sz, f) != (size_t)sz) {
+        free(b);
+        b = NULL;
+    }
+    fclose(f);
+    if (!b) return -1;
+    uint32_t h[9];
+    memcpy(h, b + 24, sizeof h);   /* "D3CQ", body size, key, check; body: version, flags1, flags2, include, sizes */
+    const size_t strings = (size_t)h[4] + h[5] + h[6] + h[7] + h[8];
+    if (*(const uint32_t*)b != 0x51433344u || 60u + strings > (size_t)sz || h[4] >= 32 || h[5] >= 64) {
+        free(b);
+        return -1;
+    }
+    if (__atomic_fetch_add(&bt->taken, 1, __ATOMIC_RELAXED) >= bt->max) {
+        free(b);
+        return -2;
+    }
+    char profile[32], entry[64];
+    const char* p = (const char*)b + 60;
+    memcpy(profile, p, h[4]); profile[h[4]] = 0; p += h[4];
+    memcpy(entry, p, h[5]); entry[h[5]] = 0; p += h[5];
+    D3D_SHADER_MACRO macros[33];
+    int m = 0;
+    for (const char* q = p; q < p + h[6] && m < 32;) {
+        macros[m].Name = q; q += strlen(q) + 1;
+        macros[m].Definition = q; q += strlen(q) + 1;
+        m++;
+    }
+    macros[m].Name = NULL; macros[m].Definition = NULL;
+    p += h[6];
+    char* text = (char*)malloc((size_t)h[7] + 1);
+    if (!text) { free(b); return 0; }
+    memcpy(text, p, h[7]); text[h[7]] = 0;
+    *kind_out = profile[0] == 'v' ? (strstr(text, "[unroll] for (int ") ? 1 : 2) : 0;
+    ID3DBlob *code = NULL, *err = NULL;
+    const unsigned long long t0 = ps3_qpc_us();
+    const HRESULT hr = D3DCompile2(text, strlen(text), "bench", m ? macros : NULL, NULL, entry, profile, h[1], h[2], 0,
+                                   NULL, 0, &code, &err);
+    *us_out = ps3_qpc_us() - t0;
+    const int ok = SUCCEEDED(hr) && code;
+    if (code) code->lpVtbl->Release(code);
+    if (err) err->lpVtbl->Release(err);
+    free(text);
+    free(b);
+    return ok;
+}
+static void* ld_bench_worker(void* arg)
+{
+    ld_bench_t* bt = (ld_bench_t*)arg;
+    for (;;) {
+        const long i = __atomic_fetch_add(&bt->next, 1, __ATOMIC_RELAXED);
+        if (i < 0 || (size_t)i >= bt->count) break;
+        int kind = 0;
+        unsigned long long t = 0;
+        const int r = ld_bench_one(bt, (size_t)i, &kind, &t);
+        if (r == -2) break;
+        if (r < 0) continue;
+        pthread_mutex_lock(&bt->lock);
+        if (r) {
+            bt->n[kind]++;
+            bt->us[kind] += t;
+            if (t > bt->top[kind]) bt->top[kind] = t;
+        } else {
+            bt->failed++;
+        }
+        pthread_mutex_unlock(&bt->lock);
+    }
+    return NULL;
+}
+#endif
+void ld_d3d_bench(const char* dir, int max, int threads, char* out, size_t size)
+{
+#if defined(PS3RECOMP_VKD3D) && !defined(_WIN32)
+    extern unsigned long long ps3_qpc_us(void);
+    char path[512];
+    snprintf(path, sizeof path, "%s/src", dir);
+    DIR* d = opendir(path);
+    if (!d) { snprintf(out, size, "d3dbench: no folder %s\n", path); return; }
+    ld_bench_t bt;
+    memset(&bt, 0, sizeof bt);
+    bt.dir = dir;
+    bt.max = max > 0 ? max : 200;
+    size_t cap = 0;
+    for (struct dirent* e; (e = readdir(d)) != NULL;) {
+        const size_t l = strlen(e->d_name);
+        if (l < 5 || strcmp(e->d_name + l - 4, ".req")) continue;
+        if (bt.count == cap) {
+            cap = cap ? cap * 2 : 1024;
+            char** grown = (char**)realloc(bt.names, cap * sizeof *bt.names);
+            if (!grown) break;
+            bt.names = grown;
+        }
+        bt.names[bt.count++] = strdup(e->d_name);
+    }
+    closedir(d);
+    if (bt.count) qsort(bt.names, bt.count, sizeof *bt.names, ld_bench_name_cmp);
+    if (threads < 1) threads = 1;
+    if (threads > 16) threads = 16;
+    pthread_mutex_init(&bt.lock, NULL);
+    pthread_t tid[16];
+    int started = 0;
+    const unsigned long long t_all = ps3_qpc_us();
+    for (int i = 0; i < threads; i++) {
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 16u << 20);   /* vkd3d's compiler recurses */
+        if (pthread_create(&tid[started], &attr, ld_bench_worker, &bt) == 0) started++;
+        pthread_attr_destroy(&attr);
+    }
+    for (int i = 0; i < started; i++) pthread_join(tid[i], NULL);
+    const unsigned long long all_us = ps3_qpc_us() - t_all;
+    pthread_mutex_destroy(&bt.lock);
+    for (size_t i = 0; i < bt.count; i++) free(bt.names[i]);
+    free(bt.names);
+    const unsigned done = bt.n[0] + bt.n[1] + bt.n[2];
+    const char* un = getenv("LD_VS_UNROLL_TEXT");
+    snprintf(out, size,
+             "d3dbench: %u of %zu saved requests on %d thread%s in %llu ms (%.1f a second): pixel %u, %.1f ms each "
+             "(slowest %.1f); vertex with set-up loops %u, %.1f ms each (slowest %.1f; loops %s); other vertex %u, "
+             "%.1f ms each; failed %u\n",
+             done, bt.count, started, started == 1 ? "" : "s", all_us / 1000u,
+             all_us ? done * 1e6 / (double)all_us : 0.0,
+             bt.n[0], bt.n[0] ? bt.us[0] / 1000.0 / bt.n[0] : 0.0, bt.top[0] / 1000.0,
+             bt.n[1], bt.n[1] ? bt.us[1] / 1000.0 / bt.n[1] : 0.0, bt.top[1] / 1000.0,
+             un && un[0] == '0' ? "kept" : "written out",
+             bt.n[2], bt.n[2] ? bt.us[2] / 1000.0 / bt.n[2] : 0.0, bt.failed);
+#else
+    (void)dir; (void)max; (void)threads;
+    snprintf(out, size, "d3dbench: not in this build (vkd3d builds only)\n");
+#endif
+}
+
 /* LD_PSO_ONE_COMPILE (default on; =0 off): one fxc per shader text at a time.
  * A thread that needs a text another thread is compiling waits for that
  * compile instead of running the same 30-40 ms again (a new area's pipelines
@@ -12116,7 +12811,7 @@ static void ld_infl_done(u32 stage, u64 hash)
     WakeAllConditionVariable(&s_infl_cv);
 }
 /* PSO-HOLD (2026-11-06) LD_PSO_DXC=1 (test; default off): the game's vertex AND pixel texts compiled by DXC
- * (dxcompiler.dll, vs_6_0 / ps_6_0, -HV 2018 -O3; -Gis for LD_VS_STRICT) instead of fxc. Offline (scratchpad
+ * (dxcompiler.dll, vs_6_0 / ps_6_0, -HV 2018 -O3; -Gis for LD_VS_STRICT) instead of fxc. Offline (test
  * ph\shbench.cpp, 191 pixel texts of the merged set, one thread): pixel 19.3 vs 32.3 ms, vertex 10.6 vs 22.6 ms,
  * driver create 31.8 vs 33.9 ms. All or nothing: D3D12 refuses a DXBC vertex shader with a DXIL pixel shader, and the
  * depth pass and the colour pass must come from the same compiler (depth EQUAL). Library names hash the bytecode, so
@@ -12242,6 +12937,79 @@ static void ld_shader_take(shader_blob_cache_t* c, const char* text, u32 len, u6
     *own = b;
     *code = b->lpVtbl->GetBufferPointer(b); *size = b->lpVtbl->GetBufferSize(b);
 }
+/* LD_STORE_ASYNC (v01.02, default on; =0: on the builder, as before): a new shader's cache file is written by a
+ * lowest-priority thread after the builder has gone on to make the pipeline: the write took ~7 ms of the time a parked draw,
+ * and with it the frame, waited for its first shader. A full queue or a busy lock: written here. What the queue holds when the game is
+ * closed is not saved; it is found in the pack or compiled again next time. */
+typedef struct { u32 stage, len; u64 hash; char* text; ID3DBlob* blob; } ld_store_job_t;
+#define LD_STORE_Q 64u
+static ld_store_job_t s_store_q[LD_STORE_Q];
+static u32 s_store_r, s_store_w;
+static int s_store_on = -1;   /* s_store_lock; 1: the thread runs */
+static SRWLOCK s_store_lock = SRWLOCK_INIT;
+static DWORD WINAPI ld_store_main(LPVOID arg)
+{
+    (void)arg;
+    for (;;) {
+        AcquireSRWLockExclusive(&s_store_lock);
+        while (s_store_r == s_store_w) {   /* looks 50 times a second: a wake-up would take a mutex this thread may hold */
+            ReleaseSRWLockExclusive(&s_store_lock);
+            Sleep(20);
+            AcquireSRWLockExclusive(&s_store_lock);
+        }
+        const ld_store_job_t j = s_store_q[s_store_r % LD_STORE_Q];
+        s_store_r++;
+        ReleaseSRWLockExclusive(&s_store_lock);
+        shader_disk_cache_store(j.stage, j.text, j.len, j.hash, j.blob);
+        j.blob->lpVtbl->Release(j.blob);
+        free(j.text);
+    }
+}
+/* The console's shader pack answered this thread's last compile: it will again, so no second copy in the disk cache (26 KB a
+ * shader; and a copy would win over a later pack). LD_STORE_PACKED=1: kept as before. */
+#if !defined(_WIN32)
+extern int ps4_d3dcompile_from_pack(void) __attribute__((weak));
+#endif
+static int ld_from_pack(void)
+{
+#if !defined(_WIN32)
+    static int keep = -1;
+    if (keep < 0) { const char* e = getenv("LD_STORE_PACKED"); keep = e && e[0] == '1'; }
+    return !keep && !ld_dxc_on() && ps4_d3dcompile_from_pack && ps4_d3dcompile_from_pack();
+#else
+    return 0;
+#endif
+}
+static void ld_store_later(u32 stage, const char* text, u32 len, u64 disk_hash, ID3DBlob* blob)
+{
+    char* copy = (char*)malloc(len);
+    int queued = 0;
+    if (copy) memcpy(copy, text, len);
+    /* never waits: the writer has the lowest priority, and a builder must not stand behind it if it is stopped with the lock */
+    if (copy && TryAcquireSRWLockExclusive(&s_store_lock)) {
+        if (s_store_on < 0) {
+            const char* e = getenv("LD_STORE_ASYNC");
+#ifdef _WIN32   /* d3dcompiler_47's blobs do not count references atomically */
+            s_store_on = e && e[0] == '1';
+#else
+            s_store_on = !(e && e[0] == '0');
+#endif
+            if (s_store_on) {
+                HANDLE t = CreateThread(NULL, 0, ld_store_main, NULL, 0, NULL);
+                if (t) { SetThreadPriority(t, THREAD_PRIORITY_LOWEST); CloseHandle(t); } else s_store_on = 0;
+            }
+        }
+        if (s_store_on && s_store_w - s_store_r < LD_STORE_Q) {
+            const ld_store_job_t j = { stage, len, disk_hash, copy, blob };
+            blob->lpVtbl->AddRef(blob);
+            s_store_q[s_store_w % LD_STORE_Q] = j;
+            s_store_w++;
+            queued = 1;
+        }
+        ReleaseSRWLockExclusive(&s_store_lock);
+    }
+    if (!queued) { free(copy); shader_disk_cache_store(stage, text, len, disk_hash, blob); }
+}
 /* A shader's bytecode: memory, else the disk cache, else fxc (probe: not fxc).
  * 1 ready, 0 pending (probe), -1 failed. No lock held across a file read or a compile. */
 static int ld_shader_get(u32 stage, const char* text, u32 len, u64 hash, u64 disk_hash, int strict, int probe,
@@ -12278,6 +13046,8 @@ static int ld_shader_get(u32 stage, const char* text, u32 len, u64 hash, u64 dis
             if (stage == 'V') { t_bd.vsc_us += ps3_qpc_us() - c0; t_bd.vs_new = 1; }
             else { t_bd.psc_us += ps3_qpc_us() - c0; t_bd.ps_new = 1; }
         } else if (stage == 'V') {
+            /* v00.84: the set-up loops are written out inside the PS5 vkd3d (LD_VS_UNROLL_TEXT), not here: v00.83's
+             * rewritten text missed the shader pack and the compile cache, which key by the text given here */
             char* precise_src = strict ? ld_vs_precise_text(text, len) : NULL;
             hr = D3DCompile(precise_src ? precise_src : text, precise_src ? strlen(precise_src) : len,
                             "xvs", NULL, NULL, "main", "vs_5_0", strict ? D3DCOMPILE_IEEE_STRICTNESS : 0, 0, &b, &err);
@@ -12307,7 +13077,7 @@ static int ld_shader_get(u32 stage, const char* text, u32 len, u64 hash, u64 dis
             return -1;
         }
         if (err) err->lpVtbl->Release(err);
-        shader_disk_cache_store(stage, text, len, disk_hash, b);
+        if (!ld_from_pack()) ld_store_later(stage, text, len, disk_hash, b);
         ld_shader_take(c, text, len, hash, b, code, size, own);
         if (claim == 1) ld_infl_done(stage, hash);
         return 1;
@@ -12320,7 +13090,7 @@ static int ld_shader_get(u32 stage, const char* text, u32 len, u64 hash, u64 dis
  * texts, the same compiler and options, the same caches: the bytecode is identical, only the thread differs.
  * A helper that has not started the pixel text by the time the vertex text is done gives it back (the builder
  * compiles it itself), so a split never waits for a busy helper. Only builds a draw is waiting for (not the
- * warm-up, not probes), and only while at most LD_PSO_SPLIT_MAX (4) requests are unfinished. Measured (host\hitch2\NOTES.md): the user's session had 21 of 115 holds with a new
+ * warm-up, not probes), and only while at most LD_PSO_SPLIT_MAX (4) requests are unfinished. Measured (host\hitch2\NOTES.md): a play session had 21 of 115 holds with a new
  * vertex text (1,568 ms of 5,374 held); the empty-cache opening 23 of 51 (1,734 of 2,595 ms). */
 typedef struct {
     const char* text; u32 len; u64 hash, disk_hash; u32 slot;
@@ -12348,6 +13118,22 @@ static int ld_pso_split_on(void)
                                                  "the other)" : "off (LD_PSO_SPLIT=0): vertex, then pixel");
     }
     return on;
+}
+/* LD_PSO_HIPRIO=1 (the PS5 title's default; unset/0: as before): the pipeline builders ("pso dworker", "pso split",
+ * "pso helper") one step above the other threads: THREAD_PRIORITY_ABOVE_NORMAL, 670 against 700 on the PS4/PS5.
+ * Every pipeline they build is one a frame waits for (LD_FLOOR_ZERO's hold), but at one priority with FIFO turns a
+ * build that landed on a busy SPU worker's processor waited until that worker blocked: in play (v00.86,
+ * heavy scenes, SPU workers ~90% busy) an HLSL compile took 58 ms against 21 ms with the processors free. */
+static int ld_pso_build_level(void)
+{
+    static int lv = -99;
+    if (lv == -99) {
+        const char* e = getenv("LD_PSO_HIPRIO");
+        lv = e && *e == '1' ? THREAD_PRIORITY_ABOVE_NORMAL : THREAD_PRIORITY_NORMAL;
+        fprintf(stderr, "[pso-async] pipeline builders at %s priority (LD_PSO_HIPRIO)\n",
+                lv == THREAD_PRIORITY_NORMAL ? "the normal" : "above the normal");
+    }
+    return lv;
 }
 static DWORD WINAPI ld_split_thread(void* arg)
 {
@@ -12385,7 +13171,7 @@ static int ld_split_start(ld_split_job* j)
         for (int i = 0; i < n; i++) {
             HANDLE t = CreateThread(NULL, 0, ld_split_thread, NULL, 0, NULL);
             if (!t) break;
-            SetThreadPriority(t, THREAD_PRIORITY_NORMAL);
+            SetThreadPriority(t, ld_pso_build_level());   /* LD_PSO_HIPRIO */
             CloseHandle(t);
             s_sp.n_threads++;
         }
@@ -14281,6 +15067,8 @@ typedef struct {
     u32 alias;                /* rsx_fp_alias_hazards */
     u32 gen;                  /* DRAW-COST: moves whenever the entry takes other bytes */
     u64 fps_key;              /* DRAW-COST: DRAWOPT_FPM's key of these instructions (0: none) */
+    struct ld_fps_s* fe; u32 fe_gen;   /* LD_FP_1PASS: its entry in DRAWOPT_FPM's table while that one's gen is fe_gen */
+    u8 taps_st, taps[16];     /* LD_FP_1PASS: rsx_fp_texture_taps (0: not asked yet, 1: its 1, 2: its 0) */
 } ld_fp_memo_t;
 /* LD_FP_EXPORT_GATHER / LD_FP_ALIAS_SYNC: whether the bound program is one the
  * alias fixes change, and how many draws used one ([draws] "alias-fixed"). */
@@ -14332,6 +15120,7 @@ static ld_fp_memo_t* ld_fp_memo_refresh(u32 loc, u32 off, const u8** fp_uc)
     memcpy(e->bytes, p, e->size);
     e->complete = 0;
     e->gen++;   /* DRAW-COST */
+    e->fe = NULL; e->taps_st = 0;   /* LD_FP_1PASS */
     if (!e->sh_kind) e->sh_valid = 0;   /* an unbuffered key hashes the constants too */
     *fp_uc = e->bytes;
     g_ld_fpm_refresh++;
@@ -14373,6 +15162,7 @@ static ld_fp_memo_t* ld_fp_memo_take(u32 loc, u32 off, const u8* fp_uc, u32 size
     e->sh_valid = 0; e->gm_valid = 0;
     e->gen++;   /* DRAW-COST */
     e->fps_key = 0;
+    e->fe = NULL; e->taps_st = 0;   /* LD_FP_1PASS */
     return e;
 }
 
@@ -15050,7 +15840,7 @@ static int ld_pso_dstart(void)
     for (long i = 0; s_dq.sem && i < n; i++) {
         HANDLE t = CreateThread(NULL, 0, ld_pso_dworker, NULL, 0, NULL);
         if (!t) break;
-        SetThreadPriority(t, getenv("LD_PSO_LOWPRIO") ? THREAD_PRIORITY_BELOW_NORMAL : THREAD_PRIORITY_NORMAL);
+        SetThreadPriority(t, getenv("LD_PSO_LOWPRIO") ? THREAD_PRIORITY_BELOW_NORMAL : ld_pso_build_level());
         s_dq.threads[s_dq.n_threads++] = t;
     }
     if (s_dq.n_threads) {
@@ -15428,7 +16218,7 @@ static int ld_fd_park(u32 slot, int indexed, u32 n, int ub_ok)   /* UBER2: + ub_
     ID3D12GraphicsCommandList* l = a ? ld_fd_list_get(a) : NULL;
     if (!l) {
         for (u32 k = 0; a && k < s_fd.n_pa; k++) if (s_fd.pa[k].a == a) s_fd.pa[k].busy = 0;
-        static int said;
+        static unsigned said;
         if (said++ < 8) fprintf(stderr, "[floor-zero] defer: no command list for a parked draw (%u parked): the draw is lost\n", s_fd.n);
         s_fdf.park_fail++;
         ld_oc_draw_lost();   /* merge 0.1.17a: its occlusion segment (if any) answers 0xFFFF */
@@ -15468,7 +16258,7 @@ static void ld_fd_submitted(u64 v)
         s_fd.n_pa = keep;
         s_fd.pa_next = 0;
         while (s_fd.n_free_l > 64u) { ID3D12GraphicsCommandList* l = s_fd.free_l[--s_fd.n_free_l]; l->lpVtbl->Release(l); released++; }
-        static int said;
+        static unsigned said;
         if (said++ < 8) fprintf(stderr, "[floor-zero] defer: pool trimmed to %u allocators and %u lists (%u released)\n",
                                 s_fd.n_pa, s_fd.n_free_l, released);
         last_park_frame = g_ld_frames;
@@ -15544,7 +16334,7 @@ static void ld_fd_dup(u32 s, LONG pos, u64 waited_us)
     if (job) c = ld_fd_job_copy(job);
     ReleaseSRWLockShared(&s_fd_joblock);
     if (!c) return;
-    static int said;
+    static unsigned said;
     if (said++ < 16)
         fprintf(stderr, "[floor-zero] defer: pipeline %u not finished by its builder after %.0f ms: built "
                         "once more beside it (counted from when it was first seen taken)\n", s, (double)waited_us / 1000.0);
@@ -15557,7 +16347,7 @@ static void ld_fd_retry(u32 s)
     ld_pso_job* job = (ld_pso_job*)InterlockedExchangePointer((PVOID volatile*)&g.psos[s].rjob, NULL);
     if (!job) return;
     s_fdf.retries++;
-    static int said;
+    static unsigned said;
     if (said++ < 16)
         fprintf(stderr, "[floor-zero] defer: pipeline %u failed to build (%ld failure(s)): built again\n", s,
                 (long)g.psos[s].fails);
@@ -15641,6 +16431,35 @@ static DWORD WINAPI ld_fd_helper(void* arg)
         if (s_dq.stop) return 0;
     }
 }
+/* LD_FD_SELF (default 1; 0: off): while a flush waits for pipelines, the waiting thread (the walker, whose core has
+ * nothing else to do then) takes queued builds as well instead of only sleeping until the builders finish them. */
+static volatile LONG64 s_fd_self_builds;
+static int ld_fd_self_build(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("LD_FD_SELF");
+        on = !(e && *e == '0');
+        fprintf(stderr, "[pso-hold] the waiting thread %s (LD_FD_SELF)\n", on ? "builds queued pipelines too" : "only waits");
+    }
+    if (!on || !ld_pso_rt_free() || !s_dq.n_threads) return 0;
+    const LONG p = ld_dq_take();
+    if (p < 0) return 0;
+    ld_pso_job* job = s_dq.ring[p];
+    if (!job) return 0;
+    const u64 t0 = ps3_qpc_us();
+    const u32 saved = t_ld_job_slot;
+    t_ld_job_slot = job->slot + 1u;
+    ID3D12PipelineState* pso = build_pso(job->vs_hlsl, job->ps_hlsl, &job->rs,
+                                         job->has_layout ? &job->layout : NULL, job->packed, 0);
+    t_ld_job_slot = saved;
+    InterlockedExchangeAdd64(&s_dq.build_us, (LONG64)(ps3_qpc_us() - t0));
+    ld_dq_finish(p, job, pso);
+    InterlockedIncrement64(&s_dq.built);
+    InterlockedIncrement64(&s_fd_helper_builds);   /* counted with the helpers' builds in the [floor-zero] lines */
+    InterlockedIncrement64(&s_fd_self_builds);
+    return 1;
+}
 /* Wait until every parked draw's pipeline is built (or cannot be), the
  * window serviced. Its time in microseconds. */
 static u64 ld_fd_wait(int* capped, int* closed, u32* pipes_out)
@@ -15690,6 +16509,7 @@ static u64 ld_fd_wait(int* capped, int* closed, u32* pipes_out)
             for (long i = 0; s_fd_help_ev && i < ld_fd_helpers_n(); i++) {
                 HANDLE t = CreateThread(NULL, 0, ld_fd_helper, NULL, 0, NULL);
                 if (!t) break;
+                SetThreadPriority(t, ld_pso_build_level());   /* LD_PSO_HIPRIO */
                 CloseHandle(t);
             }
         }
@@ -15738,6 +16558,7 @@ static u64 ld_fd_wait(int* capped, int* closed, u32* pipes_out)
             break;
         }
         if (ld_uber_help()) continue;   /* UBER: a queued ubershader pipeline, made by this thread meanwhile */
+        if (ld_fd_self_build()) continue;   /* LD_FD_SELF: a queued build, made by this thread meanwhile */
         const LONG d = s_dq.done;
         WaitOnAddress((volatile VOID*)&s_dq.done, (PVOID)&d, sizeof d, 4);   /* the old path (RT_FREE=0): polled */
     }
@@ -15820,7 +16641,7 @@ static u32 ld_fd_resolve(ld_flush_reason reason)
         s_fd.sub[i] = (ID3D12CommandList*)h->list;
     }
     if (capped || (lost && !closed)) {
-        static int said;
+        static unsigned said;
         if (said++ < 32)
             fprintf(stderr, "[floor-zero] %s: frame %u, %u of %u deferred draws lost after %.0f ms (%u pipelines: "
                             "%s)\n", capped ? "WAIT CAP" : "defer", g_ld_frames, lost, n, (double)us / 1000.0, pipes,
@@ -16532,14 +17353,14 @@ static void ld_fsr3_vel_draw(ID3D12PipelineState* pso, int indexed, u32 n, u32 t
     if (e->state != 1) { s_fsr3.win_vel_skip++; return; }
     /* the variant never writes depth; the title's velocity draws may (into their own pass's zeta) */
     surface_t* t = &g.surfaces[target];
-    { static int logs;
+    { static unsigned logs;
       if (logs++ < 3) fprintf(stderr, "[fsr3] velocity draw: target 0x%X %ux%u fmt %d, depth test %u write %u func 0x%X, dsv %d\n",
                               t->offset, t->w, t->h, (int)t->fmt, rsx_dsp_reg(&g.rsx, M_DEPTH_TEST_ENABLE) & 1u,
                               rsx_dsp_reg(&g.rsx, M_DEPTH_WRITE) & 1u, rsx_dsp_reg(&g.rsx, M_DEPTH_FUNC), have_dsv); }
     if (!t->tex) return;
     D3D12_RESOURCE_DESC d; t->tex->lpVtbl->GetDesc(t->tex, &d);
     if (!fsr3_vel_target((unsigned)d.Width, d.Height)) {
-        static int logs; if (logs++ < 3) fprintf(stderr, "[fsr3] no velocity target %ux%u (heap %d depth %d)\n",
+        static unsigned logs; if (logs++ < 3) fprintf(stderr, "[fsr3] no velocity target %ux%u (heap %d depth %d)\n",
                                                  (unsigned)d.Width, d.Height, s_fsr3.heap != NULL, s_fsr3.rawdepth != NULL);
         s_fsr3.win_vel_skip++; return;
     }
@@ -16939,9 +17760,10 @@ static u64 ld_vtx_raw_sig(const rsx_vertex_layout_plan* L);   /* LD_VTX_RAW, bel
  * DRAWOPT_VERIFY=<n>: every n-th use computes them again and compares. */
 #define LD_FPS_N 2048u
 #define LD_FPS_SEED 0x46505353ull   /* "FPSS" */
-typedef struct {
+typedef struct ld_fps_s {
     u64 key; u32 size; int valid;
     u8* bytes; u32 cap;
+    u8 img, taps_st, taps[16];   /* LD_FP_1PASS: bytes has its constant slots zeroed; rsx_fp_texture_taps (as in ld_fp_memo_t) */
     u32 units, exp_units, alias; int uses_wpos;
     int sh_valid; u64 sh_seed, sh_hash;
     int gm_valid; u8 gm_masks[16]; u32 gm_units;
@@ -16949,12 +17771,18 @@ typedef struct {
 } ld_fps_t;
 static ld_fps_t s_fps[LD_FPS_N];
 static struct { long long look, hit, put, verified, bad; } s_fps_n;
+#include "rsx_ld_fps2way.h"   /* LD_FPS_2WAY: ld_fps_find, ld_fps_place */
 static ld_fps_t* ld_fps_entry(const ld_fp_memo_t* f)
 {
     if (!f->fps_key) return NULL;
-    ld_fps_t* e = &s_fps[f->fps_key & (LD_FPS_N - 1u)];
-    return e->valid && e->key == f->fps_key && e->size == f->size && rsx_fp_same_instructions(f->bytes, e->bytes, f->size)
-        ? e : NULL;
+    if (f->fe && f->fe->gen == f->fe_gen && g_ld_fp1 > 0) return f->fe;   /* LD_FP_1PASS: compared when it was read */
+    return ld_fps_find(f->fps_key, f->size, f->bytes, NULL);
+}
+static void ld_fps_copy(ld_fp_memo_t* f, const ld_fps_t* e)   /* what e keeps, for f with the same instructions */
+{
+    f->units = e->units; f->uses_wpos = e->uses_wpos; f->exp_units = e->exp_units; f->alias = e->alias;
+    if (e->sh_valid) { f->sh_valid = 1; f->sh_kind = 1; f->sh_seed = e->sh_seed; f->sh_hash = e->sh_hash; }
+    if (e->gm_valid) { f->gm_valid = 1; memcpy(f->gm_masks, e->gm_masks, sizeof f->gm_masks); f->gm_units = e->gm_units; }
 }
 /* A fresh copy f (just taken): its analyses from an earlier program with the
  * same instructions; 0 when there is none (the caller computes them). */
@@ -16992,12 +17820,9 @@ static int ld_fps_fill(ld_fp_memo_t* f)
     if (!k) return 0;
     k |= 1u;   /* never 0 */
     f->fps_key = k;
-    ld_fps_t* e = &s_fps[k & (LD_FPS_N - 1u)];
-    if (!e->valid || e->key != k || e->size != f->size || !rsx_fp_same_instructions(f->bytes, e->bytes, f->size))
-        return 0;
-    f->units = e->units; f->uses_wpos = e->uses_wpos; f->exp_units = e->exp_units; f->alias = e->alias;
-    if (e->sh_valid) { f->sh_valid = 1; f->sh_kind = 1; f->sh_seed = e->sh_seed; f->sh_hash = e->sh_hash; }
-    if (e->gm_valid) { f->gm_valid = 1; memcpy(f->gm_masks, e->gm_masks, sizeof f->gm_masks); f->gm_units = e->gm_units; }
+    ld_fps_t* e = ld_fps_find(k, f->size, f->bytes, NULL);
+    if (!e) return 0;
+    ld_fps_copy(f, e);
     s_fps_n.hit++;
     const int ve = ld_dopt_verify_every();
     if (ve && (s_fps_n.hit % (u32)ve) == 0) {
@@ -17013,20 +17838,86 @@ static int ld_fps_fill(ld_fp_memo_t* f)
     return 1;
 }
 /* After computing them for f: keep them for the next program with these instructions. */
-static void ld_fps_put(const ld_fp_memo_t* f)
+static ld_fps_t* ld_fps_put(const ld_fp_memo_t* f)
 {
-    if (!f->fps_key || !ld_dopt(DOPT_FPM)) return;
-    ld_fps_t* e = &s_fps[f->fps_key & (LD_FPS_N - 1u)];
+    if (!f->fps_key || !ld_dopt(DOPT_FPM)) return NULL;
+    ld_fps_t* e = ld_fps_place(f->fps_key);
     if (f->size > e->cap) {
         u8* nb = (u8*)realloc(e->bytes, f->size);
-        if (!nb) { e->valid = 0; e->gen++; return; }
+        if (!nb) { e->valid = 0; e->gen++; return NULL; }
         e->bytes = nb; e->cap = f->size;
     }
     memcpy(e->bytes, f->bytes, f->size);
     e->key = f->fps_key; e->size = f->size; e->valid = 1; e->gen++;
     e->units = f->units; e->uses_wpos = f->uses_wpos; e->exp_units = f->exp_units; e->alias = f->alias;
     e->sh_valid = 0; e->gm_valid = 0;
+    e->img = 0; e->taps_st = 0;   /* LD_FP_1PASS */
     s_fps_n.put++;
+    return e;
+}
+#include "rsx_ld_fp1pass.h"   /* LD_FP_1PASS: a new program read once */
+/* LD_HLSL_MEMO (v01.02, default on; =0 off; =2: every hit is made again and compared): the text the decompilers make for a
+ * program, kept by program and parameters. A pipeline key also holds blend, target format, cull ..., so entering an area asked
+ * for the same program's text again and again: a play session had 184 new keys in one frame, 82 ms of text on the walker with
+ * every pipeline already there. Only the decompilers' own output is kept; the per-key rewrites after it run as before.
+ * The walker only. Above LD_HLSL_MEMO_MB (48) everything is dropped and it starts over. */
+typedef struct { u64 k0, k1; char* text; u32 len; int ret; u32 extra; } ld_hm_t;
+#define LD_HM_SLOTS 8192u
+static ld_hm_t s_hm[LD_HM_SLOTS];
+static u32 s_hm_n; static u64 s_hm_bytes, s_hm_hit, s_hm_miss, s_hm_bad;
+static int ld_hm_mode(void)
+{
+    static int m = -1;
+    if (m < 0) { const char* e = getenv("LD_HLSL_MEMO"); m = e && e[0] ? atoi(e) : 1; }
+    return m;
+}
+static ld_hm_t* ld_hm_find(u64 k0, u64 k1)
+{
+    if (!k0) return NULL;
+    for (u32 i = (u32)(k0 >> 20);; i++) {
+        ld_hm_t* e = &s_hm[i & (LD_HM_SLOTS - 1u)];
+        if (!e->text) return NULL;
+        if (e->k0 == k0 && e->k1 == k1) return e;
+    }
+}
+static void ld_hm_put(u64 k0, u64 k1, const char* text, int ret, u32 extra)
+{
+    static u64 cap;
+    if (!cap) { const char* e = getenv("LD_HLSL_MEMO_MB"); cap = (u64)(e && atoi(e) > 0 ? atoi(e) : 48) << 20; }
+    const u32 len = (u32)strlen(text);
+    if (!k0 || ret <= 0) return;
+    if (s_hm_bytes + len + 1u > cap || s_hm_n >= LD_HM_SLOTS / 2u) {
+        for (u32 i = 0; i < LD_HM_SLOTS; i++) free(s_hm[i].text);
+        memset(s_hm, 0, sizeof s_hm);
+        s_hm_n = 0; s_hm_bytes = 0;
+    }
+    char* copy = (char*)malloc((size_t)len + 1u);
+    if (!copy) return;
+    memcpy(copy, text, (size_t)len + 1u);
+    u32 i = (u32)(k0 >> 20);
+    while (s_hm[i & (LD_HM_SLOTS - 1u)].text) i++;
+    s_hm[i & (LD_HM_SLOTS - 1u)] = (ld_hm_t){ k0, k1, copy, len, ret, extra };
+    s_hm_n++; s_hm_bytes += len + 1u;
+}
+/* A hit: the text into out. 0: not kept (or mode 2: make it, then ld_hm_check). */
+static int ld_hm_get(const ld_hm_t* e, char* out, size_t size, int* ret, u32* extra)
+{
+    if (!e) { s_hm_miss++; return 0; }
+    if (ld_hm_mode() == 2 || (size_t)e->len + 1u > size) return 0;
+    memcpy(out, e->text, (size_t)e->len + 1u);
+    *ret = e->ret; if (extra) *extra = e->extra;
+    s_hm_hit++;
+    return 1;
+}
+static void ld_hm_done(const ld_hm_t* e, u64 k0, u64 k1, const char* text, int ret, u32 extra)
+{
+    if (!e) { ld_hm_put(k0, k1, text, ret, extra); return; }
+    s_hm_hit++;   /* mode 2 */
+    if (e->ret != ret || e->extra != extra || strcmp(e->text, text) != 0) {
+        s_hm_bad++;
+        if (s_hm_bad <= 8) fprintf(stderr, "[hlsl-memo] WRONG: %016llx kept %u bytes, made %u\n",
+                                   (unsigned long long)k0, e->len, (u32)strlen(text));
+    }
 }
 static ID3D12PipelineState* get_pso_full(   /* get_pso (LD_PSO_SAME) below */
     const rsx_vertex_layout_plan* masked_layout, int packed_payload)
@@ -17055,6 +17946,8 @@ static ID3D12PipelineState* get_pso_full(   /* get_pso (LD_PSO_SAME) below */
         g_ld_fpm_why[fpm ? 0 : !sl->size ? 1 : (sl->loc != fp_loc || sl->off != fp_off) ? 2 : !sl->complete ? 3 : 4]++;
     }
     if (!fpm) fpm = ld_fp_memo_refresh(fp_loc, fp_off, &fp_uc);   /* LD_FP_MEMO_CONST */
+    if (!fpm) fpm = ld_fp1_take(fp_loc, fp_off);   /* LD_FP_1PASS */
+    fp_uc = ld_fp1_used(fpm, fp_uc);
     const u32 fp_size = fpm ? fpm->size : rsx_fp_program_size(fp_uc, 0x10000);
     if (!fp_size) {
         /* No END-bit instruction in 64 KB: the bytes at (location, offset) are
@@ -17467,6 +18360,12 @@ static ID3D12PipelineState* get_pso_full(   /* get_pso (LD_PSO_SAME) below */
      * program's, already in the key). Off or scale 1: 0, the key as before. */
     g_ld_cur_fx_units = ld_fx_units(tex16, g_ld_cur_fp_units & ~(cube_mask | volume_mask | ld_shadow_mask |
                                                                  g_ld_cur_surf_units));
+    g_ld_cur_fx_box = ld_fx_box_units(g_ld_cur_fx_units, fp_uc, fp_size, ld_gamma_masks);   /* LD_FX_BOX */
+    if (g_ld_cur_fx_box) {
+        static const u32 box_tag = 0x31425846u; /* "FXB1" */
+        key = fnv1a(&box_tag, sizeof(box_tag), key);
+        key = fnv1a(&g_ld_cur_fx_box, sizeof(g_ld_cur_fx_box), key);
+    }
     if (g_ld_cur_fx_units) {
         static const u32 fx_tag = 0x32585846u; /* "FXX2" (round 2) */
         key = fnv1a(&fx_tag, sizeof(fx_tag), key);
@@ -17601,7 +18500,16 @@ static ID3D12PipelineState* get_pso_full(   /* get_pso (LD_PSO_SAME) below */
     if (masked_layout && masked_layout->raw)
         for (u32 s = 0; s < masked_layout->count; s++)
             raw_kind_by_attr[masked_layout->attrs[s]] = masked_layout->raw_kind[s];
-    const int vi = masked_layout && masked_layout->raw == 2
+    int vi = 0, vi_kept = 0;
+    u64 vk0 = 0, vk1 = 0; const ld_hm_t* ve = NULL;
+    if (ld_hm_mode() && masked_layout && !masked_layout->raw) {
+        const u32 par[4] = { vp_instrs, vtex_mask, masked_layout->mask, rsx_dsp_vp_start(&g.rsx) };
+        vk0 = fnv1a(vp_uc, vp_instrs * 16u, fnv1a(par, sizeof par, 0x56503031ull)) | 1ull;
+        vk1 = fnv1a(vp_uc, vp_instrs * 16u, fnv1a(par, sizeof par, 0x9E3779B97F4A7C15ull));
+        ve = ld_hm_find(vk0, vk1);
+        vi_kept = ld_hm_get(ve, vs_hlsl, sizeof vs_hlsl, &vi, NULL);
+    }
+    if (!vi_kept) vi = masked_layout && masked_layout->raw == 2
         ? rsx_vp_decompile_pulled(   /* GP_PULL */
             vp_uc, vp_instrs * 16, vtex_mask, masked_layout->mask,
             raw_kind_by_attr, (const signed char*)masked_layout->slot_by_attr, vs_hlsl, sizeof(vs_hlsl))
@@ -17615,6 +18523,7 @@ static ID3D12PipelineState* get_pso_full(   /* get_pso (LD_PSO_SAME) below */
             vs_hlsl, sizeof(vs_hlsl))
         : rsx_vp_decompile_ex(
             vp_uc, vp_instrs * 16, vtex_mask, vs_hlsl, sizeof(vs_hlsl));
+    if (vk0 && !vi_kept) ld_hm_done(ve, vk0, vk1, vs_hlsl, vi, 0);
     /* PSO-HOLD (test; default off) LD_FP_DUMP=<dir>: each fragment program's ucode, once per content, as
      * <dir>\<fnv64>.fp (what the game handed the RSX), to look for the programs in the game's data files. */
     { static const char* dd = (const char*)1;
@@ -17635,7 +18544,24 @@ static ID3D12PipelineState* get_pso_full(   /* get_pso (LD_PSO_SAME) below */
     u32 decompiled_constant_count = 0;
     int fi;
     if (ld_fp_constants_buffered()) {
-        fi = ld_shadow_mask
+        u64 fk0 = 0, fk1 = 0; const ld_hm_t* fe = NULL; int fi_kept = 0;
+        fi = 0;
+        if (ld_hm_mode()) {
+            const u32 par[8] = { fp_size, fp_ctrl, cube_mask, ld_shadow_mask, ld_gamma_units, volume_mask, expand_mask, noexpand_mask };
+            for (int k = 0; k < 2; k++) {
+                u64 h = fnv1a(par, sizeof par, k ? 0x9E3779B97F4A7C15ull : 0x46503031ull);
+                h = fnv1a(ld_gamma_masks, sizeof ld_gamma_masks, h);
+                if (ld_shadow_mask) h = fnv1a(ld_shadow, sizeof ld_shadow, h);
+                h = rsx_fp_structural_hash(fp_uc, fp_size, h);
+                if (k) fk1 = h; else fk0 = h ? h | 1ull : 0;
+            }
+            if (!fk1) fk0 = 0;   /* a program the hash refuses */
+            if (fk0) {
+                fe = ld_hm_find(fk0, fk1);
+                fi_kept = ld_hm_get(fe, ps_hlsl, sizeof ps_hlsl, &fi, &decompiled_constant_count);
+            }
+        }
+        if (!fi_kept) fi = ld_shadow_mask
             ? rsx_fp_decompile_buffered_shadow_color_ex(
                 fp_uc, fp_size, fp_ctrl, cube_mask, ld_shadow, ld_gamma_masks, ps_hlsl,
                 sizeof(ps_hlsl), &decompiled_constant_count)
@@ -17646,6 +18572,7 @@ static ID3D12PipelineState* get_pso_full(   /* get_pso (LD_PSO_SAME) below */
             : rsx_fp_decompile_buffered_ex(
                 fp_uc, fp_size, fp_ctrl, cube_mask, ps_hlsl,
                 sizeof(ps_hlsl), &decompiled_constant_count);
+        if (fk0 && !fi_kept) ld_hm_done(fe, fk0, fk1, ps_hlsl, fi, decompiled_constant_count);
         if (fi > 0 &&
             decompiled_constant_count != g.fp_constants.count)
             fi = -1;
@@ -17709,7 +18636,7 @@ static ID3D12PipelineState* get_pso_full(   /* get_pso (LD_PSO_SAME) below */
                 fprintf(stderr, "[surf-scale] units=0x%X patched=%d\n", g_ld_cur_surf_units, np);
             if (np < 0) fi = -1;
         }
-        { static int n = 0;
+        { static unsigned n = 0;
           if (ld_shadow_mask && n++ < 8)
               fprintf(stderr, "[shadow] mask=0x%X fi=%d scale0=%.3fx%.3f\n", ld_shadow_mask, fi,
                       ld_shadow_scale[__builtin_ctz(ld_shadow_mask)][0],
@@ -17738,7 +18665,7 @@ static ID3D12PipelineState* get_pso_full(   /* get_pso (LD_PSO_SAME) below */
         if (fi > 0) {
             const int np = rsx_fp_apply_unnorm_scale(
                 ps_hlsl, sizeof(ps_hlsl), unnorm_mask, unnorm_dim, cube_mask | volume_mask);
-            { static int n = 0;
+            { static unsigned n = 0;
               if (n++ < 8)
                   fprintf(stderr, "[unnorm] mask=0x%X cube=0x%X dim0=%ux%u"
                                   " patched=%d\n",
@@ -17763,14 +18690,14 @@ static ID3D12PipelineState* get_pso_full(   /* get_pso (LD_PSO_SAME) below */
     if (fi > 0 && shader_window) {
         const int nw = rsx_fp_apply_shader_window_scaled(ps_hlsl, sizeof(ps_hlsl), shader_window,
                                                          g_ld_rs > 1u ? "fp_alpha.y" : NULL);
-        { static int n = 0;
+        { static unsigned n = 0;
           if (n++ < 8)
               fprintf(stderr, "[wpos] shader_window=0x%05X rewrote %d reads\n", shader_window, nw); }
         if (nw < 0) fi = -1;
     }
     if (fi > 0 && g_ld_cur_fx_units) {   /* LD_FULLRES_FX */
-        const int nf = ld_apply_fullres_fx(ps_hlsl, sizeof(ps_hlsl), g_ld_cur_fx_units, g_ld_rs, ld_gamma_masks);
-        { static int n = 0;
+        const int nf = ld_apply_fullres_fx(ps_hlsl, sizeof(ps_hlsl), g_ld_cur_fx_units, g_ld_rs, ld_gamma_masks, g_ld_cur_fx_box);
+        { static unsigned n = 0;
           if (nf != 0 && n++ < 24)
               fprintf(stderr, "[fullres-fx] units=0x%X taps rewritten=%d (scale %u)\n",
                       g_ld_cur_fx_units, nf, g_ld_rs); }
@@ -17959,6 +18886,15 @@ static ID3D12PipelineState* get_pso_full(   /* get_pso (LD_PSO_SAME) below */
     g.psos[slot].urged = 0;
     s_fr.keys++;
     if (xl0) { s_dg.xl_us += ps3_qpc_us() - xl0; s_dg.xl_n++; }
+    if (ld_hm_mode()) {
+        static u64 next = 250;
+        if (s_hm_hit + s_hm_miss >= next) {
+            next = (s_hm_hit + s_hm_miss) * 2u;
+            fprintf(stderr, "[hlsl-memo] texts asked %llu: kept ones used %llu, made %llu, wrong %llu; %u texts, %llu KiB\n",
+                    (unsigned long long)(s_hm_hit + s_hm_miss), (unsigned long long)s_hm_hit, (unsigned long long)s_hm_miss,
+                    (unsigned long long)s_hm_bad, s_hm_n, (unsigned long long)(s_hm_bytes >> 10));
+        }
+    }
     if (fi > 0 && ld_u3px_on()) {   /* UBER3 LD_UBER3_PXSTAT: the slot's program and knobs, as the twin request below */
         rsx_fp_uber_knobs u3k;
         memset(&u3k, 0, sizeof u3k);
@@ -18199,11 +19135,14 @@ static u32 ld_pso_same_surf_probe(void)
 {
     const u32 units = g_ld_cur_fp_units;
     if (!units || !ld_surf_alias() || !ld_fp_constants_buffered()) return 0;
+    u32 kept = 0;
+    const int asked = ld_spm_ask(units, &kept);   /* LD_SURF_PROBE_MEMO */
+    if (asked == 1) return kept;
     rsx_dsp_texture tex16[RSX_DSP_NUM_TEXTURES];
     memset(tex16, 0, sizeof tex16);
     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++)
         if ((units >> u) & 1u) rsx_dsp_get_texture(&g.rsx, u, &tex16[u]);
-    return ld_surf_scale_units(tex16, units);
+    return ld_spm_note(asked, units, kept, ld_surf_scale_units(tex16, units));
 }
 static int ld_pso_same_depth_units(void)   /* an enabled DEPTH24_D8/DEPTH16 (float) unit */
 {
@@ -18310,7 +19249,8 @@ static void ld_pso_same_take(ID3D12PipelineState* pso, const rsx_vertex_layout_p
     u32 loc = 0;
     const u32 off = rsx_dsp_fragment_program(&g.rsx, &loc);
     const u8* p = NULL;
-    ld_fp_memo_t* fpm = ld_fp_memo_find(loc, off, &p);
+    ld_fp_memo_t* fpm = ld_fp1_last(loc, off);   /* LD_FP_1PASS: the entry get_pso_full just used */
+    if (!fpm) fpm = ld_fp_memo_find(loc, off, &p);
     if (!fpm) return;
     s_pso_same.epoch = g_rsx_dsp_pso_epoch;
     s_pso_same.pso = pso;
@@ -18366,6 +19306,7 @@ typedef struct {
     ld_fps_t* fe; u32 fe_gen;         /* the instructions (NULL: this copy only) */
     ld_pso_metadata meta;
     float alpha_ref; int shadow_cb; u32 surf_units;
+    u32 fx_box; u64 fx_gm;            /* LD_FX_BOX */
     float shadow_scale[16][2], shadow_edge[16][2];
 } ld_psc_t;
 static struct {
@@ -18408,6 +19349,7 @@ static ld_fp_memo_t* ld_psc_program(u32 loc, u32 off)
     if (!p) return NULL;
     ld_fp_memo_t* f = ld_fp_memo_find(loc, off, &p);
     if (!f) f = ld_fp_memo_refresh(loc, off, &p);
+    if (!f) f = ld_fp1_take(loc, off);   /* LD_FP_1PASS */
     if (!f) {
         const u32 size = rsx_fp_program_size(p, 0x10000);
         if (!size || !(p = guest_ptr(loc, off, size))) return NULL;
@@ -18483,6 +19425,7 @@ static ID3D12PipelineState* ld_psc_find(const rsx_vertex_layout_plan* ml, int pa
     g_ld_cur_fp_units = fpm->units; g_ld_cur_fp_alias = fpm->alias;
     g.fp_alpha_ref = e->alpha_ref;
     g_ld_cur_shadow_cb = e->shadow_cb; g_ld_cur_surf_units = e->surf_units;
+    g_ld_cur_fx_box = e->fx_box; g_ld_cur_fx_gm = e->fx_gm;
     memcpy(g_ld_cur_shadow_scale, e->shadow_scale, sizeof g_ld_cur_shadow_scale);
     memcpy(g_ld_cur_shadow_edge, e->shadow_edge, sizeof g_ld_cur_shadow_edge);
     s_pso_same = in;
@@ -18496,6 +19439,7 @@ static ID3D12PipelineState* ld_psc_find(const rsx_vertex_layout_plan* ml, int pa
         c0.count = g.fp_constants.count;
         memcpy(c0.values, g.fp_constants.values, (size_t)c0.count * 16u);
         const u32 un0 = g_ld_cur_fp_units, al0 = g_ld_cur_fp_alias, su0 = g_ld_cur_surf_units;
+        const u32 fb0 = g_ld_cur_fx_box; const u64 fg0 = g_ld_cur_fx_gm;
         const int sc0 = g_ld_cur_shadow_cb;
         const float ar0 = g.fp_alpha_ref;
         memcpy(ss0, g_ld_cur_shadow_scale, sizeof ss0); memcpy(se0, g_ld_cur_shadow_edge, sizeof se0);
@@ -18511,6 +19455,7 @@ static ID3D12PipelineState* ld_psc_find(const rsx_vertex_layout_plan* ml, int pa
         LD_PSC_CMP(g.fp_constants.count == c0.count && !memcmp(g.fp_constants.values, c0.values, (size_t)c0.count * 16u),
                    "constants");
         LD_PSC_CMP(g_ld_cur_fp_units == un0 && g_ld_cur_fp_alias == al0 && g_ld_cur_surf_units == su0, "units");
+        LD_PSC_CMP(g_ld_cur_fx_box == fb0 && g_ld_cur_fx_gm == fg0, "fx_box");
         LD_PSC_CMP(g_ld_cur_shadow_cb == sc0 && !memcmp(ss0, g_ld_cur_shadow_scale, sizeof ss0) &&
                    !memcmp(se0, g_ld_cur_shadow_edge, sizeof se0), "shadow");
         LD_PSC_CMP(!memcmp(&ar0, &g.fp_alpha_ref, sizeof ar0), "alpha_ref");
@@ -18537,10 +19482,12 @@ static void ld_psc_put(ID3D12PipelineState* pso)
     e->meta = g_ld_current_pso;
     e->alpha_ref = g.fp_alpha_ref;
     e->shadow_cb = g_ld_cur_shadow_cb; e->surf_units = g_ld_cur_surf_units;
+    e->fx_box = g_ld_cur_fx_box; e->fx_gm = g_ld_cur_fx_gm;
     memcpy(e->shadow_scale, g_ld_cur_shadow_scale, sizeof e->shadow_scale);
     memcpy(e->shadow_edge, g_ld_cur_shadow_edge, sizeof e->shadow_edge);
     s_psc.put++;
 }
+#include "rsx_ld_psocount.h"   /* LD_PSO_COUNT: would a table by get_pso_full's inputs answer? (counts only) */
 
 static ID3D12PipelineState* get_pso_body(const rsx_vertex_layout_plan* masked_layout, int packed_payload);
 static ID3D12PipelineState* get_pso(
@@ -18573,6 +19520,7 @@ static ID3D12PipelineState* get_pso_body(
                 pso = get_pso_full(masked_layout, packed_payload);
                 ld_pso_same_take(pso, masked_layout, packed_payload, 0);
                 if (psc) ld_psc_put(pso);
+                ld_pso_count(masked_layout, packed_payload, pso);   /* LD_PSO_COUNT */
             }
         }
     } else {
@@ -19202,6 +20150,8 @@ static int reserve_refs(u32 count)
     return 1;
 }
 
+#include "rsx_vtx_run.h"   /* LD_VTX_RUN: the range form without its list of references */
+
 /* Indexed draws convert the vertex RANGE their indices span.
  *
  * The per-index path made a reference per index, collapsed the repeats
@@ -19334,7 +20284,8 @@ static int w2_idx_collect(void)
         if (bad) return r;   /* keep today's result */
         dc.n_cuts = 0;
     }
-    if (rsx_vertex_fast_switch())
+    if (ld_vrun_take(lo, base_index, range)) ;   /* LD_VTX_RUN */
+    else if (rsx_vertex_fast_switch())
         rsx_vertex_fill_run_refs(dc.refs, lo, base_index, range);
     else
         for (u32 i = 0; i < range; i++) { dc.refs[i].vertex_id = lo + i; dc.refs[i].base_index = base_index; }
@@ -19396,7 +20347,8 @@ static int ld_collect_index_range_old(void)
     if (!n) { dc.n_refs = 0; return 0; }
     const u32 range = hi - lo + 1u;
     if (hi >= lo && range <= n && reserve_refs(range)) {
-        if (rsx_vertex_fast_switch())   /* LD_VTX_FAST: the same references, 4 a store */
+        if (ld_vrun_take(lo, base_index, range)) ;   /* LD_VTX_RUN */
+        else if (rsx_vertex_fast_switch())   /* LD_VTX_FAST: the same references, 4 a store */
             rsx_vertex_fill_run_refs(dc.refs, lo, base_index, range);
         else
             for (u32 i = 0; i < range; i++) { dc.refs[i].vertex_id = lo + i; dc.refs[i].base_index = base_index; }
@@ -19946,6 +20898,7 @@ static void gp_check_record(D3D12_GPU_VIRTUAL_ADDRESS va)
     L->lpVtbl->SetComputeRootShaderResourceView(L, 1, s_gp_tab_va);
     L->lpVtbl->SetComputeRootUnorderedAccessView(L, 2, s_gpc_uav->lpVtbl->GetGPUVirtualAddress(s_gpc_uav));
     L->lpVtbl->SetComputeRoot32BitConstants(L, 3, 40, cd, 0);
+    if (s_gp.on) ld_gp_other(4u);   /* LD_GPU_PASS */
     LD_CL(Dispatch, (n * cnt + 63u) / 64u, 1, 1);
     D3D12_RESOURCE_BARRIER b;
     memset(&b, 0, sizeof b);
@@ -20204,6 +21157,8 @@ static void gp_setup(void)
 
 /* GOWA_EDGE_GPU (v00.29): EDGE's vertex lighting on the GPU, a compute pass before each batch's draws */
 #include "rsx_edge_light.h"
+/* GOWA_EDGE_GPU_SKIP: what that pass writes over is not converted; and LD_VTX_RUN's other half (v00.99) */
+#include "rsx_vtx_late.h"
 
 /* walkfast WF_FPLAN (see edits\e3_fplan.py) */
 static int s_wf_fplan = -1, s_wf_fplan_check;
@@ -20249,6 +21204,7 @@ static void fetch_batches_hoisted(
     const rsx_vertex_layout_plan* layout, int packed_payload)
 {
     int range_form = -1;
+    ld_vrun_begin(packed_payload && layout->stride);   /* LD_VTX_RUN */
     if (g_ld_edge_wait && dc.n_idx) {   /* GPU-EDGE: the index data must be in guest memory */
         rsx_dsp_index_array ia;
         rsx_dsp_get_index_array(&g.rsx, &ia);
@@ -20359,7 +21315,7 @@ static void fetch_batches_hoisted(
         &dc.fetch_plan, &g.rsx, layout,
         (rsx_vertex_guest_ptr_fn)g.guest_ptr, g.guest_user);
     rsx_vertex_fetch_plan_set_inline(&dc.fetch_plan, &g.rsx, dc.inl, dc.inl_bytes);
-    rsx_vertex_fetch_plan_prepare(&dc.fetch_plan, dc.refs, dc.n_refs);
+    ld_vrun_prepare();   /* rsx_vertex_fetch_plan_prepare (LD_VTX_RUN) */
     /* LD_VTX_RAW: refs are one run of consecutive vertices. */
     if (g_ld_edge_wait) {   /* GPU-EDGE: the vertex data must be in guest memory */
         for (int i = 0; i < RSX_DSP_NUM_VERTEX_ATTR; i++) {
@@ -20375,6 +21331,7 @@ static void fetch_batches_hoisted(
     if (range_form == 1 && !ld_range_plan_ok(layout)) {
         w2_idx_materialize();   /* W2_IDX */
         run = 0;
+        s_vr.on = 0;   /* LD_VTX_RUN: a list from here on (element 0 is there) */
         /* Back to the per-index form, from the occurrence map. */
         const u32 lo = dc.refs[0].vertex_id, base_index = dc.refs[0].base_index;
         const u32 n = dc.n_source_refs;
@@ -20439,6 +21396,8 @@ static void fetch_batches_hoisted(
             dc.vx_pending = 1;
         } else if (batch && layout->stride && !verify && wk_vdirect_ok(layout)) {
             dc.wk_vdefer = 1; s_wk_n[0]++;   /* SPEED-W W_VDIRECT: converted at the upload */
+        } else if (batch && layout->stride && !verify && ld_vl_defer(layout)) {
+            /* GOWA_EDGE_GPU_SKIP: converted once ld_eg_note_draw has said what of it is read (ld_vl_upload) */
         } else if (batch && layout->stride) {
             const int edge = ld_edge_noread_ab() && ld_draw_is_edge(&dc.fetch_plan);
             if (edge) g_ld_edge_draws++;
@@ -20447,7 +21406,7 @@ static void fetch_batches_hoisted(
                 if (edge && g_ld_edge_noread_on) g_ld_edge_noread_draws++; else g_w2_noread_draws++;
             } else {
                 LD_NEST_B(t_vf);   /* DRAW-COST: LD_DRAW_PROF nested timer 8 */
-                const int fok = gg2_vfetch(&dc.fetch_plan, dc.refs, dc.n_refs, dc.compact_verts);
+                const int fok = ld_vtx_convert();   /* gg2_vfetch (LD_VTX_RUN) */
                 LD_NEST_E(8, t_vf);
                 if (g_ldp_on > 0) g_ldp_vverts += dc.n_refs;
                 if (!fok) {
@@ -21517,7 +22476,7 @@ static void ld_fsr3_scene_draw(u32 target, u32 zslot, const rsx_dsp_surface* sf,
     if (!zdepth_snapshot(zslot) || !z->snapshot) return;
     D3D12_RESOURCE_DESC d; z->snapshot->lpVtbl->GetDesc(z->snapshot, &d);
     if ((u32)d.Width < dw || d.Height < dh || d.Format != DXGI_FORMAT_R32_FLOAT) {
-        static int logs; if (logs++ < 2) fprintf(stderr, "[fsr3] depth snapshot %ux%u fmt %d, scene %ux%u: no camera\n",
+        static unsigned logs; if (logs++ < 2) fprintf(stderr, "[fsr3] depth snapshot %ux%u fmt %d, scene %ux%u: no camera\n",
                                                   (u32)d.Width, d.Height, (int)d.Format, dw, dh);
         return;
     }
@@ -22602,6 +23561,24 @@ static int ld_target_surface_unavailable(void)
 }
 
 static void ld_state_watch_draw(void);
+static u64 live_legacy_pso_key(void);
+/* LD_GPU_PASS=2: the next draw's pipeline, by the key LD_HLSL_DUMP names its files with; the first time a pipeline is
+ * met for a draw of few triangles (a full-screen pass), its textures. */
+static void ld_gp_draw_pso(u32 n_tri)
+{
+    const u64 k = live_legacy_pso_key();
+    ld_gp_pso(k);
+    static u64 seen[4096]; static u32 ns;
+    if (n_tri > 4u) return;
+    for (u32 i = 0; i < ns; i++) if (seen[i] == k) return;
+    if (ns < 4096u) seen[ns++] = k;
+    char b[1200]; int o = 0; b[0] = 0;
+    for (u32 u = 0; u < 16u && o < 1100; u++) {
+        rsx_dsp_texture t; rsx_dsp_get_texture(&g.rsx, u, &t);
+        if (t.enabled) o += snprintf(b + o, sizeof b - (size_t)o, " t%u=%s%08X %ux%u f%02X m%u", u, t.location ? "main " : "", t.offset, t.width, t.height, t.format, t.mipmaps);
+    }
+    fprintf(stderr, "[gpu-pass-tex] pso %016llX target %08X %ux%u tris %u:%s%c", (unsigned long long)k, s_gp.cur.off, s_gp.cur.w, s_gp.cur.h, n_tri, b, 10);
+}
 /* LD_DEPTH_BOUNDS: this draw's range (dynamic; the PSO enables the test). */
 static void ld_depth_bounds_set(int rec_filter)
 {
@@ -22864,7 +23841,7 @@ static int ld_draw_reuse_try(u32 prim, u32 n_tri, int indexed, u32 vertex_stride
     if (dc.raw == 2) gp_bind_vb(gg2_rec_va(2, g.vb) + g.vb_used);   /* GP_PULL */
     else if (vertex_stride) {
         D3D12_VERTEX_BUFFER_VIEW vbv;
-        vbv.BufferLocation = ld_eg_vb(gg2_rec_va(2, g.vb) + g.vb_used);   /* GOWA_EDGE_GPU: the lit copy */
+        vbv.BufferLocation = ld_vl_vb(gg2_rec_va(2, g.vb) + g.vb_used);   /* GOWA_EDGE_GPU: the lit copy */
         vbv.StrideInBytes = vertex_stride;
         vbv.SizeInBytes = (u32)vb_bytes;
         LD_CL(IASetVertexBuffers, 0, 1, &vbv);
@@ -22993,16 +23970,22 @@ typedef struct {
     LONG tok;                  /* OCCL=2 (pred 4): its slot's token at the deferred GET (generation, state 4) */
     u64 q_last;                /* the query index of its last part (OCCL=2: in a submitted list once < q_resolved) */
 } ld_oc_seg_t;
-/* OCCL=1: the two report banks the RenderJobs queries go to (IO 0x23FD00 and +0x20000, 1,024 slots of 16 bytes
- * each; ~912 used), as one index 0..2047, or -1 for any other report. */
-#define OC_NAS   2048u
+/* OCCL=1: the two report banks the RenderJobs queries go to (IO 0x23FD00 and +0x20000, 8,192 slots of 16 bytes
+ * each: the title allocates 0x40000 bytes and counts from 0 in each frame's bank), as one index, or -1 for any other
+ * report. v01.02: all 8,192 (OCCL_SLOTS; 1,024 before: a heavy frame of chapter 3 has ~1,260 reports, and those past the
+ * 1,024th were always answered "visible"). The bank is the lowest bit, so the slots in use are 0 .. ld_oc_nas() - 1. */
+#define OC_NAS   16384u
 #define OC_BANK0 0x23FD00u
+static u32 s_oc_slots = 8192u;          /* OCCL_SLOTS: slots a bank whose counts go back to the game */
+static volatile u32 s_oc_hi;            /* the highest slot index given out so far + 1 (only grows) */
 static int ld_oc_aidx(u32 off)
 {
     const u32 d = off - OC_BANK0, b = d >> 17, o = d & 0x1FFFFu;
-    if (b > 1u || o >= 0x4000u || (off & 15u)) return -1;
-    return (int)((b << 10) | (o >> 4));
+    if (b > 1u || (o >> 4) >= s_oc_slots || (off & 15u)) return -1;
+    return (int)(((o >> 4) << 1) | b);
 }
+/* What the loops over the slots scan: a slot's index is counted before its token is set (rsx_live_draw_occl_get). */
+static u32 ld_oc_nas(void) { return s_oc_hi; }
 /* cellGcmSys.c: the value word (+8) of a report in guest memory, written as GET_REPORT writes it / read raw. */
 extern void gcm_occl_put_value(u32 rea, u32 v);
 extern u32 gcm_occl_peek_value(u32 rea);
@@ -23067,11 +24050,17 @@ static struct {
      * submitted early (ld_flush_async) and its count goes in when it has resolved; the job manager polls. */
     int true_mode, flush_n, flush_us, timeout_ms;
     u32 defer_n, draw_tick, inflight;
+    int kick_us, kick_min, late_pct;   /* v00.99: OCCL_KICK_US, OCCL_KICK_MIN, OCCL_LATE_PCT */
+    /* v00.99, lab "occl kickq|owed|leave": kick_open: a kick may end an open query part (the next draw opens the next one;
+     * parts of a segment add up); fence_owed: a pass end waits for the newest list with owed GETs, not for the newest
+     * list; leave: that wait ends when the park the walker stands on is rewritten. */
+    int kick_open, fence_owed, leave;
+    u32 kick_tick; u64 kick_t0, kick_fv, a_kicks;
     u64 defer_t0, defer_fence, last_def_gt, ev_target;   /* ev_target: the highest fence s_oc_event is registered for */
     volatile u64 sl_gt[OC_NAS];   /* OCCL=2: when a deferred slot's GET came (us), for the watchdog */
     u64 a_def, a_def_land0, a_def_landc, a_def_late, a_def_notpend, a_aflush, a_aflush_fail, a_pass_wait_us, a_pass_waits,
         a_def_lat[6], a_def_super, a_def_now, a_def_nolist, a_def_overdue, a_def_stale, a_def_stale0, a_def_other,
-        a_pass_cap, a_pass_stale, a_get_stale_seg, a_def_gov, a_gov_susp,
+        a_pass_cap, a_pass_left, a_pass_stale, a_get_stale_seg, a_def_gov, a_gov_susp,
         a_def_prevwd, a_sync_reset;   /* merge 0.1.17a: R2 (previous use the watchdog's), R4 (allocators freed at a full flush) */
     /* OCCL=2 governor (OCCL_GOV): watchdog answers above OCCL_GOV_PCT % of the deferred GETs in half a second (a GPU
      * that does not keep up) -> no deferring for gov_hold ms (doubling while it repeats, up to 30 s) */
@@ -23216,7 +24205,7 @@ static void ld_oc_stress_foreign(void)
     if (s_st.watch_at) return;
     s_st.next_foreign = g_ld_frames + (u32)s_st.foreign;
     s_st.watch_n = 0;
-    for (u32 i = 0; i < OC_NAS && s_st.watch_n < 256u; i++) {
+    for (u32 i = 0, n = ld_oc_nas(); i < n && s_st.watch_n < 256u; i++) {
         const LONG t = s_oc.sl_tok[i];
         if (OC_ST(t) == 4u) { s_st.watch_i[s_st.watch_n] = i; s_st.watch_t[s_st.watch_n] = t; s_st.watch_n++; }
     }
@@ -23289,10 +24278,20 @@ static int ld_oc_on(void)
             v = getenv("OCCL_FLUSH_N");     s_oc.flush_n = v ? atoi(v) : 128;
             v = getenv("OCCL_FLUSH_US");    s_oc.flush_us = v ? atoi(v) : 1000;
             v = getenv("OCCL_TIMEOUT_MS");  s_oc.timeout_ms = v ? atoi(v) : 8;
+            v = getenv("OCCL_KICK_US");     s_oc.kick_us = v ? atoi(v) : 0;
+            v = getenv("OCCL_KICK_MIN");    s_oc.kick_min = v ? atoi(v) : 192;
+            v = getenv("OCCL_LATE_PCT");    s_oc.late_pct = v ? atoi(v) : 2;
+            /* measured on the PS5, third area, there and back: OCCL_KICK_OPEN=1 42.4 fps against 43.1; OCCL_LEAVE=1 the
+             * same 42.4-42.8 with three times the late answers (the wait keeps the GPU from falling behind);
+             * OCCL_FENCE_OWED=1 the same with fewer late answers */
+            v = getenv("OCCL_KICK_OPEN");   s_oc.kick_open = v ? atoi(v) : 0;
+            v = getenv("OCCL_FENCE_OWED");  s_oc.fence_owed = v ? atoi(v) : 1;
+            v = getenv("OCCL_LEAVE");       s_oc.leave = v ? atoi(v) : 0;
             if (s_oc.true_mode && s_oc.poll > 16) s_oc.poll = 16;
             if (s_oc.true_mode) {
                 s_oc.late_write = 0;   /* OCCL=2: an answered word never changes later (review finding 7) */
                 if (s_oc.timeout_ms < 1) s_oc.timeout_ms = 1;
+                v = getenv("OCCL_SLOTS");            s_oc_slots = v && atoi(v) > 0 && atoi(v) <= 8192 ? (u32)atoi(v) : 8192u;
                 v = getenv("OCCL_GOV");              s_oc.gov = v ? atoi(v) : 1;
                 v = getenv("OCCL_GOV_PCT");          s_oc.gov_pct = v && atoi(v) > 0 ? atoi(v) : 5;
                 v = getenv("OCCL_GOV_HOLD_MS");      s_oc.gov_hold_ms = v && atoi(v) > 0 ? atoi(v) : 2000;
@@ -23470,13 +24469,13 @@ static void ld_oc_valve_check(void)
         u64 fixed = 0;
         s_oc.valve_until = now + (u32)s_oc.cut_frames;
         s_oc.a_valves++;
-        for (u32 i = 0; i < OC_NAS; i++)
+        for (u32 i = 0, n = ld_oc_nas(); i < n; i++)
             if (s_oc.sl_rea[i] && now - s_oc.sl_gfr[i] <= 3u && gcm_occl_cas_value(s_oc.sl_rea[i], 0u, 0xFFFFu)) {
                 s_oc.sl_wv[i] = 0xFFFFu;
                 fixed++;
             }
         s_oc.a_valve_fixed += fixed;
-        static int vn;
+        static unsigned vn;
         if (vn++ < 40)
             fprintf(stderr, "[occl] cut valve at frame %u (results of frame %u): %llu of %llu predicted hidden were visible; "
                             "%llu zeros undone%c", now, s_oc.cut_fr, (unsigned long long)s_oc.cut_flip,
@@ -23760,7 +24759,7 @@ static int ld_oc_gov_hold(void)
     const u64 d = s_oc.def_total - s_oc.gov_def0, w = (u64)(to - s_oc.gov_to0);
     s_oc.gov_t0 = now; s_oc.gov_def0 = s_oc.def_total; s_oc.gov_to0 = to;
     if (d < 64u) return 0;
-    if (w * 100u <= (u64)s_oc.gov_pct * d) { s_oc.gov_hold = 0; return 0; }
+    if (w * 100u <= (u64)s_oc.gov_pct * d) { s_oc.gov_hold = s_oc.gov_hold / 2u >= (u64)s_oc.gov_hold_ms ? s_oc.gov_hold / 2u : 0; return 0; }   /* v00.99: step by step: a GPU a frame behind is not tried every 2 s again after one good half second */
     s_oc.gov_hold = s_oc.gov_hold ? (s_oc.gov_hold * 2u > 30000u ? 30000u : s_oc.gov_hold * 2u) : (u64)s_oc.gov_hold_ms;
     s_oc.gov_until = now + s_oc.gov_hold * 1000u;
     s_oc.a_gov_susp++;
@@ -23779,7 +24778,7 @@ static int ld_oc_gov_hold(void)
                     s_oc.gov_trips, s_oc.gov_trip_win_s, 10);
         }
     }
-    static int gn;
+    static unsigned gn;
     if (gn++ < 20) {   /* merge 0.1.17a: with the GPU's progress, to tell a late GPU from late collecting */
         const u64 done = g.fence ? g.fence->lpVtbl->GetCompletedValue(g.fence) : 0;
         const u64 bt = s_oc_wd_beat_us;
@@ -23808,16 +24807,26 @@ void ld_oc_lab(const char* arg, char* out, size_t size)
         else if (!strcmp(key, "hold") && val > 0) s_oc.gov_hold_ms = val;
         else if (!strcmp(key, "trips")) { s_oc.gov_trips_max = val; if (val <= 0) s_oc.gov_off = 0; }
         else if (!strcmp(key, "timeout") && val > 0) s_oc.timeout_ms = val;
+        else if (!strcmp(key, "slots") && val > 0 && val <= 8192) s_oc_slots = (u32)val;
+        else if (!strcmp(key, "kick")) s_oc.kick_us = val;
+        else if (!strcmp(key, "kickmin") && val > 0) s_oc.kick_min = val;
+        else if (!strcmp(key, "kickq")) s_oc.kick_open = val;
+        else if (!strcmp(key, "owed")) s_oc.fence_owed = val;
+        else if (!strcmp(key, "leave")) s_oc.leave = val;
+        else if (!strcmp(key, "late")) { s_oc.late_pct = val; if (val <= 0) s_oc.gov_off = 0; }
+        else if (!strcmp(key, "flushus") && val > 0) s_oc.flush_us = val;
+        else if (!strcmp(key, "flushn") && val > 0) s_oc.flush_n = val;
         s_oc.gov_until = 0;
         s_oc.gov_hold = 0;
         fprintf(stderr, "[lab] occl %s %d%c", key, val, 10);
     }
     const u64 now = ps3_qpc_us();
     snprintf(out, size, "occl: mode %d, watchdog %d ms, governor %d (above %d%% late in half a second: no deferring for "
-                        "%d ms, doubling while it repeats; trips %d%s)%s; watchdog answers in all %lld\n",
+                        "%d ms, doubling while it repeats; trips %d%s)%s; watchdog answers in all %lld; slots a bank %u, "
+                        "highest used %u\n",
              s_oc.true_mode, s_oc.timeout_ms, s_oc.gov, s_oc.gov_pct, s_oc.gov_hold_ms, s_oc.gov_trips_max,
              s_oc.gov_off ? ", OFF for the rest of the run" : "", now < s_oc.gov_until ? ", in a hold now" : "",
-             (long long)s_oc_wd_total);
+             (long long)s_oc_wd_total, s_oc_slots, s_oc_hi / 2u);
 }
 
 /* OCCL=2 at a bank GET (s_oc_lock held). The segment this GET closed is taken once (review finding 5: a GET that
@@ -23886,7 +24895,10 @@ static int ld_oc_get_true(u32 idx, u32 off, u32 rea, u32* val, int reget)
     s->tok = ld_oc_tok_new(idx, 4u);   /* published after the time and EA (finding 6) */
     s_oc.a_def++; s_oc.inflight++; s_oc.def_total++;
     s_oc.last_def_gt = gt;
-    if (s->q_last < s_oc.q_resolved) return 0;   /* its queries are in a submitted list already (a flush since) */
+    if (s->q_last < s_oc.q_resolved) {   /* its queries are in a submitted list already (a flush since) */
+        if (s_oc.fence_owed && s_oc.pend_w != s_oc.pend_r) s_oc.defer_fence = s_oc.pend[(s_oc.pend_w - 1u) % OC_NPEND].fence;
+        return 0;
+    }
     if (!s_oc.defer_n++) s_oc.defer_t0 = gt;
     { const int fn = g_w2_occl_arm ? g_w2_occl_n[g_w2_occl_arm - 1] : s_oc.flush_n;   /* W2_OCCL_ARMS */
       if (fn > 0 && s_oc.defer_n >= (u32)fn) ld_flush_async(); }
@@ -23905,6 +24917,7 @@ int rsx_live_draw_occl_get(u32 off, u32 rea, u32* val)
     if (!s_oc.apply || s_oc.on <= 0 || !s_oc.heap) return -1;
     const int idx = ld_oc_aidx(off);
     if (idx < 0 || !rea) return -1;
+    if ((u32)idx >= s_oc_hi) s_oc_hi = (u32)idx + 1u;   /* the walker alone writes it */
     if (s_oc.true_mode) {
         AcquireSRWLockExclusive(&s_oc_lock);
         const int r = ld_oc_get_true((u32)idx, off, rea, val, 0);
@@ -24029,20 +25042,20 @@ static void ld_oc_report_5s(void)
                 if (s_oc.true_mode)
                     fprintf(stderr, "[occl] true per 5s: deferred GETs %llu (word not pending at the GET %llu); true count in: "
                                     "0 %llu, count %llu; after the GET <1/<2/<4/<8/<16/more ms %llu/%llu/%llu/%llu/%llu/%llu; "
-                                    "too late %llu; watchdog 0xFFFF %lld | early submits %llu (no allocator %llu); walker "
+                                    "too late %llu; watchdog 0xFFFF %lld | early submits %llu (kicks %llu, no allocator %llu); walker "
                                     "waits at pass ends %llu, %.1f ms%c",
                             s_oc.a_def, s_oc.a_def_notpend, s_oc.a_def_land0, s_oc.a_def_landc, s_oc.a_def_lat[0],
                             s_oc.a_def_lat[1], s_oc.a_def_lat[2], s_oc.a_def_lat[3], s_oc.a_def_lat[4], s_oc.a_def_lat[5],
-                            s_oc.a_def_late, (long long)InterlockedExchange64(&s_oc_timeouts, 0), s_oc.a_aflush,
+                            s_oc.a_def_late, (long long)InterlockedExchange64(&s_oc_timeouts, 0), s_oc.a_aflush, s_oc.a_kicks,
                             s_oc.a_aflush_fail, s_oc.a_pass_waits, (double)s_oc.a_pass_wait_us / 1000.0, 10);
                 /* OCCL_LATE_PCT (2026-11-07): a GPU whose counts keep missing the watchdog (a tester's RX 9070 XT: 8-100 %
                  * of the deferred GETs per 5 s answered by the watchdog, each a polling SPU job held 8 ms; the NVIDIA dev
                  * card 0.0 %) -- more than <pct> % in two 5 s windows in a row, outside loading screens and the first 600
                  * frames: no deferring for the rest of the run (the governor's per-half-second check alone missed it). */
                 if (s_oc.true_mode && !s_oc.gov_off) {
-                    static int late_pct = -1, late_windows;
+                    static int late_windows;
+                    const int late_pct = s_oc.late_pct;
                     extern volatile int g_ps3_load_turbo;
-                    if (late_pct < 0) { const char* lp = getenv("OCCL_LATE_PCT"); late_pct = lp ? atoi(lp) : 2; }
                     if (late_pct <= 0 || g_ps3_load_turbo || g_ld_frames <= 600u || s_oc.a_def < 500u) late_windows = 0;
                     else if (s_oc.a_def_late * 100u > (u64)late_pct * s_oc.a_def) {
                         if (++late_windows >= 2) {
@@ -24057,13 +25070,13 @@ static void ld_oc_report_5s(void)
                 if (s_oc.true_mode)   /* Step 2 */
                     fprintf(stderr, "[occl] true2 per 5s: count already resolved at the GET %llu; not deferred, list not the walker's "
                                     "%llu; unanswered use answered 0xFFFF at a new GET %llu; overdue at landing %llu; word not pending "
-                                    "at landing %llu, at the watchdog %lld | pass-end waits at the deadline %llu, stale wakes absorbed "
+                                    "at landing %llu, at the watchdog %lld | pass-end waits at the deadline %llu, left early for a rewritten park %llu, stale wakes absorbed "
                                     "%llu | after a watchdog answer: the game marked the word pending again %lld (step 1 fired again), "
                                     "late counts that step 1 would have written there %llu (0: %llu) | governor: suspended %llu times, GETs not "
                                     "deferred meanwhile %llu | watchdog write of an earlier use outstanding: answered 0xFFFF at the GET %llu; "
                                     "early-submit allocators freed at a full flush %llu%c",
                             s_oc.a_def_now, s_oc.a_def_nolist, s_oc.a_def_super, s_oc.a_def_overdue, s_oc.a_def_other,
-                            (long long)InterlockedExchange64(&s_oc_wd_notpend, 0), s_oc.a_pass_cap, s_oc.a_pass_stale,
+                            (long long)InterlockedExchange64(&s_oc_wd_notpend, 0), s_oc.a_pass_cap, s_oc.a_pass_left, s_oc.a_pass_stale,
                             (long long)InterlockedExchange64(&s_oc_rearm, 0), s_oc.a_def_stale, s_oc.a_def_stale0,
                             s_oc.a_gov_susp, s_oc.a_def_gov, s_oc.a_def_prevwd, s_oc.a_sync_reset, 10);
                 if (s_st.on) {
@@ -24091,10 +25104,10 @@ static void ld_oc_report_5s(void)
         s_oc.a_p0_hid = s_oc.a_p0_vis = s_oc.a_pv_hid = s_oc.a_pv_vis = s_oc.a_pu_hid = s_oc.a_pu_vis = 0;
         s_oc.a_valves = s_oc.a_valve_fixed = 0; memset(s_oc.a_wrong_sz, 0, sizeof s_oc.a_wrong_sz);
         s_oc.a_def = s_oc.a_def_land0 = s_oc.a_def_landc = s_oc.a_def_late = s_oc.a_def_notpend = 0;
-        s_oc.a_aflush = s_oc.a_aflush_fail = s_oc.a_pass_wait_us = s_oc.a_pass_waits = 0;
+        s_oc.a_aflush = s_oc.a_aflush_fail = s_oc.a_pass_wait_us = s_oc.a_pass_waits = s_oc.a_kicks = 0;
         memset(s_oc.a_def_lat, 0, sizeof s_oc.a_def_lat);
         s_oc.a_def_super = s_oc.a_def_now = s_oc.a_def_nolist = s_oc.a_def_overdue = s_oc.a_def_stale = 0;
-        s_oc.a_def_stale0 = s_oc.a_def_other = s_oc.a_pass_cap = s_oc.a_pass_stale = s_oc.a_get_stale_seg = 0;
+        s_oc.a_def_stale0 = s_oc.a_def_other = s_oc.a_pass_cap = s_oc.a_pass_left = s_oc.a_pass_stale = s_oc.a_get_stale_seg = 0;
         s_oc.a_gov_susp = s_oc.a_def_gov = s_oc.a_def_prevwd = s_oc.a_sync_reset = 0;
     }
     { static int zab = -1; if (zab < 0) { const char* e = getenv("GCM_ZPASS_OCC_AB"); zab = e && *e == '1'; }
@@ -24265,7 +25278,7 @@ static int ld_flush_async(void)
     ld_q_exec(g.queue, eg ? 2u : 1u, lists);   /* LD_SPLIT: on the recorder, in order */
     const u64 v = ++g.fence_value;
     ld_q_signal(g.queue, g.fence, v);
-    s_oc.defer_fence = v;
+    if (!s_oc.fence_owed) s_oc.defer_fence = v;
     s_oc_alloc_used[pr]++;
     g.alloc = a;
     LD_CL(Reset, g.alloc, NULL); ld_rec_list_reset(); ld_gt_begin();
@@ -24280,6 +25293,19 @@ static void ld_oc_true_tick(void)
     if (s_oc.inflight) ld_oc_collect();
     const int fu = g_w2_occl_arm ? g_w2_occl_us[g_w2_occl_arm - 1] : s_oc.flush_us;   /* W2_OCCL_ARMS */
     if (s_oc.defer_n && fu > 0 && ps3_qpc_us() - s_oc.defer_t0 >= (u64)fu) ld_flush_async();
+    /* v00.99, OCCL_KICK_US: a frame's draws after its object tests went to the GPU in one piece at Present, so the next
+     * frame's tests queued behind all of them and their answers missed the watchdog (4K: 8-16 ms). The list recorded so
+     * far goes to the GPU every kick_us as well (at least kick_min draws in it, no query open): the GPU works while the
+     * walker records. Any other submit starts the count again (g.fence_value). 0: off. */
+    if (s_oc.kick_us > 0) {
+        if (g.fence_value != s_oc.kick_fv) { s_oc.kick_fv = g.fence_value; s_oc.kick_tick = s_oc.draw_tick; s_oc.kick_t0 = ps3_qpc_us(); }
+        else if (s_oc.draw_tick - s_oc.kick_tick >= (u32)s_oc.kick_min && (s_oc.kick_open || !s_oc.q_open) &&
+                 s_oc_alloc_used[s_async_ci] < OC_NALLOC / 2 &&   /* the rest for the tests' own submits */
+                 ps3_qpc_us() - s_oc.kick_t0 >= (u64)s_oc.kick_us) {
+            if (ld_flush_async()) s_oc.a_kicks++;
+            else s_oc.kick_t0 = ps3_qpc_us();
+        }
+    }
 }
 /* OCCL=2: wait until g.fence reaches target or deadline_us (ps3_qpc_us) passes, on OCCL's own auto-reset event
  * (review finding 1: a timed wait on g.fence_event left its registration armed, and its late signal woke the next
@@ -24294,6 +25320,17 @@ static int ld_oc_wait_fence(u64 target, u64 deadline_us)
         if (g.fence->lpVtbl->GetCompletedValue(g.fence) < target) s_oc.a_pass_cap++;
         return 1;
     }
+    { extern int cellGcm_park_patched(void);
+      if (s_oc.leave && cellGcm_park_patched() >= 0) {   /* v00.99: standing on a park: watch it and the fence, no sleep. Leaving
+                                                          * early is safe: ld_oc_collect takes what has finished, the rest
+                                                          * is read at the next draws or stop, or answered by the watchdog */
+          for (;;) {
+              if (cellGcm_park_patched() != 0) { s_oc.a_pass_left++; return 1; }
+              if (g.fence->lpVtbl->GetCompletedValue(g.fence) >= target) return 1;
+              if (ps3_qpc_us() >= deadline_us) { s_oc.a_pass_cap++; return 1; }
+              for (int i = 0; i < 24; i++) _mm_pause();
+          }
+      } }
     if (target > s_oc.ev_target) {
         if (FAILED(g.fence->lpVtbl->SetEventOnCompletion(g.fence, target, s_oc_event))) return 1;
         s_oc.ev_target = target;
@@ -24316,6 +25353,13 @@ void rsx_live_draw_occl_pass_end(void)
     if (!s_oc.true_mode || !s_oc.apply || s_oc.on <= 0 || !s_oc.heap || !s_oc.inflight || !g.ready) return;
     if (GetCurrentThreadId() != s_oc.tid) return;
     AcquireSRWLockExclusive(&s_oc_lock);
+    { extern int cellGcm_park_notice_on(void);
+      if (cellGcm_park_notice_on()) {   /* v00.99 GOWA_PARK_NOTICE: the wait at the park (rsx_live_draw_occl_poll) submits
+                                         * and reads the counts as they land. Not a submit a stop: a walker that takes
+                                         * each segment as it is filled stops ~30 times a frame. */
+          ReleaseSRWLockExclusive(&s_oc_lock);
+          return;
+      } }
     if (s_oc.defer_n) ld_flush_async();   /* (not while a movie owns the list) */
     const u64 t0 = ps3_qpc_us();
     if (s_oc.defer_fence &&
@@ -24325,6 +25369,26 @@ void rsx_live_draw_occl_pass_end(void)
     if (s_oc.pend_r == s_oc.pend_w && !s_oc.defer_n) s_oc.inflight = 0;   /* nothing left in flight */
     s_oc.a_pass_wait_us += ps3_qpc_us() - t0;
     ReleaseSRWLockExclusive(&s_oc_lock);
+}
+/* v00.99, the walker standing on a park (cellGcm_park_notice_wait), every ~15 us: counts whose list has finished go into
+ * their words. 1 while more of them are on their way. Blocking for them here kept the walker from seeing its segment. */
+int rsx_live_draw_occl_poll(void)
+{
+    if (!s_oc.true_mode || !s_oc.apply || s_oc.on <= 0 || !s_oc.heap || !s_oc.inflight || !g.ready) return 0;
+    if (GetCurrentThreadId() != s_oc.tid) return 0;
+    if (s_oc.defer_n && ps3_qpc_us() - s_oc.defer_t0 >= 100u) {
+        const u64 t = ps3_qpc_us();   /* the job manager may be polling for these: on their way now */
+        AcquireSRWLockExclusive(&s_oc_lock);
+        if (!ld_flush_async()) s_oc.defer_t0 = t;   /* (no allocator, a movie: again in a millisecond, the watchdog bounds it) */
+        ReleaseSRWLockExclusive(&s_oc_lock);
+    }
+    if (s_oc.pend_r == s_oc.pend_w) return s_oc.defer_n != 0;
+    if (g.fence->lpVtbl->GetCompletedValue(g.fence) < s_oc.pend[s_oc.pend_r % OC_NPEND].fence) return 1;
+    AcquireSRWLockExclusive(&s_oc_lock);
+    ld_oc_collect();
+    if (s_oc.pend_r == s_oc.pend_w && !s_oc.defer_n) s_oc.inflight = 0;
+    ReleaseSRWLockExclusive(&s_oc_lock);
+    return s_oc.pend_r != s_oc.pend_w || s_oc.defer_n != 0;
 }
 /* OCCL=2: a deferred slot still pending OCCL_TIMEOUT_MS after its GET reads 0xFFFF (never a stuck game). It runs
  * whatever happens to the walker's side (A/B windows, a flush from another thread, a lost device), and it claims
@@ -24338,7 +25402,7 @@ static DWORD WINAPI ld_oc_watchdog(LPVOID arg)
         const u64 now = ps3_qpc_us(), lim = (u64)s_oc.timeout_ms * 1000u;
         s_oc_wd_beat_us = now;
         InterlockedIncrement64(&s_oc_wd_beat);
-        for (u32 i = 0; i < OC_NAS; i++) {
+        for (u32 i = 0, nas = ld_oc_nas(); i < nas; i++) {
             const LONG t = s_oc.sl_tok[i];
             const u32 st = OC_ST(t);
             if (st == 5u) {   /* answered here: has the game marked it pending again? (step 1 fired again then) */
@@ -24394,7 +25458,7 @@ void rsx_live_draw_occl_freeze_dump(const char* why)
     u32 st_n[8] = {0}, pend_st[8] = {0}, used = 0, waits = 0, shown = 0;
     u64 old4 = 0;
     char ex[12][64];
-    for (u32 i = 0; i < OC_NAS; i++) {
+    for (u32 i = 0, nas = ld_oc_nas(); i < nas; i++) {
         const LONG t = s_oc.sl_tok[i];
         const u32 st = OC_ST(t), rea = s_oc.sl_rea[i];
         st_n[st]++;
@@ -24465,8 +25529,8 @@ static int ld_oc_resolve_list(int present)
     s_oc.pend[s_oc.pend_w % OC_NPEND].present = (u32)present;
     s_oc.pend_w++;
     if (s_oc.true_mode) {   /* every deferred GET so far is in this list: no early submit owed, wait for this one */
+        if (s_oc.defer_n || !s_oc.fence_owed) s_oc.defer_fence = g.fence_value + 1u;   /* v00.99: only a list with owed GETs */
         s_oc.defer_n = 0;
-        s_oc.defer_fence = g.fence_value + 1u;
     }
     return 1;
 }
@@ -24916,7 +25980,7 @@ static void gg2_fetch_hoisted(const rsx_vertex_layout_plan* layout, int packed_p
     s_gp_cur[GP_FETCH] += __rdtsc() - t0;
 }
 /* LD_VCOPY_NT=1 (default 0, a test: measure before making it the default): the staging copies into the vertex
- * and index rings (gg2_vcopy, gg2_icopy: ~1.2 us a draw at the user's save, ~20 KB of converted vertices a draw)
+ * and index rings (gg2_vcopy, gg2_icopy: ~1.2 us a draw at the test save, ~20 KB of converted vertices a draw)
  * with non-temporal stores, whole 64-byte lines, an SFENCE at the end. The same bytes at the same place; what
  * changes is how they get there. If the ring is cached (write-back) memory, an ordinary store first reads each
  * line it writes (and the lines then push the walker's other data out of L2): a streaming store writes the line
@@ -25256,6 +26320,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
     dc.vx_pending = 0;
     if (dc.wk_vdefer) s_wk_n[11]++;   /* SPEED-W: the last draw's deferred conversion was never needed */
     dc.wk_vdefer = 0;
+    ld_vl_begin();   /* GOWA_EDGE_GPU_SKIP, LD_VTX_RUN */
     dc.raw = 0;   /* LD_VTX_RAW */
     if (ld_vertex_compact_payload()) {
         gg2_fetch_hoisted(&used_layout, 1);
@@ -25327,6 +26392,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
             s_wk_n[3]++;
             if (!wk_vdefer_stage()) { g_ld_stats.group_drop_fetch++; return; }
         }
+        if (s_vl.defer && !ld_vl_stage()) { g_ld_stats.group_drop_fetch++; return; }   /* GOWA_EDGE_GPU_SKIP: likewise */
         ld_flush(LD_FLUSH_VERTEX_RING);
         g_ld_ring_recycles++;
         ld_rings_reset();   /* LD_ASYNC_RINGS */
@@ -25371,6 +26437,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
             }
         }
     }
+    else if (s_vl.defer) ;   /* GOWA_EDGE_GPU_SKIP: after ld_eg_note_draw below */
     else if (draw_vb_bytes && !dc.vx_pending) {
         if (dc.wk_vdefer) {   /* SPEED-W W_VDIRECT: a size the direct form does not cover: as before */
             s_wk_n[4]++;
@@ -25427,6 +26494,10 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
     }
     LD_DP(LDP_UPLOAD);
     ld_eg_note_draw(&used_layout, vertex_stride, draw_vb_bytes);   /* GOWA_EDGE_GPU: drawn from the lit copy if marked */
+    if (s_vl.defer) {   /* GOWA_EDGE_GPU_SKIP: its vertices, without what only the pass writes when it took the draw */
+        if (!ld_vl_upload(&used_layout, draw_vb_bytes)) { g_ld_stats.group_drop_fetch++; return; }
+        LD_DP(LDP_UPLOAD);
+    }
     /* LD_DRAW_REUSE: the previous draw's bindings, when they still hold. */
     if (gg2_reuse_try(prim, n_tri, indexed, vertex_stride, draw_vb_bytes, draw_ib_bytes,
                           ld_vertex_mask_signature() ? (dc.raw ? &dc.layout : &used_layout) : NULL,
@@ -25869,7 +26940,8 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
                 }
         }
         if (!zeta_pref) { u32 best_gen = 0;
-          for (u32 i = 0; i < g.n_surfaces; i++) {
+          for (u64 sm = ld_surf_at(t.location, t.offset); sm; sm &= sm - 1u) {   /* LD_SURF_KEYS */
+              const u32 i = LD_SURF_BIT(sm);
               const surface_t* sf_i = &g.surfaces[i];
               if (sf_i->location != t.location || sf_i->offset != t.offset ||
                   i == target)
@@ -26143,6 +27215,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
             }
         }
     }
+    if (g_ld_cur_fx_box) ld_fx_box_bind(slots);   /* LD_FX_BOX */
     ld_surf_scale_store(ps_cb_offset, surf_scale);
     LD_DP(LDP_TEX);
     /* LD_BIND_TRACE=<target offset hex> [LD_BIND_TRACE_FROM=<frame>,
@@ -26431,6 +27504,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
     }
     if (dd_slot) g_ld_rec.pso = NULL;   /* LD_FLOOR_DEFER: its pipeline is set at the flush, at the end of its list */
     else if (!rec_filter || g_ld_rec.pso != pso) {
+        if (s_gp.on > 1) ld_gp_draw_pso(n_tri);   /* LD_GPU_PASS=2 */
         LD_CL(SetPipelineState, pso);
         g_ld_rec.pso = pso;
     }
@@ -26516,7 +27590,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
     LD_DP(LDP_STATE);
 
     D3D12_VERTEX_BUFFER_VIEW vbv;
-    vbv.BufferLocation = ld_eg_vb(gg2_rec_va(2, g.vb) + g.vb_used);   /* GOWA_EDGE_GPU: the lit copy */
+    vbv.BufferLocation = ld_vl_vb(gg2_rec_va(2, g.vb) + g.vb_used);   /* GOWA_EDGE_GPU: the lit copy */
     vbv.StrideInBytes = vertex_stride;
     vbv.SizeInBytes = (u32)draw_vb_bytes;
     if (dc.raw == 2) gp_bind_vb(vbv.BufferLocation);   /* GP_PULL */
@@ -26653,7 +27727,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
             g_ld_reuse_verified++;
             if (n) {
                 g_ld_reuse_bad++;
-                static int logged;
+                static unsigned logged;
                 if (logged++ < 32)
                     fprintf(stderr, "[reuse-verify] MISMATCH %lld frame=%u target=0x%X:%s\n",
                             g_ld_reuse_bad, g_ld_frames, g.surfaces[target].offset, what);
@@ -26834,8 +27908,24 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
     g_ldp_done++;
 }
 
+/* v00.99, a test knob (the lab's "sw wkns <n>", 0 in play): every draw takes n more nanoseconds on the walker. The frame
+ * time it costs says how much of the frame the walker decides. */
+int g_ld_wk_delay_ns;
+static __attribute__((noinline, cold)) void ld_wk_delay(void)
+{
+    static double tpn;
+    if (tpn == 0.0) {
+        LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a);
+        const unsigned long long t0 = __rdtsc();
+        do QueryPerformanceCounter(&b); while ((b.QuadPart - a.QuadPart) * 1000 < f.QuadPart);
+        tpn = (double)(__rdtsc() - t0) / ((double)(b.QuadPart - a.QuadPart) * 1e9 / (double)f.QuadPart);
+    }
+    const unsigned long long t0 = __rdtsc(), n = (unsigned long long)(tpn * (double)g_ld_wk_delay_ns);
+    while (__rdtsc() - t0 < n) _mm_pause();
+}
 static void sink_end(void* user, const rsx_dispatch* r)
 {
+    if (__builtin_expect(g_ld_wk_delay_ns > 0, 0)) ld_wk_delay();
 #if defined(YZ_PERF_PROFILE)
     const LONGLONG begin = ld_profile_qpc();
 #endif
@@ -27237,6 +28327,58 @@ static int make_depth_snapshot_pipeline(void)
     return SUCCEEDED(hr) ? 0 : -1;
 }
 
+/* LD_FX_BOX: every whole-texel box of W x W texels (W the render scale), decoded and averaged; texel (0, 0) of the
+ * result is the box of the source's texel (-2, -2). cfg: bits 0..3 the components stored as sRGB, 4.. W. */
+static void make_fxbox_pipeline(void)
+{
+    static const char source[] =
+        "Texture2D<float4> src : register(t0);\n"
+        "RWTexture2D<float4> dst : register(u0);\n"
+        "cbuffer box_cb : register(b0) { uint cfg; };\n"
+        "groupshared float4 ls[121];\n"
+        "float4 dec(float4 v) {\n"
+        "    float4 lo = v / 12.92;\n"
+        "    float4 hi = pow(max((v + 0.055) / 1.055, (float4)0), (float4)2.4);\n"
+        "    float4 d = float4(v.r > 0.04045 ? hi.r : lo.r, v.g > 0.04045 ? hi.g : lo.g,\n"
+        "                      v.b > 0.04045 ? hi.b : lo.b, v.a > 0.04045 ? hi.a : lo.a);\n"
+        "    return float4((cfg & 1u) ? d.r : v.r, (cfg & 2u) ? d.g : v.g, (cfg & 4u) ? d.b : v.b, (cfg & 8u) ? d.a : v.a);\n"
+        "}\n"
+        "[numthreads(8, 8, 1)]\n"
+        "void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex, uint3 l : SV_GroupThreadID, uint3 id : SV_DispatchThreadID) {\n"
+        "    uint w, h; src.GetDimensions(w, h);\n"
+        "    int2 hi = int2(w, h) - 1;\n"
+        "    uint W = cfg >> 4;\n"
+        "    int2 at = int2(gid.xy * 8u) - 2 - (int)((W - 1u) / 2u);\n"
+        "    [unroll] for (uint k = 0; k < 2u; k++) {\n"
+        "        uint n = gi + k * 64u;\n"
+        "        if (n < 121u) ls[n] = dec(src.Load(int3(clamp(at + int2(n % 11u, n / 11u), int2(0, 0), hi), 0)));\n"
+        "    }\n"
+        "    GroupMemoryBarrierWithGroupSync();\n"
+        "    float4 a = (float4)0;\n"
+        "    [loop] for (uint j = 0; j < W; j++)\n"
+        "        [loop] for (uint i = 0; i < W; i++)\n"
+        "            a += ls[(l.y + j) * 11u + l.x + i];\n"
+        "    dst[id.xy] = a / (float)(W * W);\n"
+        "}\n";
+    ID3DBlob* shader = NULL; ID3DBlob* errors = NULL;
+    const HRESULT hr = D3DCompile(source, sizeof(source) - 1u, "fxbox_compute", NULL, NULL,
+                                  "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shader, &errors);
+    if (FAILED(hr)) {
+        fprintf(stderr, "[fx-box] shader compile failed hr=0x%08lX: %s\n", (unsigned long)hr,
+                errors ? (const char*)errors->lpVtbl->GetBufferPointer(errors) : "<no diagnostics>");
+        if (errors) errors->lpVtbl->Release(errors);
+        return;   /* the blurs average at every tap, as before */
+    }
+    if (errors) errors->lpVtbl->Release(errors);
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline = {0};
+    pipeline.pRootSignature = g.depth_pack_rootsig;
+    pipeline.CS.pShaderBytecode = shader->lpVtbl->GetBufferPointer(shader);
+    pipeline.CS.BytecodeLength = shader->lpVtbl->GetBufferSize(shader);
+    if (FAILED(g.dev->lpVtbl->CreateComputePipelineState(g.dev, &pipeline, &IID_ID3D12PipelineState, (void**)&g.fxbox_pso)))
+        g.fxbox_pso = NULL;
+    shader->lpVtbl->Release(shader);
+}
+
 static int make_depth_pack_pipeline(void)
 {
     static const char source[] =
@@ -27334,6 +28476,7 @@ static int make_depth_pack_pipeline(void)
                                                           (void**)&g.half2_pso)))
         g.half2_pso = NULL;
     shader->lpVtbl->Release(shader);
+    make_fxbox_pipeline();
     return 0;
 }
 
@@ -27700,6 +28843,9 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
           scd.Width = (u32)cr.right; scd.Height = (u32)cr.bottom;
           fprintf(stderr, "[fsr3] swap chain %ux%u (the window) for upscaling\n", scd.Width, scd.Height);
       } }
+#if defined(__PROSPERO__)
+    ps5_upscaler_swapchain_size(g.dev, &scd.Width, &scd.Height);   /* PS5 FSR 1: the display's size */
+#endif
     scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     g.bb_w = scd.Width; g.bb_h = scd.Height;
     scd.SampleDesc.Count = 1; scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -28015,7 +29161,7 @@ static void ld_method_full(u32 method, u32 arg);
 /* ld_oc_method acts only on SET_ZPASS_PIXEL_COUNT_ENABLE (0x17CC), CLEAR_REPORT_VALUE (0x17C8) and GET_REPORT
  * (0x1800); for any other word it only reads its settings the first time (s_oc.on < 0) and records the word while
  * OCCL_TRACE traces a frame. It was an out-of-line call on each of ~75 FIFO words a draw with OCCL on (~1 us a draw
- * at the user's save, v00.24's profile): now only for those three, and for every word while either still holds. */
+ * at the test save, v00.24's profile): now only for those three, and for every word while either still holds. */
 static inline int ld_oc_wants(u32 c)
 {
     return s_oc.on < 0 || s_oc.trace_frame >= 0 || c == 0x17CCu || c == 0x17C8u || c == 0x1800u;
@@ -28025,8 +29171,7 @@ void rsx_live_draw_method(u32 method, u32 arg)
 {
     if (g_w2_lean_act && s_w2_lm_trace == 0 && g_ld_movie_composite_ui == 0 && !g_ld_debug_layer_enabled && g.ready &&
         !g_ld_movie_mode) {
-        { extern u32 g_gcm_method_ea;
-          const u32 c = method & 0x1FFCu;
+        { const u32 c = method & 0x1FFCu;
           if (c >= 0x1A00u && c < 0x1A00u + 16u * 0x20u && (c & 0x1Fu) == 0)
               g_ld_texoff_ea[(c - 0x1A00u) >> 5] = g_gcm_method_ea; }
         if ((s_oc.on != 0 || s_oc.trace_frame >= 0) && ld_oc_wants(method & 0x1FFCu)) ld_oc_method(method & 0x1FFCu, arg);
@@ -28037,8 +29182,7 @@ void rsx_live_draw_method(u32 method, u32 arg)
 }
 __attribute__((noinline)) static void ld_method_full(u32 method, u32 arg)
 {
-    { extern u32 g_gcm_method_ea;
-      const u32 c = method & 0x1FFCu;
+    { const u32 c = method & 0x1FFCu;
       if (c >= 0x1A00u && c < 0x1A00u + 16u * 0x20u && (c & 0x1Fu) == 0)
           g_ld_texoff_ea[(c - 0x1A00u) >> 5] = g_gcm_method_ea; }
     /* Bounded ingress trace for the a010 live-vs-capture comparison.  Keep the
@@ -28243,7 +29387,6 @@ int rsx_live_draw_w2_nop(u32 count, u32 last_arg)
  * (walker -> rsx_live_draw_method -> rsx_dispatch_method_w2) and no IO-table lookup per word. Returns count. */
 u32 rsx_live_draw_method_run(u32 method, u32 step, u32 dea0, u32 count)
 {
-    extern u32 g_gcm_method_ea;
     extern uint8_t* vm_base;
     for (u32 i = 0; i < count; i++, method += step) {
         const u32 dea = dea0 + i * 4u;
@@ -28261,6 +29404,7 @@ u32 rsx_live_draw_method_run(u32 method, u32 step, u32 dea0, u32 count)
     }
     return count;
 }
+#include "rsx_fifo_run.h"   /* W2_FRUN: the walk's common packets in one loop */
 
 static void ld_set_movie_mode_impl(int on);
 void rsx_live_draw_set_movie_mode(int on)
@@ -29323,7 +30467,7 @@ static ID3D12PipelineState* ld_rcas_pso(void)
     return pso;
 }
 
-/* The credit line in the frame's bottom-right corner (user, 2026-11-08):
+/* The credit line in the frame's bottom-right corner (2026-11-08):
  * "Ascension Recomp v<version> · by BilalReloaded", so screenshots and videos
  * name the port. Drawn once with GDI (Segoe UI Bold, grey-scale antialiased,
  * 22 px at 1440 lines, scaled with the frame's height) into a premultiplied
@@ -29342,6 +30486,7 @@ static ID3D12PipelineState* ld_rcas_pso(void)
 typedef char ld_credit_slot_fits[(LD_PP_N + 1 < 20) ? 1 : -1];   /* inside SRV_CPU_HEAP_SLOTS */
 static struct {
     int state;                          /* 0 not started, 1 on, -1 off or failed */
+    int mode;                           /* v00.90: 1 the credit line (LD_CREDIT=1), 2 the About line (front end) */
     ID3D12PipelineState* pso;           /* the copy shaders with a premultiplied blend */
     ID3D12Resource* tex;                /* rests in PIXEL_SHADER_RESOURCE, SRV at SRV_CREDIT */
     ID3D12Resource* up; u8* up_map; u64 up_bytes;
@@ -29420,13 +30565,65 @@ static int ld_credit_upload(const u8* bgra, u32 w, u32 h, u32 off)
     return 1;
 }
 
+/* v00.90: who made this port, for the About line and the quick menu's About page */
+#if defined(__PROSPERO__)
+#define LD_PORT_NAME "PS5 port"
+#define LD_PORT_CONSOLE "PlayStation 5"
+#elif defined(PS3RECOMP_VKD3D) && !defined(_WIN32)
+#define LD_PORT_NAME "PS4 port"
+#define LD_PORT_CONSOLE "PlayStation 4"
+#else
+#define LD_PORT_NAME "Console ports"
+#define LD_PORT_CONSOLE "PC"
+#endif
+#define LD_PORT_AUTHOR "iHaiDeeZ"
+#if defined(PS3RECOMP_VKD3D) && !defined(_WIN32)
+#define LD_ABOUT_LINE_BUILD 1   /* the consoles: the About line on the front end unless LD_ABOUT_LINE=0 */
+#else
+#define LD_ABOUT_LINE_BUILD 0
+#endif
+/* The title's version from its param.json ("contentVersion": "01.MMM.000", MMM = major * 100 + minor, as
+ * scripts/ps5/build-gowa-ps5.sh writes it): "00.90". 0 when there is none (the PS4's param.sfo, the PC). */
+static int ld_app_version(char* out, size_t n)
+{
+    static char v[16];
+    static int done;
+    if (!done) {
+        done = 1;
+#if defined(__PROSPERO__)
+        FILE* f = fopen("/app0/sce_sys/param.json", "rb");
+        if (f) {
+            static char buf[8192];
+            const size_t got = fread(buf, 1, sizeof buf - 1, f);
+            fclose(f);
+            buf[got] = 0;
+            const char* p = strstr(buf, "\"contentVersion\"");
+            unsigned a, m, b;
+            if (p && (p = strchr(p + 16, '"')) && sscanf(p + 1, "%u.%u.%u", &a, &m, &b) == 3 && m < 10000u)
+                snprintf(v, sizeof v, "%02u.%02u", m / 100u, m % 100u);
+        }
+#endif
+    }
+    if (!v[0]) return 0;
+    snprintf(out, n, "%s", v);
+    return 1;
+}
+static void ld_about_line_text(char* out, size_t n)
+{
+    char ver[16], vs[24] = "";
+    if (ld_app_version(ver, sizeof ver)) snprintf(vs, sizeof vs, " \xC2\xB7 v%s", ver);
+    snprintf(out, n, "God of War: Ascension \xC2\xB7 " LD_PORT_NAME " by " LD_PORT_AUTHOR "%s \xC2\xB7 Hold the touch pad: About", vs);
+}
+static int ld_menu_is_open(void);   /* rsx_ingame_menu.h */
+
 /* The text for a frame of frame_h lines. 1 when the texture is ready. */
 static int ld_credit_make(u32 frame_h)
 {
-    char utf8[128];
-    snprintf(utf8, sizeof utf8, "Ascension Recomp v%s \xC2\xB7 by BilalReloaded", LD_CREDIT_VERSION);
-    wchar_t text[128];
-    const int len = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, text, 128) - 1;
+    char utf8[192];
+    if (s_credit.mode == 2) ld_about_line_text(utf8, sizeof utf8);
+    else snprintf(utf8, sizeof utf8, "Ascension Recomp v%s \xC2\xB7 by BilalReloaded", LD_CREDIT_VERSION);
+    wchar_t text[192];
+    const int len = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, text, 192) - 1;
     if (len <= 0) return 0;
     int px = (int)((22u * frame_h + 720u) / 1440u);
     if (px < 11) px = 11;
@@ -29474,14 +30671,18 @@ static void ld_credit_draw(u32 bbi, u32 dw, u32 dh)
 {
     if (s_credit.state < 0) return;
     if (!s_credit.state) {
-        /* OFF by default (user, 2026-11-08: "okay no watermark"); LD_CREDIT=1 shows it. */
+        /* OFF by default; LD_CREDIT=1 shows it. v00.90: on the consoles the
+         * About line instead, on the game's front end only; LD_ABOUT_LINE=0 hides it. */
         const char* e = getenv("LD_CREDIT");
-        if (!e || e[0] != '1') { s_credit.state = -1; return; }
+        const char* a = getenv("LD_ABOUT_LINE");
+        s_credit.mode = e && e[0] == '1' ? 1 : LD_ABOUT_LINE_BUILD && !(a && a[0] == '0') ? 2 : 0;
+        if (!s_credit.mode) { s_credit.state = -1; return; }
         s_credit.pso = ld_pp_init() && s_pp.copy_vs && s_pp.copy_ps
                      ? ld_pp_pipeline_ex(s_pp.copy_vs, s_pp.copy_ps, DXGI_FORMAT_R8G8B8A8_UNORM, 1) : NULL;
         if (!s_credit.pso) { s_credit.state = -1; fprintf(stderr, "[credit] no pipeline; no credit line\n"); return; }
         s_credit.state = 1;
     }
+    if (s_credit.mode == 2 && (!s_ld_front_end || s_ld_in_movie || ld_menu_is_open())) return;   /* the About line: the front end */
     if (dw < 320u || dh < 180u) return;
     /* The text is sized for the window (swap chain) height, which is fixed in
      * play: frames of other heights (a movie, a smaller surface) reuse it, and
@@ -29493,8 +30694,9 @@ static void ld_credit_draw(u32 bbi, u32 dw, u32 dh)
         if (logs++ < 8) fprintf(stderr, "[credit] v%s, %ux%u for a %ux%u window (frame %ux%u)\n", LD_CREDIT_VERSION,
                                 s_credit.w, s_credit.h, g.bb_w, g.bb_h, dw, dh);
     }
-    const u32 right = dw - (u32)(((u64)dw * 333u + 1280u) / 2560u);
-    const u32 bottom = dh - (u32)(((u64)dh * 10u + 720u) / 1440u);
+    /* the About line: centred, 28/1440 of the height above the bottom */
+    const u32 right = s_credit.mode == 2 ? (dw + s_credit.w) / 2u : dw - (u32)(((u64)dw * 333u + 1280u) / 2560u);
+    const u32 bottom = dh - (u32)(((u64)dh * (s_credit.mode == 2 ? 28u : 10u) + 720u) / 1440u);
     if (right < s_credit.w || bottom < s_credit.h) return;
     const float c[8] = { 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f };   /* whole texture, point, its alpha */
     D3D12_GPU_VIRTUAL_ADDRESS va;
@@ -29505,6 +30707,9 @@ static void ld_credit_draw(u32 bbi, u32 dw, u32 dh)
                s_credit.w, s_credit.h);
 }
 
+#if defined(__PROSPERO__)
+#include "rsx_fsr1_ps5.h"   /* PS5 FSR 1's EASU pass and the upscaler hook the menu below uses (LD_UPSCALER_API) */
+#endif
 #include "rsx_ingame_menu.h"   /* the in-game settings menu (ovl): F1 / hold SELECT */
 
 /* The frame into the swap chain's buffer bb (in PRESENT before and after):
@@ -29536,14 +30741,27 @@ static int ld_pp_present(ID3D12Resource* bb, u32 bbi, ID3D12Resource* src, D3D12
     int ok = 0;
     /* LD_SHARPEN / LD_VIBRANCE: the frame at the window's size first, then
      * RCAS (and the colour step) into bb. */
+#if defined(__PROSPERO__)
+    /* PS5 FSR 1: EASU in place of the bilinear enlargement, then RCAS (its strength: rsx_fsr1_ps5.h) */
+    const int easu = ld_fsr1_wanted(sw, sh, dw, dh);
+    const int strength = easu ? ld_fsr1_sharp(ld_sharpen_strength()) : ld_sharpen_strength(), vibrance = ld_vibrance();
+#else
+    const int easu = 0;
+    (void)easu;
     const int strength = ld_sharpen_strength(), vibrance = ld_vibrance();
+#endif
     ID3D12PipelineState* rcas = strength > 0 || vibrance > 0 ? ld_rcas_pso() : NULL;
     if (rcas && ld_pp_target(LD_PP_SHARP, dw, dh, DXGI_FORMAT_R8G8B8A8_UNORM)) {
         ID3D12Resource* sharp = s_pp.t[LD_PP_SHARP].res;
         ld_pp_barrier(sharp, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        const int copied = ld_pp_copy(src, src_state, src_w, src_h, 0, 0, sw, sh,
-                                      rtv_handle(LD_RTV_PP + LD_PP_SHARP), DXGI_FORMAT_R8G8B8A8_UNORM,
-                                      0, 0, dw, dh, filter, 1, 1);
+        int copied = 0;
+#if defined(__PROSPERO__)
+        if (easu) copied = ld_fsr1_easu(src, src_state, src_w, src_h, sw, sh, rtv_handle(LD_RTV_PP + LD_PP_SHARP), dw, dh);
+#endif
+        if (!copied)
+            copied = ld_pp_copy(src, src_state, src_w, src_h, 0, 0, sw, sh,
+                                rtv_handle(LD_RTV_PP + LD_PP_SHARP), DXGI_FORMAT_R8G8B8A8_UNORM,
+                                0, 0, dw, dh, filter, 1, 1);
         ld_pp_barrier(sharp, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         /* pp_opt.x (the second float4) is the strength; the whole block is
          * written -- an unwritten pp_opt read the ring's stale bytes, and
@@ -29563,8 +30781,12 @@ static int ld_pp_present(ID3D12Resource* bb, u32 bbi, ID3D12Resource* src, D3D12
     }
     if (!ok) {
         ld_pp_barrier(bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        ok = ld_pp_copy(src, src_state, src_w, src_h, 0, 0, sw, sh, rtv_handle(bbi),
-                        DXGI_FORMAT_R8G8B8A8_UNORM, 0, 0, dw, dh, filter, 1, 1);
+#if defined(__PROSPERO__)
+        if (easu) ok = ld_fsr1_easu(src, src_state, src_w, src_h, sw, sh, rtv_handle(bbi), dw, dh);   /* FSR 1, no RCAS */
+#endif
+        if (!ok)
+            ok = ld_pp_copy(src, src_state, src_w, src_h, 0, 0, sw, sh, rtv_handle(bbi),
+                            DXGI_FORMAT_R8G8B8A8_UNORM, 0, 0, dw, dh, filter, 1, 1);
     }
     if (ok) ld_credit_draw(bbi, dw, dh);
     if (ok) ld_menu_present(bbi, dw, dh, 1);   /* in-game menu: its frame's work, and the panel when it is open */
@@ -30408,10 +31630,7 @@ static void ld_perf_overlay(ID3D12Resource* bb)
 {
     /* s_ld_perf_on: measured (and the [perf] lines written); s_ld_perf_draw: also drawn. The in-game menu's
      * "FPS counter" line switches the drawing only, so a log keeps its [perf] lines. */
-    if (s_ld_perf_on < 0) {
-        const char* e = getenv("LD_PERF_OVERLAY");
-        s_ld_perf_on = (e && e[0] && e[0] != '0') ? 1 : 0;
-    }
+    if (s_ld_perf_on < 0 || s_ld_perf_log == -2) ld_perf_init();   /* LD_PERF_OVERLAY, LD_PERF_LOG */
     if (!s_ld_perf_on || g.bb_w < LD_OVL_W + 16 || g.bb_h < LD_OVL_H + 16) return;
 
     static ID3D12Resource* up;
@@ -30505,8 +31724,10 @@ static void ld_perf_overlay(ID3D12Resource* bb)
         if (spu_pct > 100.0) spu_pct = 100.0;
         if (rsx_pct > 100.0) rsx_pct = 100.0;
         last_spu = sb; last_rsx = rb; last_hold = hb;
-        { static unsigned k = 0;    /* the same figures in the log, every 5 s */
-          if (++k % 10 == 0) {
+        { static unsigned k = 0;    /* the same figures in the log, every 5 s (LD_PERF_LOG=0: not) */
+          ld_gp_collect();
+          if (++k % 10 == 0 && s_ld_perf_log != 0) {
+              ld_gp_report();
               fprintf(stderr, "[perf] fps=%.1f ms=%.1f cpu=%.0f gpu=%.0f spu=%.0f rsx=%.0f hold=%.1f" "%c",
                       fps, ms, cpu, gpu, spu_pct, rsx_pct, hold_ms, 10);
               if (native >= 100.0 && ov5_n)   /* ovl3: the 120 limit's budget */
@@ -30577,6 +31798,13 @@ static void ld_perf_overlay(ID3D12Resource* bb)
                     l0 = g_ld_tw_skips; l1 = g_ld_tw_armed; l2 = g_ld_tw_written; l3 = g_ld_tw_refused; l4 = g_ld_tw_strikes_out;
                 }
 #endif
+                ld_tsw_window();   /* LD_TEX_SWATCH */
+                if (g_ld_tex_miss_crc == 2 || s_miss_crc_match) {   /* LD_TEX_MISS_CRC */
+                    static long long lm0, lm1;
+                    fprintf(stderr, "[tex-miss-crc] per 5s: %lld CRCs not made, %lld made with no write watch; %lld of them matched "
+                                    "in all (must be 0)%c", s_miss_crc_no - lm0, s_miss_crc_made - lm1, s_miss_crc_match, 10);
+                    lm0 = s_miss_crc_no; lm1 = s_miss_crc_made;
+                }
                 { extern volatile long long g_ld_vtx_range_draws, g_ld_vtx_range_sparse;
                   static long long lrd, lrs;
                   fprintf(stderr, "[draws] per 5s: indexed draws as a vertex range %lld, per index %lld%c",
@@ -30599,6 +31827,25 @@ static void ld_perf_overlay(ID3D12Resource* bb)
                   if (vab) { fprintf(stderr, "[draws] per 5s: vtxasync window %s (jobs %lld, join waits %lld)%c",
                                      g_ld_vx_ab_off ? "OFF" : "ON", g_ld_vx_jobs, g_ld_vx_join_waits, 10);
                              g_ld_vx_ab_off = !g_ld_vx_ab_off; } }
+                /* LD_PREFETCH_AB=1: the vertex and texture loops' prefetch on and off in turns, one window each. */
+                { static int pfab = -1;
+                  if (pfab < 0) { const char* e = getenv("LD_PREFETCH"); if (e && *e == '0') g_ld_prefetch = 0;
+                                  pfab = getenv("LD_PREFETCH_AB") ? 1 : 0; }
+                  if (pfab) {
+                      fprintf(stderr, "[draws] per 5s: ld-prefetch window %s%c", g_ld_prefetch ? "ON" : "OFF", 10);
+                      g_ld_prefetch = !g_ld_prefetch;
+                  } }
+                /* LD_FX_BOX_AB=1: the blurs' averaged copies on and off in turns, one window each. */
+                { static int bab = -1; static long long made0;
+                  if (bab < 0) bab = getenv("LD_FX_BOX_AB") ? 1 : 0;
+                  if (g_ld_fxb_made != made0 || g_ld_fxb_miss)
+                      fprintf(stderr, "[fx-box] per 5s: %lld averaged copies made, %lld missed in all%c", g_ld_fxb_made - made0, g_ld_fxb_miss, 10);
+                  made0 = g_ld_fxb_made;
+                  if (bab) {
+                      fprintf(stderr, "[draws] per 5s: fx-box window %s%c", g_ld_fx_box_off ? "OFF" : "ON", 10);
+                      g_ld_fx_box_off = !g_ld_fx_box_off;
+                      s_pso_same.valid = 0; s_psc.n = s_psc.next = 0; s_reuse.valid = 0;   /* kept pipeline choices: of the other mode */
+                  } }
                 /* GCM_PARK_KICK_AB=1 (with GCM_PARK_KICK=1): the park kick on and
                  * off in turns, one window each (cellGcmSys.c). */
                 { static int kab = -1;
@@ -30761,6 +32008,7 @@ static void ld_perf_overlay(ID3D12Resource* bb)
                               g_w2_fifo_fallback - lf, g_w2_fifo_vchecks - lc, g_w2_fifo_vbad - lb, g_w2_fifo_vbad, 10);
                       for (int k = 0; k < 4; k++) { lp[k] = g_w2_fifo_pk[k]; lw[k] = g_w2_fifo_words[k]; }
                       lc = g_w2_fifo_vchecks; lb = g_w2_fifo_vbad; lf = g_w2_fifo_fallback;
+                      fr_stats_line();   /* W2_FRUN */
                   }
                   if (g_w2_idx) {
                       static long long ld, li, lf[4], lc, lb, lm;
@@ -30773,6 +32021,7 @@ static void ld_perf_overlay(ID3D12Resource* bb)
                       ld = g_w2_idx_draws; li = g_w2_idx_indices; for (int k = 0; k < 4; k++) lf[k] = g_w2_idx_fallback[k];
                       lc = g_w2_idx_vchecks; lb = g_w2_idx_vbad; lm = g_w2_idx_mat;
                   }
+                  ld_vtx_late_report();   /* [vtx-skip], [vtx-run] */
                   if (g_w2_noread_all) { static long long ln; fprintf(stderr, "[w2] noread-all per 5s: %lld draws given zeros%c", g_w2_noread_draws - ln, 10); ln = g_w2_noread_draws; }
                   if (g_w2_ab) {
                       if (g_w2_occl_narms) fprintf(stderr, "[draws] per 5s: w2 window %s arm=%d%c", g_w2_on ? "ON" : "OFF", g_w2_occl_arm, 10);
@@ -30937,7 +32186,6 @@ static void ld_perf_overlay(ID3D12Resource* bb)
                     fprintf(stderr, "[vtx-raw]   converting path, why (total):%s%c", why, 10);
                 }
                 if (g_vx.workers > 0) {   /* LD_VTX_ASYNC */
-                    extern volatile long long g_gcm_vx_report_skips;   /* cellGcmSys.c */
                     static long long lj, lw, lh, lr;
                     fprintf(stderr, "[vtx-async] per 5s: %lld jobs, %lld joins waited, %lld jobs run by the RSX thread, "
                             "%lld ZPASS reports not joined; failures %ld%c",
@@ -31143,6 +32391,7 @@ static void ld_tex_redo_poll(void)
         if (!e->tex) continue;
         e->content_hash = ~e->content_hash;    /* differs from any hash: decoded again */
         e->dirty_gen = 0;                       /* past the write-watch skip */
+        e->sw_ok = 0;                           /* and LD_TEX_SWATCH's */
         e->last_hash_frame = g_ld_frames - 1u;
         n++;
     }
@@ -31437,6 +32686,7 @@ static void wf_present(void)
     if (s_wf_memo) { g_ld_memo_big_on = g_gw_on; g_ld_fpm_const_on = g_gw_on; }
     static unsigned long long t5;
     const unsigned long long now = GetTickCount64();
+    ld_surfkeys_present(now); ld_fp1_present(now); ld_pso_count_present(now);   /* their lines, every 5 s */
     if (!t5) t5 = now;
     if (now - t5 >= 5000ull && (s_wf_ww > 0)) {
         t5 = now;
@@ -31455,6 +32705,7 @@ static void wf_present(void)
 }
 void rsx_live_draw_present(u32 buffer_id)
 {
+    if (__builtin_expect(g_ps3_tr_on, 0)) { extern unsigned long long ps3_qpc_us(void); const unsigned long long tn = ps3_qpc_us(); ps3_tr_span(PS3_TR_FLIP, 0, buffer_id, tn, tn); }
     ld_vtx_recheck_flip();   /* LD_VTX_RECHECK */
     if (g_ld_texoff_n) ld_texoff_recheck();
     if (!g.ready) return;
@@ -31702,7 +32953,7 @@ void rsx_live_draw_present(u32 buffer_id)
           last_present_target = target;
       } }
     ID3D12Resource* srcimg = presented_surface->tex;
-    const u32 bbi = g.swap->lpVtbl->GetCurrentBackBufferIndex(g.swap);
+    const u32 bbi = ld_pq_bbi(g.swap);   /* its GetCurrentBackBufferIndex; LD_SPLIT_PRESENT: the last Present may still be to come */
     ID3D12Resource* bb = g.backbuf[bbi];
     /* FSR3_SCALE: a scene frame through FSR 3.1's upscaler (in place of SMAA), then the usual present pass 1:1
      * (sharpening, colour, credit, overlay). Anything else, or a failure: the path below. */
@@ -32646,9 +33897,11 @@ presented:
                   } }
                 (void)hi; (void)rbase;
             } }
-          fprintf(stderr, "[fps] %.1f (frames %u..%u over %.1fs)\n",
-                  (g_ld_frames - fps_f0) * 1000.0 / (double)(now - fps_t0),
-                  fps_f0, g_ld_frames, (now - fps_t0) / 1000.0);
+          if (s_ld_perf_log == -2) ld_perf_init();
+          if (s_ld_perf_log != 0)   /* LD_PERF_LOG=0 / the in-game menu's "Performance log" off: no [fps] line */
+              fprintf(stderr, "[fps] %.1f (frames %u..%u over %.1fs)\n",
+                      (g_ld_frames - fps_f0) * 1000.0 / (double)(now - fps_t0),
+                      fps_f0, g_ld_frames, (now - fps_t0) / 1000.0);
           fps_t0 = now; fps_f0 = g_ld_frames;
           ld_pso_diag_window();   /* LD_PSO_DIAG */
           ld_fz_window(0);        /* LD_FLOOR_ZERO */
@@ -33022,6 +34275,9 @@ void rsx_live_draw_shutdown(void)
     if (g.white_tex) g.white_tex->lpVtbl->Release(g.white_tex);
     if (g.depth) g.depth->lpVtbl->Release(g.depth);
     if (g.ps_cb) g.ps_cb->lpVtbl->Release(g.ps_cb);
+    if (g.fxbox_pso) g.fxbox_pso->lpVtbl->Release(g.fxbox_pso);   /* LD_FX_BOX */
+    for (u32 k = 0; k < LD_FXB_N; k++) if (s_fxb[k].tex) s_fxb[k].tex->lpVtbl->Release(s_fxb[k].tex);
+    memset(s_fxb, 0, sizeof s_fxb);
     if (g.depth_snapshot_pso)
         g.depth_snapshot_pso->lpVtbl->Release(g.depth_snapshot_pso);
     if (g.depth_snapshot_rootsig)
@@ -33041,6 +34297,7 @@ void rsx_live_draw_shutdown(void)
 #endif
     if (g.dev) g.dev->lpVtbl->Release(g.dev);
     memset(&g, 0, sizeof(g));
+    ld_surf_keys_reset();   /* LD_SURF_KEYS */
     if (dc.verts) { free(dc.verts); dc.verts = NULL; dc.cap_verts = 0; }
     if (dc.refs) { free(dc.refs); dc.refs = NULL; dc.cap_refs = 0; }
     if (dc.compact_verts) {

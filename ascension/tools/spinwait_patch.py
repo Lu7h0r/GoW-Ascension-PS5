@@ -33,6 +33,10 @@ SITES = {
     #   5: func_00416600 runs a whole job graph to the end the same way
     "func_00416600": [("loc_00416644", 5)],
 }
+# v0100: the waits whose end is told as well (the SPU helper beside the main thread starts no job after it): behind the
+# loop's last jump back to its retry label
+DONE_DECL = 'extern "C" void ppu_spin_done(int site);   /* tools/spinwait_patch.py */'
+DONE = {4, 5}
 
 
 def main():
@@ -64,6 +68,22 @@ def main():
                     end += len(stmt) + len(nl)
                     changed = True
                     done.add((fn, label))
+                for label, site in labels:
+                    if site not in DONE:
+                        continue
+                    stmt = "        ppu_spin_done(%d);   /* tools/spinwait_patch.py */" % site
+                    end = text.find(nl + "}" + nl, i)
+                    j = text.rfind("goto %s;" % label, i, end)
+                    if j < 0:
+                        sys.exit("%s: %s: no jump back to %s" % (path, fn, label))
+                    j = text.find(nl, j) + len(nl)
+                    if text[j:j + len(stmt)] != stmt:
+                        text = text[:j] + stmt + nl + text[j:]
+                        changed = True
+                    if DONE_DECL not in text[:i]:
+                        text = text[:i] + DONE_DECL + nl + text[i:]
+                        i += len(DONE_DECL) + len(nl)
+                        changed = True
                 if DECL not in text[:i]:
                     text = text[:i] + DECL + nl + text[i:]
                     changed = True

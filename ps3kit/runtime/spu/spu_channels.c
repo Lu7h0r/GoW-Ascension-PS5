@@ -15,6 +15,7 @@
 /* v00.18 (PS5): this file's per-transfer paths take the thread's hot SPU state through ctx->hot (spu_context.h),
  * not through an emulated thread-local: every function here that uses those names has the running context. */
 #define SPU_HOT_VIA_CTX 1
+#include "ps3emu/ps3_trace.h"
 #include "spu_dma.h"
 #include "spu_coherency.h" /* lock-line lock + PPU-write coherence bitmap */
 #include "spu_helpers.h"   /* spu_splat_u32 / spu_ls_read128 (SMC microstep) */
@@ -124,6 +125,339 @@ void spu_ls_watch_slow(uint32_t lsa, int is_write, const uint8_t* p, uint32_t pc
 static SPU_TLS jmp_buf s_spu_halt_env;
 static SPU_TLS int     s_spu_halt_armed = 0;
 
+/* v00.68 (the spear freeze): each context's own landing pad (spu_context.halt_pad*).
+ *
+ * A standalone SPURS task (God of War: Ascension's images 1 and 3, run by spu_workload.c on a host thread of its
+ * own) ends in exit() -> the taskset PM syscall with r3 = 0, EXIT. The intercept sets status STOPPED_BY_STOP and
+ * calls spu_halt, which leaves only through this thread's landing pad -- and does nothing when that pad is not
+ * armed. At the spear it was not: the halt came back, the intercept went on at the EXIT's link, and the function
+ * that follows exit() in the image (0xC1E0 in image 3, a memset into LS 0 ending `bi $r0` with r0 still that
+ * link) ran forever (v00.65/66: status 0x2 in the livelock dump = the EXIT ran; v00.67: its own spu_halt came
+ * back the same way, 16 times). The PPU waited in cellSpursJoinTask2 for a task that never ended.
+ *
+ * spu_run_with_halt keeps a copy of its jump buffer in the context it runs (the same frame the thread's pad names
+ * while that run is innermost) and spu_halt / spu_restart_dispatch land there when the thread's pad is not armed,
+ * provided the copy belongs to this context, its run is on this host thread and its frame is below the call. The
+ * normal path does not change: an armed pad is taken exactly as before. SPU_HALT_CTX_PAD=0: off (the old no-op).
+ * Each such landing writes one line (32 at most): it means the thread's pad was lost, which is itself a bug.
+ * SPU_HALT_DIAG=1 (diagnostic, off): those lines also name the last halt that took this thread's pad (context,
+ * image, pc, caller) and how many runs are nested on the thread, to find who took it. */
+/* v00.98: globals the SPU threads read on every channel write, branch or transfer and that do not change during play,
+ * together on a cache line of their own. They sat wherever the linker put them, some on a line another thread keeps
+ * writing (s_registry_count next to the yield and sleep counters, s_lookup_memo_* next to a channel counter): each
+ * such write takes the line from every SPU thread, and their next read of the unchanged value waits for it (~420 of
+ * the ~14,000 SPU samples of the third area's profile stood at the reads of s_registry_count alone).
+ * `used` on each of these: without it the optimizer takes a static struct apart into one variable a member and the
+ * linker puts those next to whatever it likes again (seen in the first v00.98 build). */
+static struct {
+    uint32_t registry_count;                    /* s_registry_count */
+    unsigned lookup_memo_shift, lookup_memo_mask;
+    int ib_fast, ib_irq_fast, ib_memo_reval;
+    int wrch_tagupd, dma_act_overflow, tls_check;
+    unsigned rc_gen_mask;
+    char pad_[64 - 10 * 4];
+} s_rm __attribute__((aligned(64), used)) = { .lookup_memo_shift = 23u, .lookup_memo_mask = 511u, .ib_fast = -1,
+                                        .ib_memo_reval = -1, .tls_check = -1, .rc_gen_mask = 63u };
+#define s_registry_count    (s_rm.registry_count)
+#define s_lookup_memo_shift (s_rm.lookup_memo_shift)
+#define s_lookup_memo_mask  (s_rm.lookup_memo_mask)
+#define s_ib_fast           (s_rm.ib_fast)
+#define s_ib_irq_fast       (s_rm.ib_irq_fast)
+#define s_ib_memo_reval     (s_rm.ib_memo_reval)
+#define s_wrch_tagupd       (s_rm.wrch_tagupd)
+#define s_dma_act_overflow  (s_rm.dma_act_overflow)
+#define s_tls_check         (s_rm.tls_check)
+#define s_rc_gen_mask       (s_rm.rc_gen_mask)
+/* ... and counters every SPU thread writes, each on a line of its own (nothing read-mostly beside them). */
+static struct { unsigned long long n; char pad_[56]; } s_park_head_line __attribute__((aligned(64), used));
+#define s_park_head_n (s_park_head_line.n)
+static struct { volatile long long yields, sleeps, sleep_ticks; char pad_[40]; } s_spu_nap __attribute__((aligned(64), used));
+#define s_spu_yields      (s_spu_nap.yields)
+#define s_spu_sleeps      (s_spu_nap.sleeps)
+#define s_spu_sleep_ticks (s_spu_nap.sleep_ticks)
+
+/* SPURS tasks inside spu_workload.c's spu_async_run (its counter). v00.98: on its own cache line: the hooks every
+ * transfer reads (g_spu_put_hook, g_gcm_ea_io_tab) were beside it. */
+struct spu_tasks_live_line { volatile long n; char pad_[64 - sizeof(long)]; };
+struct spu_tasks_live_line g_spu_tasks_live_l __attribute__((aligned(64)));
+#define g_spu_tasks_live (g_spu_tasks_live_l.n)
+static uintptr_t spu_halt_thread_id(void)
+{
+#ifdef _WIN32
+    return (uintptr_t)GetCurrentThreadId();
+#else
+    return (uintptr_t)pthread_self();
+#endif
+}
+static int s_halt_ctx_pad = -1, s_halt_diag = -1;
+static int spu_halt_ctx_pad_on(void)
+{
+    if (s_halt_ctx_pad < 0) { const char* e = getenv("SPU_HALT_CTX_PAD"); s_halt_ctx_pad = !(e && e[0] == '0'); }
+    return s_halt_ctx_pad;
+}
+static int spu_halt_diag_on(void)
+{
+    if (s_halt_diag < 0) { const char* e = getenv("SPU_HALT_DIAG"); s_halt_diag = e && e[0] == '1'; }
+    return s_halt_diag;
+}
+/* SPU_HALT_DIAG: who took this thread's pad last, and the runs nested on the thread now. */
+static SPU_TLS struct { const void* ctx; void* caller; uint32_t pc; int img; uint32_t runs; int nest; } t_halt_diag;
+/* A pad below this call on this thread's stack (the stack grows down; a run's frame is an ancestor). */
+static __attribute__((noinline)) int spu_halt_pad_below(const void* pad)
+{
+    const uintptr_t here = (uintptr_t)__builtin_frame_address(0), p = (uintptr_t)pad;
+    return p > here && p - here < ((uintptr_t)1 << 30);
+}
+/* The context's own pad, when it may be taken from here; else NULL and *why says why not. */
+static void* spu_halt_ctx_pad(const spu_context* ctx, const char** why)
+{
+    *why = 0;
+    if (!ctx) { *why = "no context"; return 0; }
+    void* const pad = ctx->halt_pad;
+    if (!pad) { *why = "no run of this context is live"; return 0; }
+    if (ctx->halt_pad_owner != (const void*)ctx) { *why = "its pad was copied from another context"; return 0; }
+    if (ctx->halt_pad_thread != spu_halt_thread_id()) { *why = "its run is on another host thread"; return 0; }
+    if (!spu_halt_pad_below(pad)) { *why = "its run's frame is not below this call"; return 0; }
+    return pad;
+}
+/* v00.70 SPU_TLS_CHECK (default 1; 0: off; 2: also at every MFC channel write, to narrow it down): v00.69's
+ * fallback lines said "pad last taken by ctx 0 ... 0 run(s) nested here, 0 started" at every task EXIT from the spear
+ * on -- counters this very run had raised at its start, on this very thread (the context's pad, made at that start,
+ * passed the same-thread test). So by the EXIT the thread's emulated thread-locals were not the ones the run began
+ * with: every per-thread variable of this runtime read fresh. Which of three it is decides the fix, and this says it,
+ * once a run, at the first syscall, halt (or MFC write, at 2) where it is so:
+ *   - "array replaced": pthread_getspecific of emutls's key no longer gives the array the run began with;
+ *   - "slot replaced": same array, but its slot for the armed flag holds another object;
+ *   - "object overwritten": same array and object, but the flag the run set to 1 no longer holds 1 (something wrote
+ *     into it: freed and reused heap memory, or a stray write), with the 32 bytes around it.
+ * plus the thread id then and now and the 16 pcs the run last stepped through. emutls's key is found once, by
+ * looking for the array that holds this thread's armed flag among the thread's key values. 64 lines at most.
+ * SPU_TLS_REPAIR=1 (A/B only, off): on "array replaced", put the run's array back with pthread_setspecific when it
+ * still holds the run's flag. */
+static int s_tls_repair = -1;   /* (s_tls_check: s_rm) */
+static int spu_tls_check_init(void)
+{
+    const char* e = getenv("SPU_TLS_CHECK");
+    s_tls_check = e ? atoi(e) : 1;
+    e = getenv("SPU_TLS_REPAIR");
+    s_tls_repair = e && e[0] == '1';
+    return s_tls_check;
+}
+static inline int spu_tls_check_level(void) { return s_tls_check >= 0 ? s_tls_check : spu_tls_check_init(); }
+/* v00.72: ps5/kit/ps5_emutls.c (the title's __emutls_get_address): its key and its counters. */
+extern long ps5_emutls_key(void) __attribute__((weak));
+extern void ps5_emutls_stats(long out[10]) __attribute__((weak));
+static void spu_tls_kit_stats(char* out, size_t size);
+#if defined(__PROSPERO__)
+extern _Bool ps5_heap_owns(const void* pointer) __attribute__((weak));
+extern int pthread_getthreadid_np(void);
+static long s_tls_key = -2;   /* -2: not looked for yet, -1: not found */
+static long s_tls_armed_slot = -1;   /* v00.71: the armed flag's slot in emutls's arrays (its control's index - 1) */
+/* v00.72: the kit's own __emutls_get_address (ps5/kit/ps5_emutls.c) says which key it is; the search below is for a
+ * build with the SDK's (GOWA_PS5_KIT_EMUTLS=OFF). */
+static long spu_tls_emutls_key(void)
+{
+    long k = __atomic_load_n(&s_tls_key, __ATOMIC_ACQUIRE);
+    if (k != -2) return k;
+    if (ps5_emutls_key && (k = ps5_emutls_key()) >= 0) {
+        const uintptr_t* a = (const uintptr_t*)pthread_getspecific((pthread_key_t)k);
+        const uintptr_t want = (uintptr_t)(void*)&s_spu_halt_armed;
+        if (a && a[1] && a[1] <= 1024)
+            for (uintptr_t j = 0; j < a[1]; j++) if (a[2 + j] == want) { s_tls_armed_slot = (long)j; break; }
+        __atomic_store_n(&s_tls_key, k, __ATOMIC_RELEASE);
+        return k;
+    }
+    const uintptr_t want = (uintptr_t)(void*)&s_spu_halt_armed;
+    long found = -1;
+    for (long i = 0; i < 1024 && found < 0; i++) {
+        const uintptr_t* a = (const uintptr_t*)pthread_getspecific((pthread_key_t)i);
+        if (!a || ((uintptr_t)a & 7u) || !ps5_heap_owns || !ps5_heap_owns(a)) continue;
+        const uintptr_t n = a[1];   /* emutls's array: skip_destructor_rounds, size, data[size] */
+        if (!n || n > 1024) continue;
+        for (uintptr_t j = 0; j < n; j++) if (a[2 + j] == want) { found = i; s_tls_armed_slot = (long)j; break; }
+    }
+    __atomic_store_n(&s_tls_key, found, __ATOMIC_RELEASE);
+    return found;
+}
+static void* spu_tls_array(void) { const long k = spu_tls_emutls_key(); return k >= 0 ? pthread_getspecific((pthread_key_t)k) : 0; }
+static uint32_t spu_tls_tid(void) { return (uint32_t)pthread_getthreadid_np(); }
+#else
+static long spu_tls_emutls_key(void) { return -1; }
+static void* spu_tls_array(void) { return 0; }
+static uint32_t spu_tls_tid(void) { return (uint32_t)spu_halt_thread_id(); }
+#endif
+/* v00.71 SPU_TLS_FRESH (default on; =0: off). A thread's emulated thread-locals start empty: emutls makes its array at
+ * the thread's first access. A SPURS task thread that, before it has run any SPU code, already has an emutls array
+ * with an object in the armed flag's slot (which only spu_run_with_halt fills) got that array from another thread --
+ * a recycled thread's leftover key value, whose objects may since have been freed and handed out again. Drop it so
+ * this thread makes its own. Called first thing on each task thread (spu_workload.c). Counted; 16 lines, then
+ * powers of two. */
+static volatile long s_tls_inherited;
+long spu_tls_inherited_count(void) { return __atomic_load_n(&s_tls_inherited, __ATOMIC_RELAXED); }
+void spu_tls_fresh_thread(const char* who)
+{
+#if defined(__PROSPERO__)
+    static int s_on = -1;
+    if (s_on < 0) { const char* e = getenv("SPU_TLS_FRESH"); s_on = !(e && e[0] == '0'); }
+    const long k = __atomic_load_n(&s_tls_key, __ATOMIC_ACQUIRE), slot = s_tls_armed_slot;
+    if (!s_on || k < 0 || slot < 0) return;
+    const uintptr_t* a = (const uintptr_t*)pthread_getspecific((pthread_key_t)k);
+    if (!a) return;
+    const int owned = ps5_heap_owns && ps5_heap_owns(a);
+    if (!owned) return;   /* v00.71 dropped what it could not read; leave it */
+    if (a[1] <= (uintptr_t)slot || a[1] > 1024 || !a[2 + slot]) return;   /* its own, or none of ours */
+    const long n = __atomic_add_fetch(&s_tls_inherited, 1, __ATOMIC_RELAXED);
+    if (n <= 16 || !(n & (n - 1))) {
+        fprintf(stderr, "[spu] tls: %s thread %u began with another thread's thread-locals (emutls array %p%s, size %lu, "
+                        "armed slot -> %p): dropped (SPU_TLS_FRESH, #%ld)\n", who, spu_tls_tid(), (const void*)a,
+                owned ? "" : " not in the title heap", owned ? (unsigned long)a[1] : 0ul,
+                owned ? (const void*)a[2 + slot] : (const void*)0, n);
+        fflush(stderr);
+    }
+    pthread_setspecific((pthread_key_t)k, NULL);
+#else
+    (void)who;
+#endif
+}
+
+/* At a run's start (spu_run_with_halt, the pad armed). */
+static void spu_tls_note_run(spu_context* ctx)
+{
+    ctx->tls_armed_obj = (void*)&s_spu_halt_armed;
+    ctx->tls_array = spu_tls_array();
+    ctx->tls_tid = spu_tls_tid();
+    ctx->tls_reported = 0;
+}
+static int spu_tls_array_holds(const void* array, const void* obj)
+{
+    if (!array) return 0;
+#if defined(__PROSPERO__)
+    if (!ps5_heap_owns || !ps5_heap_owns(array)) return 0;
+#endif
+    const uintptr_t* a = (const uintptr_t*)array;
+    if (!a[1] || a[1] > 1024) return 0;
+    for (uintptr_t j = 0; j < a[1]; j++) if (a[2 + j] == (uintptr_t)obj) return 1;
+    return 0;
+}
+static __attribute__((noinline, cold)) void spu_tls_report(spu_context* ctx, const char* where, uint32_t detail,
+                                                           void* now_obj, void* now_array)
+{
+    ctx->tls_reported = 1;
+    const int same_obj = now_obj == ctx->tls_armed_obj;
+    const char* what = !same_obj ? (now_array != ctx->tls_array ? "array replaced" : "slot replaced")
+                                 : *(volatile int*)ctx->tls_armed_obj != 1 ? "object overwritten"
+                                 : "array moved without the flag";
+    const int old_holds = spu_tls_array_holds(ctx->tls_array, ctx->tls_armed_obj);
+    int repaired = 0;
+#if defined(__PROSPERO__)
+    if (!same_obj && now_array != ctx->tls_array && s_tls_repair > 0 && old_holds) {
+        const long k = spu_tls_emutls_key();
+        if (k >= 0 && pthread_setspecific((pthread_key_t)k, ctx->tls_array) == 0) repaired = 1;
+    }
+#endif
+    static volatile long s_n[2];   /* v00.71: task runs and policy runs counted apart, 32 lines each */
+    if (__atomic_add_fetch(&s_n[ctx->policy_mode ? 1 : 0], 1, __ATOMIC_RELAXED) > 32) return;
+    char around[200]; int o = 0;
+    {   const uint8_t* p = (const uint8_t*)ctx->tls_armed_obj - 16;   /* the flag's neighbourhood, as it is now */
+        for (int i = 0; i < 32 && o < (int)sizeof around - 3; i++) o += snprintf(around + o, sizeof around - (size_t)o,
+                                                                                  "%02X%s", p[i], i == 15 ? "|" : "");
+    }
+    char recent[200]; o = 0;
+    if (ctx->hot) {
+        const spu_hot_tls* h = ctx->hot;   /* the run's hot block (captured at its start) */
+        for (unsigned i = 16; i >= 1 && o < (int)sizeof recent - 7; i--)
+            o += snprintf(recent + o, sizeof recent - (size_t)o, " %05X", h->recent[(h->recent_n - i) & 31u]);
+    }
+    char kit[200] = "";
+    spu_tls_kit_stats(kit, sizeof kit);
+    fprintf(stderr, "[spu] tls%s: this thread's thread-locals are not the run's at %s (0x%X): %s; ctx %p img=%d ovl=%d "
+                    "pc=0x%05X depth=%u policy_mode=%d thread %u (run began on %u); armed flag %p -> now %p, the run's "
+                    "holds %d; emutls key %ld array %p -> now %p, the run's array %s the flag%s; around the flag:%s; last "
+                    "pcs:%s; live task threads %ld\n",
+            kit, where, detail, what, (void*)ctx, ctx->image_id, ctx->resident_ovl, ctx->pc & SPU_LS_MASK,
+            (unsigned)ctx->host_depth, (int)ctx->policy_mode, spu_tls_tid(), ctx->tls_tid, ctx->tls_armed_obj, now_obj,
+            *(volatile int*)ctx->tls_armed_obj, spu_tls_emutls_key(), ctx->tls_array, now_array,
+            old_holds ? "still holds" : "no longer holds", repaired ? "; PUT BACK (SPU_TLS_REPAIR)" : "", around,
+            recent, __atomic_load_n(&g_spu_tasks_live, __ATOMIC_RELAXED));
+    fflush(stderr);
+}
+/* v00.72: the kit's emutls counters (ps5/kit/ps5_emutls.c), for the lines above and below. */
+static void spu_tls_kit_stats(char* out, size_t size)
+{
+    long s[10];
+    if (!ps5_emutls_stats) { out[0] = 0; return; }
+    ps5_emutls_stats(s);
+    snprintf(out, size, " [kit emutls: %ld arrays, %ld given back (%ld with the kit's key lost too), %ld setspecific "
+                        "failures, %ld threads registered, %ld stale ids, %ld left fresh, table full %ld; last thread %ld "
+                        "array %lx]", s[0], s[1], s[4], s[2], s[5], s[6], s[7], s[3], s[8], (unsigned long)s[9]);
+}
+/* After each SPURS task (spu_workload.c): a line when the kit gave a thread its thread-locals back since the last
+ * one (at most 64), so a run that no longer loses them still says how often they were lost. */
+void spu_tls_emutls_note(void)
+{
+    static volatile long s_seen, s_lines;
+    long s[10];
+    if (!ps5_emutls_stats) return;
+    ps5_emutls_stats(s);
+    const long got = s[1] + s[7], seen = __atomic_load_n(&s_seen, __ATOMIC_RELAXED);
+    if (got == seen || !__atomic_compare_exchange_n(&s_seen, &(long){seen}, got, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        return;
+    if (__atomic_add_fetch(&s_lines, 1, __ATOMIC_RELAXED) > 64) return;
+    char kit[200];
+    spu_tls_kit_stats(kit, sizeof kit);
+    fprintf(stderr, "[spu] tls: a thread lost its emulated thread-locals (pthread_getspecific of the emutls key gave "
+                    "NULL)%s; live task threads %ld\n", kit, __atomic_load_n(&g_spu_tasks_live, __ATOMIC_RELAXED));
+    fflush(stderr);
+}
+
+/* Inside a run: are this thread's thread-locals still the ones the run began with? */
+static inline void spu_tls_check(spu_context* ctx, const char* where, uint32_t detail)
+{
+    if (!ctx || !ctx->tls_armed_obj || !ctx->halt_pad || ctx->tls_reported || spu_tls_check_level() <= 0) return;
+    void* const now_obj = (void*)&s_spu_halt_armed;
+    void* const now_array = spu_tls_array();
+    if (now_obj == ctx->tls_armed_obj && *(volatile int*)ctx->tls_armed_obj == 1) {
+        if (now_array == ctx->tls_array) return;
+        /* v00.71: emutls grows a thread's array (realloc) when the thread first touches a thread-local with a higher
+         * index; the objects stay where they are. Same flag, still 1, and the new array holds it: growth, not a loss
+         * (v00.70's 64 lines were all this). */
+        if (spu_tls_array_holds(now_array, now_obj)) { ctx->tls_array = now_array; return; }
+    }
+    spu_tls_report(ctx, where, detail, now_obj, now_array);
+}
+
+/* The thread's pad is not armed: land in ctx's own run (value 1: halted, 2: re-enter at pc) or return as
+ * before. One line each time (32 at most of the task runs' and 32 of the policy runs'). */
+static __attribute__((noinline, cold)) void spu_halt_unarmed(spu_context* ctx, int value, void* caller)
+{
+    const char* why = 0;
+    void* pad = spu_halt_ctx_pad(ctx, &why);
+    if (pad && !spu_halt_ctx_pad_on()) { pad = 0; why = "SPU_HALT_CTX_PAD=0"; }
+    static volatile long s_n[2];
+    const long n = __atomic_add_fetch(&s_n[ctx && ctx->policy_mode ? 1 : 0], 1, __ATOMIC_RELAXED);
+    if (n <= 32) {
+        char diag[256] = "";
+        if (spu_halt_diag_on())
+            snprintf(diag, sizeof diag, " | pad last taken by ctx %p img %d pc 0x%05X caller %p; %d run(s) nested here, "
+                     "%u started", t_halt_diag.ctx, t_halt_diag.img, t_halt_diag.pc, t_halt_diag.caller,
+                     t_halt_diag.nest, t_halt_diag.runs);
+        fprintf(stderr, "[spu] %s with this thread's landing pad not armed: ctx %p img=%d ovl=%d pc=0x%05X link=0x%05X "
+                        "status=0x%X depth=%u policy_mode=%d caller %p; the thread's pad %s; live task threads %ld: %s%s%s\n",
+                value == 2 ? "non-local return" : "halt", (void*)ctx, ctx ? ctx->image_id : -1,
+                ctx ? ctx->resident_ovl : -1, ctx ? ctx->pc & SPU_LS_MASK : 0,
+                ctx ? ctx->gpr[0]._u32[0] & SPU_LS_MASK : 0, ctx ? ctx->status : 0,
+                ctx ? (unsigned)ctx->host_depth : 0, ctx ? (int)ctx->policy_mode : -1, caller,
+                pad ? (memcmp(s_spu_halt_env, pad, sizeof(jmp_buf)) ? "names another frame" : "names this run")
+                    : "-", __atomic_load_n(&g_spu_tasks_live, __ATOMIC_RELAXED),
+                pad ? "landing in the context's own run (SPU_HALT_CTX_PAD)" : "left as before (returns): ",
+                pad ? "" : why, diag);
+        fflush(stderr);
+    }
+    if (!pad) return;
+    s_spu_halt_armed = 0;
+    longjmp(*(jmp_buf*)pad, value);
+}
+
 /* Halts leave without unwinding. The CRT's x64 longjmp runs RtlUnwindEx over
  * every host frame between the halt and its landing pad whenever the jump
  * buffer records a frame, and clang-cl's setjmp always records one: ~1 us a
@@ -176,6 +510,7 @@ void spu_restart_dispatch(spu_context* ctx)
 {
     g_spu_trampoline_fn = 0;
     if (s_spu_halt_armed) longjmp(s_spu_halt_env, 2);
+    spu_halt_unarmed(ctx, 2, __builtin_return_address(0));   /* v00.68: the context's own run, if live here */
     fprintf(stderr, "[spu] non-local return outside execution driver at 0x%05X\n", ctx->pc);
     ctx->status = SPU_STATUS_STOPPED_BY_HALT;
 }
@@ -262,7 +597,7 @@ static inline int spu_dma_head_is_park(const uint8_t* d, uint32_t ea)
     const uint32_t w = (uint32_t)d[0] << 24 | (uint32_t)d[1] << 16 | (uint32_t)d[2] << 8 | d[3];
     return w == (0x20000000u | (pg << 20 | (ea & 0xFFFFFu)));
 }
-static unsigned long long s_park_head_n; /* 64-bit: ~10^3/s wraps a 32-bit long in ~3 weeks */
+/* s_park_head_n (above, on its own line): 64-bit: ~10^3/s wraps a 32-bit long in ~3 weeks */
 
 /* The offset in [ea, ea+n) of the park the walker stands on, not yet
  * rewritten, or n. Only that one: the ring is full of parks from earlier laps,
@@ -419,7 +754,17 @@ void spu_halt(spu_context* ctx)
                 ctx->gpr[80]._u32[0], ctx->gpr[85]._u32[0]);
         fflush(stderr);
       } }
-    if (s_spu_halt_armed) { s_spu_halt_armed = 0; longjmp(s_spu_halt_env, 1); }
+    spu_tls_check(ctx, "halt", ctx ? (uint32_t)ctx->pc & SPU_LS_MASK : 0u);   /* v00.70 SPU_TLS_CHECK */
+    if (s_spu_halt_armed) {
+        if (__builtin_expect(s_halt_diag != 0, 0) && spu_halt_diag_on()) {   /* SPU_HALT_DIAG: who took the pad */
+            t_halt_diag.ctx = ctx; t_halt_diag.caller = __builtin_return_address(0);
+            t_halt_diag.pc = ctx ? ctx->pc & SPU_LS_MASK : 0; t_halt_diag.img = ctx ? ctx->image_id : -1;
+        }
+        s_spu_halt_armed = 0; longjmp(s_spu_halt_env, 1);
+    }
+    /* v00.68: not armed -- land in this context's own run if it is live on this thread (SPU_HALT_CTX_PAD), else
+     * return as before. */
+    spu_halt_unarmed(ctx, 1, __builtin_return_address(0));
 }
 
 /* Diagnostic: dump the taskset-policy scheduler's working tables (LS 0x2700..)
@@ -1054,6 +1399,16 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
     jmp_buf outer_env; const int outer_armed = s_spu_halt_armed;
     if (outer_armed) memcpy(outer_env, s_spu_halt_env, sizeof(jmp_buf));
     s_spu_halt_armed = 1;
+    /* v00.68 (SPU_HALT_CTX_PAD): this run's copy of its pad goes in the context (below, once setjmp has filled
+     * the thread's); an outer run of the same context, if one is live here, gets its own back on the way out. */
+    jmp_buf ctx_pad;
+    const char* pad_why;
+    void* outer_pad = spu_halt_ctx_pad(ctx, &pad_why);
+    /* Only a pad naming the innermost armed run (the one this run nests in) is live for sure; any other is the
+     * leftover of a run left by a jump, and this run's exit clears it. */
+    if (outer_pad && !(outer_armed && !memcmp(outer_env, outer_pad, sizeof(jmp_buf)))) outer_pad = 0;
+    const uintptr_t outer_pad_thread = outer_pad ? ctx->halt_pad_thread : 0;
+    if (__builtin_expect(s_halt_diag != 0, 0) && spu_halt_diag_on()) { t_halt_diag.nest++; t_halt_diag.runs++; }
     g_spu_trampoline_fn = 0;                        /* no stale transfer pending */
         const int outer_anyret = g_spu_drain_anyret;     /* an interpreter's drain is no frame of this run */
     g_spu_drain_anyret = 0;
@@ -1101,6 +1456,11 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
         break;
     default:
         spu_jmpbuf_noframe(s_spu_halt_env);
+        memcpy(ctx_pad, s_spu_halt_env, sizeof(jmp_buf));   /* v00.68: the context's own pad (SPU_HALT_CTX_PAD) */
+        ctx->halt_pad = (void*)ctx_pad;
+        ctx->halt_pad_thread = spu_halt_thread_id();
+        ctx->halt_pad_owner = ctx;
+        if (spu_tls_check_level() > 0) spu_tls_note_run(ctx);   /* v00.70 SPU_TLS_CHECK: the thread-locals it begins with */
         /* SPU_DRAIN trampoline model: the top-level entry runs until its first
          * cross-function tail transfer, which sets g_spu_trampoline_fn and
          * returns; the drain loop re-enters each queued target until the SPU
@@ -1124,6 +1484,11 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
     yz_lockstep_unregister(ctx);   /* leave the ring; hand the token onward */
     s_spu_halt_armed = outer_armed;
     if (outer_armed) memcpy(s_spu_halt_env, outer_env, sizeof(jmp_buf));
+    if (__builtin_expect(g_ps3_tr_on, 0)) ps3_tr_set_ovl(ctx->resident_ovl);
+    ctx->halt_pad = outer_pad;                 /* v00.68: the outer run's pad of this context, or none */
+    ctx->halt_pad_thread = outer_pad_thread;
+    ctx->halt_pad_owner = outer_pad ? ctx : 0;
+    if (__builtin_expect(s_halt_diag != 0, 0) && spu_halt_diag_on()) t_halt_diag.nest--;
     g_spu_drain_anyret = outer_anyret;
     if (dir_on) t_spu_direct = outer_direct;
 #if defined(__PROSPERO__)
@@ -1147,9 +1512,12 @@ typedef struct spu_mfc_slot {
 } spu_mfc_slot;
 
 static spu_mfc_slot* s_mfc_slots;
-static SRWLOCK s_mfc_claim_lock = SRWLOCK_INIT;
+/* v00.98: on its own cache line (a taken lock writes it; g_spu_merge_lo, read on every transfer, was beside it). */
+static struct { SRWLOCK l; char pad_[64 - sizeof(SRWLOCK)]; } s_mfc_claim_line __attribute__((aligned(64), used)) = { .l = SRWLOCK_INIT };
+#define s_mfc_claim_lock (s_mfc_claim_line.l)
 /* Bumped whenever a slot is freed: invalidates every thread's cache below. */
-static volatile long s_mfc_gen = 1;
+static struct { volatile long gen; char pad_[64 - sizeof(long)]; } s_mfc_gen_line __attribute__((aligned(64), used)) = { .gen = 1 };   /* v00.98: its own line */
+#define s_mfc_gen (s_mfc_gen_line.gen)
 
 /* The last hit of mfc_for: kept in the context since v00.26 (ctx->mfc_engine, spu_context.h). It was a per-thread
  * one-entry cache -- an emulated thread-local on the PS5, and a miss whenever a host thread went on to another
@@ -1471,7 +1839,7 @@ int spu_dma_rep_ctx_init(void)
 static struct { unsigned long n; char pad_[64 - sizeof(unsigned long)]; } s_dma_act[SPU_DMA_ACT_SLOTS]
     __attribute__((aligned(64)));
 static unsigned s_dma_act_n;            /* slots handed out */
-static int s_dma_act_overflow;          /* a thread found none left */
+/* s_dma_act_overflow (s_rm): a thread found none left */
 static unsigned long s_dma_act_dummy;
 unsigned long* spu_dma_act_slot(spu_context* spu)
 {
@@ -1643,7 +2011,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
     { static int s_td = -1; if (s_td < 0) s_td = (getenv("YDKJ_CRI_CHAIN") && getenv("SPU_ATOMTRACE")) ? 1 : 0;
       if (s_td && ea >= 0x0F000000u && ea < 0x0F001900u) {
         extern uint8_t* vm_base;
-        static int _t=0; if (vm_base && _t++ < 24) {
+        static unsigned _t=0; if (vm_base && _t++ < 24) {
             uint8_t* t = vm_base + 0x0F000000u;
             #define TW(o) (((uint32_t)t[o]<<24)|((uint32_t)t[o+1]<<16)|((uint32_t)t[o+2]<<8)|t[o+3])
             fprintf(stderr, "[tset] %s run=%08X rdy=%08X pnd=%08X ena=%08X sig=%08X wait=%08X | wid=%08X last=%02X\n",
@@ -1657,11 +2025,12 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
      * Same rationale as the DMA EA guard: a bad guest atomic must not segfault
      * the host. GETLLAR returns a zeroed line (no reservation); PUTLLC fails. */
     if (!mfc_ea_range_committed(ea, MFC_ATOMIC_LINE)) {
-        static int s_w = 0;
+        static unsigned s_w = 0;
         if (s_w++ < 16)
             fprintf(stderr, "[spu-atomic] cmd=0x%X ea=0x%08X pc=0x%05X img=%d uncommitted -- skipped\n",
                     cmd, ea, (uint32_t)ctx->pc & SPU_LS_MASK, ctx->image_id);
         if (cmd == MFC_GETLLAR_CMD) {
+            if (ctx->resv_valid & 2) spu_coh_settle(ctx);   /* SPU_LL_SEQ */
             memset(ls, 0, MFC_ATOMIC_LINE);
             ctx->resv_ea = ea; ctx->resv_valid = 0; ctx->atomic_stat = 4;
         } else {
@@ -1719,7 +2088,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
     { extern uint32_t g_barrier_sync_watch;
       uint32_t b = g_barrier_sync_watch;
       if (b && ea >= (b & ~127u) && ea < ((b + 0xC0 + 127) & ~127u)) {
-          static int _n = 0;
+          static unsigned _n = 0;
           if (_n++ < 64)
               fprintf(stderr, "[sync-atomic] %s img=%d pc=0x%05X ea=0x%08X\n",
                       cmd == MFC_GETLLAR_CMD ? "GETLLAR" :
@@ -1782,6 +2151,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
             }
         }
         SPU_LL_HINT(ea, 1);
+        if (ctx->resv_valid & 2) spu_coh_settle(ctx);   /* SPU_LL_SEQ: the one this GETLLAR replaces */
         const uint64_t ll_held = spu_coh_getllar_lock(ctx, ea);   /* SPU_LL_STRIPE */
         /* Tell the PPU store paths this line is live, so a store into it goes
          * through the lock and raises SPU_EVENT_LR here instead of landing
@@ -1907,6 +2277,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
           if (b && (ea & ~127u) == (b & ~127u)) g_spu_putllc_sync_hit++; }
         SPU_LL_HINT(ea, 2);
         spu_lockline_lock_ea(ea);   /* SPU_LL_STRIPE: this line only */
+        if (ctx->resv_valid & 2) spu_coh_settle(ctx);   /* SPU_LL_SEQ: a version that moved on = lost */
         if (ctx->resv_valid && ctx->resv_ea == ea &&
             (spu_ll_inline() ? spu_ll_eq128(mem, ctx->resv_line)
                              : memcmp(mem, ctx->resv_line, MFC_ATOMIC_LINE) == 0)) {   /* SPU_LL_INLINE */
@@ -2030,7 +2401,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
         { extern uint32_t g_barrier_sync_watch;
           uint32_t b = g_barrier_sync_watch;
           if (b && ea >= (b & ~127u) && ea < ((b + 0xC0 + 127) & ~127u)) {
-              static int _n = 0;
+              static unsigned _n = 0;
               if (_n++ < 96 && ctx->atomic_stat == 0) {
                   uint32_t sn = ((uint32_t)ctx->ls[0x1C8]<<24)|((uint32_t)ctx->ls[0x1C9]<<16)|
                                 ((uint32_t)ctx->ls[0x1CA]<<8)|ctx->ls[0x1CB];
@@ -2086,6 +2457,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
          * bookkeeping below rather than after it. A peer left holding a
          * reservation here would commit a PUTLLC against a snapshot this store
          * has already overwritten. */
+        if (ctx->resv_valid & 2) spu_coh_own_putlluc(ctx, ea);   /* SPU_LL_SEQ */
         spu_coh_notify_write(ea);
         ctx->resv_valid = 0; ctx->atomic_stat = 2;   /* PUTLLUC complete */
         spu_lockline_unlock_ea(ea);
@@ -2176,10 +2548,65 @@ static __attribute__((noinline, cold)) int spu_mfc_atomic_hooked(spu_context* ct
     if (t_spu_atomic_hook != 0) return t_spu_atomic_hook(ctx, cmd, spu_mfc_atomic);
     return spu_mfc_atomic(ctx, cmd);
 }
+/* v01.00, SPU_LL_SEQ (spu_coherency.c, at g_spu_ll_seq): GETLLAR and PUTLLC on reservations by version, without
+ * spu_mfc_atomic's diagnostics (and their 1.1 KB frame). 0: nothing done, spu_mfc_atomic does the command -- for the
+ * other commands, with SPU_LL_SEQ=0 or the one lock, and whenever something in it is armed that looks at every atomic
+ * (the environment's, read once here, and what the program arms as it runs). */
+static int s_ll_diag = -1;
+static __attribute__((noinline, cold)) int spu_ll_diag_init(void)
+{
+    static const char* const k[] = { "SPU_POLLTRACE", "SPU_ATOMTRACE", "SPU_ATOM_EA", "SPU_LLAR0_TRAP", "SPU_LLARWATCH",
+                                     "SPU_COMMIT_EA", "SPU_PUTLLC_WHY", "SPU_LOCKGUARD" };
+    int on = !spu_ll_inline() || spu_put_audit_on() > 0;   /* SPU_LL_INLINE=0: the library copies */
+    for (unsigned i = 0; i < sizeof k / sizeof k[0]; i++) if (getenv(k[i])) on = 1;
+    if (spu_coh_live_on()) on = 1;
+    s_ll_diag = on;
+    return on;
+}
+static __attribute__((noinline, cold)) void spu_ll_spin_note(spu_context* ctx, uint32_t ea)
+{
+    const uint8_t* m = vm_base + ea;
+    fprintf(stderr, "[spu-spin] img=%d pc=0x%05X lr=0x%05X GETLLAR ea=0x%08X x4M; line:"
+                    " %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X\n",
+            ctx->image_id, (unsigned)(ctx->pc & SPU_LS_MASK), ctx->gpr[0]._u32[0] & SPU_LS_MASK, ea,
+            m[0],m[1],m[2],m[3], m[4],m[5],m[6],m[7], m[8],m[9],m[10],m[11], m[12],m[13],m[14],m[15]);
+}
+static __attribute__((noinline)) int spu_mfc_atomic_seq(spu_context* ctx, uint32_t cmd)
+{
+    extern uint8_t g_vm_page_bitmap[65536 / 8];
+    extern uint32_t g_barrier_sync_watch;
+    extern volatile int g_yz_lockstep_on;
+    if (__builtin_expect(s_ll_diag != 0, 0) && (s_ll_diag > 0 || spu_ll_diag_init())) return 0;
+    /* EDGE6's hook moves lines of the EDGE job module (image 218) only: every other module keeps this path */
+    if (__builtin_expect(g_edge6_atomic_hook != 0 && ctx->resident_ovl == 218, 0)) return 0;
+    if (__builtin_expect(g_barrier_sync_watch || g_wtrace_span || g_yz_lockstep_on, 0)) {
+        if (g_barrier_sync_watch || g_wtrace_span) return 0;
+        yz_lockstep_tick(ctx);   /* undecided yet (-1), or on: the token gate is spu_mfc_atomic's */
+        if (g_yz_lockstep_on) return 0;
+    }
+    const uint32_t ea = ctx->mfc_eal & ~(uint32_t)(MFC_ATOMIC_LINE - 1), lsa = ctx->mfc_lsa & SPU_LS_MASK;
+    if (lsa > SPU_LS_SIZE - MFC_ATOMIC_LINE || !vm_base ||
+        !((g_vm_page_bitmap[ea >> 19] >> ((ea >> 16) & 7)) & 1)) return 0;   /* mfc_ea_range_committed's fast answer */
+    if (cmd == MFC_GETLLAR_CMD) {
+        if (!spu_coh_getllar_seq(ctx, ea, vm_base + ea, &ctx->ls[lsa])) return 0;
+        ctx->dbg_getllar++;
+        if (ea != ctx->llar_ea) { ctx->llar_ea = ea; ctx->llar_n = 0; }
+        else if (__builtin_expect(++ctx->llar_n == 4000000, 0)) spu_ll_spin_note(ctx, ea);
+        return 1;
+    }
+    if (cmd != MFC_PUTLLC_CMD || !spu_coh_putllc_seq(ctx, ea, vm_base + ea, &ctx->ls[lsa])) return 0;
+    if (ctx->atomic_stat == 0) {
+        spu_taskset_line_committed(ea);
+        if (g_spu_line_commit_hook) g_spu_line_commit_hook(ea);
+    }
+    return 1;
+}
 static __attribute__((noinline)) int spu_mfc_atomic_call(spu_context* ctx, uint32_t cmd)
 {
     /* A recorded or replayed SPU function run (spu_iojrn.h) sees the atomic. */
     if (__builtin_expect(g_spu_iojrn_ever != 0, 0)) return spu_mfc_atomic_hooked(ctx, cmd);
+    if (__builtin_expect(g_spu_ll_seq != 0, 1) && (g_spu_ll_seq > 0 || spu_ll_seq_init()) &&
+        spu_mfc_atomic_seq(ctx, cmd)) return 1;   /* SPU_LL_SEQ */
     return spu_mfc_atomic(ctx, cmd);
 }
 /* SPU_CH_FAST (default on; =0: every channel access takes the full path).
@@ -2197,12 +2624,19 @@ static __attribute__((noinline)) int spu_mfc_atomic_call(spu_context* ctx, uint3
  * inline. Read once. */
 int s_ch_fast = -1;   /* declared above (mfc_for) */
 static int s_mfclog_any = 1;
+/* edge3 (v00.53), SPU_WRCH_TAGUPD (default on; =0 off): MFC_WrTagUpdate answered in spu_wrch's inline fast path,
+ * with spu_wrch_full's statements for it under SPU_CH_FAST (the engine from mfc_for, mfc_tag_wait, the tag event):
+ * one channel write in three of the EDGE job's DMA sequences no longer pays spu_wrch_full's call and frame. Off with
+ * SPU_TAGPROBE (its probe lives in the full path). Read with SPU_CH_FAST. */
+/* s_wrch_tagupd: s_rm */
 static __attribute__((noinline)) int spu_ch_fast_init(void)
 {
     const char* e = getenv("SPU_CH_FAST");
     s_mfclog_any = getenv("SPU_MFCLOG_IMG") || getenv("SPU_MFCLOG_EA");
     s_ch_fast = !(e && e[0] == '0') && spu_mfc_lazy() &&
                 !getenv("SPU_CHHIST") && !getenv("SPU_POLLTRACE") && !getenv("SPU_EVLOG");
+    { const char* tu = getenv("SPU_WRCH_TAGUPD");
+      s_wrch_tagupd = !(tu && tu[0] == '0') && !getenv("SPU_TAGPROBE"); }
     return s_ch_fast;
 }
 static inline int spu_ch_fast(void)
@@ -2213,6 +2647,7 @@ static inline int spu_ch_fast(void)
 static __attribute__((noinline)) void spu_wrch_full(spu_context* ctx, uint32_t channel, const u128* pvalue);
 void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
 {
+    if (__builtin_expect(s_tls_check > 1, 0)) spu_tls_check(ctx, "channel write", channel);   /* v00.70 SPU_TLS_CHECK=2 */
     if (__builtin_expect(spu_ch_fast() > 0, 1)) {   /* SPU_CH_FAST */
         const uint32_t fv = value._u32[0];
         if (channel - MFC_LSA <= MFC_TagID - MFC_LSA) {
@@ -2224,6 +2659,17 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
             return;
         }
         if (channel == MFC_WrTagMask) { ctx->mfc_tag_mask = fv; return; }
+        if (channel == MFC_WrTagUpdate && s_wrch_tagupd) {   /* SPU_WRCH_TAGUPD */
+            mfc_engine* const m = mfc_for(ctx);
+            if (__builtin_expect(m != NULL, 1)) {
+                ctx->mfc_tag_status = mfc_tag_wait(m, ctx->mfc_tag_mask, fv);
+                if (fv != 0 && (ctx->event_mask & 0x1u)) {
+                    ctx->event_status |= 0x1u;
+                    spu_ch_wake(ctx);
+                }
+                return;
+            }
+        }
     }
     spu_wrch_full(ctx, channel, &value);   /* by address: no copy of the value here */
 }
@@ -2249,7 +2695,7 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
  *     at its next turn, keeping its priority (scePthreadSetschedparam on itself: no other thread's lock);
  *   - SPU_YIELD_SLEEP can change live (the lab's "spusleep"), and the status line says how long the sleeps
  *     really were (TSC around each nanosleep). */
-static volatile long long s_spu_yields, s_spu_sleeps, s_spu_sleep_ticks;
+/* s_spu_yields, s_spu_sleeps, s_spu_sleep_ticks: s_spu_nap */
 static volatile uint64_t s_spu_tsc_per_us;
 static volatile int s_spu_sched_want = -1;   /* 1 round robin, 0 FIFO, -1 as the thread was made */
 long long spu_coop_yields(void) { return __atomic_load_n(&s_spu_yields, __ATOMIC_RELAXED); }
@@ -2442,6 +2888,7 @@ static __attribute__((noinline)) void spu_wrch_full(spu_context* ctx, uint32_t c
                              ctx->dec_base_ns = spu_host_ns();              break;
     case SPU_WrEventMask:
         spu_evlog(ctx, "EventMask", v, 0);
+        if (ctx->resv_valid & 2) spu_coh_mask_change(ctx, v);   /* SPU_LL_SEQ */
                              ctx->event_mask = v;                           break; /* WrEventMask */
     case SPU_WrEventAck:
         /* Under the lock-line lock, because every producer of the LR bit sets
@@ -2985,7 +3432,7 @@ typedef struct {
  * the real workload; the overflow is now loud (see spu_register_function). */
 #define SPU_FN_REGISTRY_MAX 262144
 static spu_reg_entry s_registry[SPU_FN_REGISTRY_MAX];
-static uint32_t s_registry_count = 0;
+/* s_registry_count: s_rm */
 
 /* Accessor for the sampling profiler in ppu_loader.cpp. Its address->function
  * map is built from the PPU table alone, which leaves the SPU-lifted bodies as
@@ -3192,7 +3639,7 @@ static int s_lookup_memo = -1;
  * all samples on the PS5, v00.33, the walk's dependent cache misses through the 512 KB head table and the
  * registry): the EDGE job's branch targets alone outgrow 512 entries. The memo is a cache of the walk's own
  * answers, keyed by (address, image) and emptied when the registry grows, so any size gives the same answers. */
-static unsigned s_lookup_memo_shift = 23u, s_lookup_memo_mask = 511u;
+/* s_lookup_memo_shift, s_lookup_memo_mask: s_rm (23 and 511 until spu_lookup_memo_init) */
 static __attribute__((noinline, cold)) void spu_lookup_memo_init(void)
 {
     const char* b = getenv("SPU_LOOKUP_MEMO_BIG");
@@ -3328,8 +3775,9 @@ void spu_overlay_register_pic(uint32_t content_ea, uint32_t span, uint32_t lift_
 }
 
 /* When each resident_code slot was last claimed, per SPU (see note_get). */
-static uint32_t s_code_seq[16][SPU_RESIDENT_CODE_SLOTS];
-static uint32_t s_code_clock;
+/* v00.98: the claim clock is per SPU as the claim times are (only times of one row are ever compared), each row on
+ * lines of its own: one clock for all had every fragment claim of every SPU thread write the same line. */
+static struct { uint32_t seq[SPU_RESIDENT_CODE_SLOTS]; uint32_t clock; } __attribute__((aligned(64))) s_code_claims[16];
 
 /* SPU_PIC_LOG=<n>: the first n claims, evictions and lookups of streamed code
  * spans (resident_code), to see why a fragment ran interpreted. */
@@ -3378,7 +3826,8 @@ static spu_fn spu_lookup_in_image(uint32_t addr, int image_id)
  * every check use the same buckets; =0 maps every context to bucket 0. */
 #define SPU_RC_GEN_BUCKETS 64u
 static struct { volatile unsigned gen; char pad[60]; } g_rc_gen_b[SPU_RC_GEN_BUCKETS] __attribute__((aligned(64)));
-static unsigned s_rc_gen_mask = SPU_RC_GEN_BUCKETS - 1u;
+/* s_rc_gen_mask: s_rm (SPU_RC_GEN_BUCKETS - 1 = 63 until the constructor below) */
+_Static_assert(SPU_RC_GEN_BUCKETS == 64u, "s_rm.rc_gen_mask");
 __attribute__((constructor)) static void spu_rc_gen_mode_init(void)
 {
     const char* e = getenv("SPU_RC_GEN_CTX");
@@ -3584,6 +4033,18 @@ static int spu_pic_entries_build(void)
     return n > 0;
 }
 
+/* v01.04: bytes a and b have in common from the start, up to n. Two programs can begin alike for longer than the 64
+ * bytes the content searches compare (God of War: Ascension: 0x728D30 and 0x7290B0 for 0x62 bytes, 0x721F00, 0x7223E0
+ * and 0x7228C0 for 0x99; they differ in a vertex format or a stride further on), and the first in the table took all.
+ * Of the programs that pass, the searches now take the one that agrees longest: the one that is there agrees whole. */
+static uint32_t spu_pic_common(const uint8_t* a, const uint8_t* b, uint32_t n)
+{
+    uint32_t i = 0;
+    while (i + 16u <= n && memcmp(a + i, b + i, 16) == 0) i += 16u;
+    while (i < n && a[i] == b[i]) i++;
+    return i;
+}
+
 static int spu_pic_content_claim(spu_context* ctx, uint32_t lsa)
 {
     if (lsa + 64 > SPU_LS_SIZE || !spu_pic_entries_ready()) return 0;
@@ -3601,8 +4062,21 @@ static int spu_pic_content_claim(spu_context* ctx, uint32_t lsa)
         const spu_ovl_src* o = &s_ovl_src[p->src];
         const uint32_t n = (o->span - p->rel < 64u) ? o->span - p->rel : 64u;
         if (memcmp(at, vm_base + o->src_ea + p->rel, n) != 0) continue;
-        const uint32_t lsa0 = lsa - p->rel;
+        uint32_t lsa0 = lsa - p->rel;
         if (memcmp(ctx->ls + lsa0, o->sig, 16) != 0) continue;
+        /* v01.04: another program that passes the same tests and agrees longer is the one (spu_pic_common). */
+        {   uint32_t best = 0;
+            for (int j = p->next; j >= 0; j = s_pic_entries[j].next) {
+                const spu_pic_entry* q = &s_pic_entries[j];
+                if (q->w[0] != w0 || q->rel > lsa) continue;
+                const spu_ovl_src* r = &s_ovl_src[q->src];
+                const uint32_t left = SPU_LS_SIZE - lsa, rn = r->span - q->rel < left ? r->span - q->rel : left;
+                if (memcmp(at, vm_base + r->src_ea + q->rel, rn < 64u ? rn : 64u) != 0) continue;
+                if (memcmp(ctx->ls + lsa - q->rel, r->sig, 16) != 0) continue;
+                if (!best) best = spu_pic_common(at, vm_base + o->src_ea + p->rel, o->span - p->rel < left ? o->span - p->rel : left);
+                const uint32_t c = spu_pic_common(at, vm_base + r->src_ea + q->rel, rn);
+                if (c > best) { best = c; o = r; p = q; lsa0 = lsa - q->rel; }
+            } }
         /* Spans this one now covers are stale: the bytes there are this fragment. */
         for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS; ++slot)
             if (ctx->resident_code[slot].image_id &&
@@ -3829,7 +4303,7 @@ void spu_lockguard_check(spu_context* ctx, uint32_t ea, const uint8_t* src, uint
     unsigned os = (o[0] << 8) | o[1], on = (o[2] << 8) | o[3];
     unsigned ns = (n[0] << 8) | n[1], nn = (n[2] << 8) | n[3];
     int bad = !(ns == os || ns == ((os + 1) & 0xFFFF)) || !(nn == on || nn == ((on + 1) & 0xFFFF));
-    if (bad) { static int c; if (c++ < 32)
+    if (bad) { static unsigned c; if (c++ < 32)
         fprintf(stderr, "[lockguard] %s img=%d pc=0x%05X ea=0x%08X size=%u: %04X/%04X -> %04X/%04X\n",
                 what, ctx ? ctx->image_id : -1, ctx ? (unsigned)(ctx->pc & SPU_LS_MASK) : 0u,
                 ea, size, os, on, ns, nn); }
@@ -3866,7 +4340,7 @@ static void spu_pic_claim(spu_context* ctx, const spu_ovl_src* o, uint32_t lsa, 
             ctx->resident_code[slot].source_ea = ea;
             ctx->resident_code[slot].base = o->pic_base;
             ctx->resident_code[slot].image_id = o->image_id;
-            s_code_seq[ctx->spu_id & 15][slot] = ++s_code_clock;
+            s_code_claims[ctx->spu_id & 15].seq[slot] = ++s_code_claims[ctx->spu_id & 15].clock;
             if (o->pic_base && spu_pic_log())
                 fprintf(stderr, "[spu-pic] claim slot=%u img=%d ea=0x%08X lsa=0x%05X size=0x%X spu=%u\n",
                         slot, o->image_id, ea, lsa, ctx->resident_code[slot].size, ctx->spu_id);
@@ -3881,10 +4355,10 @@ static void spu_pic_claim(spu_context* ctx, const spu_ovl_src* o, uint32_t lsa, 
          * context; a shared spu_id only makes the choice worse, never
          * wrong. */
         { unsigned slot = 0;
-          const uint32_t* q = s_code_seq[ctx->spu_id & 15];
+          const uint32_t* q = s_code_claims[ctx->spu_id & 15].seq;
           for (unsigned k = 1; k < SPU_RESIDENT_CODE_SLOTS; ++k)
               if (q[k] < q[slot]) slot = k;
-          s_code_seq[ctx->spu_id & 15][slot] = ++s_code_clock;
+          s_code_claims[ctx->spu_id & 15].seq[slot] = ++s_code_claims[ctx->spu_id & 15].clock;
           if (o->pic_base && spu_pic_log())
               fprintf(stderr, "[spu-pic] replace slot=%u img=%d (was %d) ea=0x%08X lsa=0x%05X\n",
                       slot, o->image_id, ctx->resident_code[slot].image_id, ea, lsa);
@@ -4181,9 +4655,65 @@ __attribute__((target("avx2"), noinline)) static void spu_dma_copy_scan8_teddy(s
     spu_frag_teddy_load(T);
     SPU_COPY_SCAN8_LOOP(spu_frag_cand8_teddy, T)
 }
+/* ---- SPU_FRAG_HALF (v01.01; default on with SPU_FRAG_TEDDY; =0: the loop above) ----
+ * The same copy and the same mask with less arithmetic a byte: sixteen quadwords a step, and of each first word only
+ * the high half (its bytes 0 and 1) goes through the nibble tables, with the tables of those two bytes. A word that
+ * passes all eight tables passes these four, so a step this drops has no candidate; a step it keeps is asked the whole
+ * question (spu_frag_cand8_teddy, on the bytes just stored). God of War: Ascension's 37 first words have 10 high
+ * halves; 0.7% of the quadwords in recorded local stores have one of them. Four vpshufb for 256 bytes where the loop
+ * above has sixteen, and nothing to put into the mask in most steps. */
+__attribute__((target("avx2"), noinline, cold)) static unsigned spu_frag_step2_teddy(const uint8_t* p)
+{
+    __m256i T[8];
+    spu_frag_teddy_load(T);
+    unsigned hit = 0;
+    for (int i = 0; i < 2; i++, p += 128)
+        hit |= (unsigned)(spu_frag_cand8_teddy(_mm256_loadu_si256((const __m256i*)p), _mm256_loadu_si256((const __m256i*)(p + 32)),
+                                               _mm256_loadu_si256((const __m256i*)(p + 64)), _mm256_loadu_si256((const __m256i*)(p + 96)), T) != 0) << i;
+    return hit;
+}
+__attribute__((target("avx2"), noinline)) static void spu_dma_copy_scan8_half(spu_context* spu, uint8_t* d,
+                                                                             const uint8_t* s, uint32_t n)
+{
+    __m256i T[4];
+    for (int k = 0; k < 4; k++) T[k] = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*)s_frag_teddy[k]));
+    const __m256i m0f = _mm256_set1_epi8(0x0F), mff = _mm256_set1_epi16(0x00FF);
+    uint64_t m[2] = { 0, 0 };
+    uint32_t o = 0;
+    for (; o + 256u <= n; o += 256u) {
+        __m256i r[8];
+        for (int i = 0; i < 8; i++) r[i] = _mm256_loadu_si256((const __m256i*)(s + o + 32u * (uint32_t)i));
+        for (int i = 0; i < 8; i++) _mm256_storeu_si256((__m256i*)(d + o + 32u * (uint32_t)i), r[i]);
+        /* the first half of each quadword (memory order: byte 0 of a 16-bit element = byte 0 of the word) */
+        const __m256i w = _mm256_unpacklo_epi64(
+            _mm256_unpacklo_epi32(_mm256_unpacklo_epi16(r[0], r[1]), _mm256_unpacklo_epi16(r[2], r[3])),
+            _mm256_unpacklo_epi32(_mm256_unpacklo_epi16(r[4], r[5]), _mm256_unpacklo_epi16(r[6], r[7])));
+        const __m256i lo = _mm256_and_si256(w, m0f), hi = _mm256_and_si256(_mm256_srli_epi16(w, 4), m0f);
+        const __m256i r0 = _mm256_and_si256(_mm256_shuffle_epi8(T[0], hi), _mm256_shuffle_epi8(T[1], lo));
+        const __m256i r1 = _mm256_and_si256(_mm256_shuffle_epi8(T[2], hi), _mm256_shuffle_epi8(T[3], lo));
+        if (__builtin_expect(!_mm256_testz_si256(_mm256_and_si256(r0, _mm256_srli_epi16(r1, 8)), mff), 0))
+            m[o >> 13] |= (uint64_t)spu_frag_step2_teddy(d + o) << ((o >> 7) & 63u);
+    }
+    if (o + 128u <= n) {
+        __m256i T8[8];
+        spu_frag_teddy_load(T8);
+        __m256i r[4];
+        for (int i = 0; i < 4; i++) r[i] = _mm256_loadu_si256((const __m256i*)(s + o + 32u * (uint32_t)i));
+        for (int i = 0; i < 4; i++) _mm256_storeu_si256((__m256i*)(d + o + 32u * (uint32_t)i), r[i]);
+        m[o >> 13] |= (uint64_t)(spu_frag_cand8_teddy(r[0], r[1], r[2], r[3], T8) != 0) << ((o >> 7) & 63u);
+        o += 128u;
+    }
+    for (; o + 16u <= n; o += 16u)
+        _mm_storeu_si128((__m128i*)(d + o), _mm_loadu_si128((const __m128i*)(s + o)));
+    if (o < n) memcpy(d + o, s + o, n - o);
+    spu->frag_mask[0] = m[0]; spu->frag_mask[1] = m[1];
+    spu->frag_mask_ls = d; spu->frag_mask_size = n;
+}
+int g_spu_frag_half = 1;   /* read once, with s_frag_teddy_on; may be changed live */
 __attribute__((target("avx2"), noinline)) void spu_dma_copy_scan8(spu_context* spu, uint8_t* d, const uint8_t* s,
                                                                   uint32_t n)
 {
+    if (s_frag_teddy_on > 0 && g_spu_frag_half) { spu_dma_copy_scan8_half(spu, d, s, n); return; }   /* SPU_FRAG_HALF */
     if (s_frag_teddy_on > 0) { spu_dma_copy_scan8_teddy(spu, d, s, n); return; }   /* SPU_FRAG_TEDDY */
     __m256i cm[4];
     for (int m = 0; m < 4; m++) cm[m] = _mm256_loadu_si256((const __m256i*)s_frag_cmap[m]);
@@ -4199,6 +4729,9 @@ static int spu_frag_scan8_on(void)
         /* SPU_FRAG_TEDDY (v00.35): fixed here, before the first prefilter runs (the scan and the fused copy both ask
          * this first). */
         { const char* t = getenv("SPU_FRAG_TEDDY"); __atomic_store_n(&s_frag_teddy_on, !(t && *t == '0'), __ATOMIC_RELAXED); }
+#ifdef SPU_FRAG_HAVE_AVX2_PATH
+        { const char* t = getenv("SPU_FRAG_HALF"); __atomic_store_n(&g_spu_frag_half, !(t && *t == '0'), __ATOMIC_RELAXED); }
+#endif
 #ifdef SPU_FRAG_HAVE_AVX2_PATH
         s = !(e && *e == '0') && spu_cpu_has_avx2();
 #else
@@ -4462,6 +4995,16 @@ static __attribute__((noinline)) void spu_frag_scan(spu_context* ctx, uint32_t e
                         if (n > o->span) n = o->span;                                        \
                         if (n > 64u) n = 64u;                                                \
                         if (memcmp(ls + off, vm_base + o->src_ea, n) != 0) continue; }       \
+                    /* v01.04: of several that pass, the one that agrees longest */          \
+                    for (int j = s_frag_next[i], best = 0; j >= 0; j = s_frag_next[j]) {     \
+                        const spu_ovl_src* r = &s_ovl_src[j];                                \
+                        if (r->first_word != w || memcmp(ls + off, r->sig, 16) != 0) continue; \
+                        const uint32_t rn = size - off < r->span ? size - off : r->span;     \
+                        if (memcmp(ls + off, vm_base + r->src_ea, rn < 64u ? rn : 64u) != 0) continue; \
+                        if (!best) best = (int)spu_pic_common(ls + off, vm_base + o->src_ea, size - off < o->span ? size - off : o->span); \
+                        const int c = (int)spu_pic_common(ls + off, vm_base + r->src_ea, rn); \
+                        if (c > best) { best = c; o = r; }                                   \
+                    }                                                                        \
                     hit_o[nhit] = o; hit_off[nhit] = off; nhit++;                            \
                     break;                                                                   \
                 }                                                                            \
@@ -4582,6 +5125,10 @@ static void spu_ef_deliver_owed(spu_context* ctx, uint32_t wobj)
                 (unsigned)bits, wobj); }
 }
 
+/* v00.67: the link of this thread's last task EXIT (bit 31 set: one was seen); spu_drain.c's livelock guard. */
+static SPU_TLS uint32_t t_spu_exit_link;
+uint32_t spu_task_exit_link(void) { return t_spu_exit_link; }
+
 void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by the pure interpreter (spu_interp.c) */
 {
     uint32_t raw = ctx->gpr[3]._u32[0];
@@ -4590,7 +5137,7 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
      * budget is spent by FMOD's WAIT_SIGNAL loop long before a later task). */
     static int s_si = -2;
     if (s_si == -2) { const char* e = getenv("SPU_SYSCALL_IMG"); s_si = e ? atoi(e) : -1; }
-    { static int _n = 0; if (_n++ < 24 || ctx->image_id == s_si)
+    { static unsigned _n = 0; if (_n++ < 24 || ctx->image_id == s_si)
         fprintf(stderr, "[spu] SPURS taskset syscall num=%u (raw=0x%X args=0x%08X) image=%d link/r0=0x%05X wobj@2FDC=0x%02X%02X%02X%02X\n",
                 num, raw, ctx->gpr[4]._u32[0], ctx->image_id, ctx->gpr[0]._u32[0] & SPU_LS_MASK,
                 ctx->ls[0x2FDC], ctx->ls[0x2FDD], ctx->ls[0x2FDE], ctx->ls[0x2FDF]); }
@@ -4631,6 +5178,15 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
         return;
     }
     if (num == 0 && (ctx->image_id != 22 || getenv("YDKJ_CRI_EXIT_HALT"))) {
+        t_spu_exit_link = (ctx->gpr[0]._u32[0] & SPU_LS_MASK) | 0x80000000u;   /* v00.67: spu_task_exit_link */
+        {   /* v00.66: under SPU_LIVELOCK_DUMP, every EXIT and whether the halt can leave (spear freeze) */
+            static int s_ld = -1;
+            if (s_ld < 0) { const char* e = getenv("SPU_LIVELOCK_DUMP"); s_ld = e && *e; }
+            if (s_ld) { static unsigned _n = 0; if (_n++ < 200)
+                fprintf(stderr, "[spu] task EXIT img=%d link=0x%05X armed=%d depth=%u policy_mode=%d\n", ctx->image_id,
+                        ctx->gpr[0]._u32[0] & SPU_LS_MASK, s_spu_halt_armed, (unsigned)ctx->host_depth,
+                        (int)ctx->policy_mode); }
+        }
         ctx->status = SPU_STATUS_STOPPED_BY_STOP;
         spu_halt(ctx);          /* longjmp out to spu_run_with_halt; post-run writes exit code */
         return;
@@ -4681,7 +5237,7 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
               else {
                   extern void spurs_ef_set_from_spu(uint32_t, uint16_t);
                   spurs_ef_set_from_spu(wobj + 0x100u, 1);
-                  static int _n = 0;
+                  static unsigned _n = 0;
                   if (_n++ < 8)
                       fprintf(stderr, "[spu] SPU-REPLY: set flag 0x%08X for object "
                                       "0x%08X (cycle complete)\n", wobj + 0x100u, wobj);
@@ -4828,11 +5384,11 @@ static int spu_smc_microstep(spu_context* ctx)
     if (spu_smc_stub_fast_on()) {
         /* SPU_SMC_STUB_CACHE (v00.35): this thread's kept stub (spu_smc_stub.h); a thread's stubs come from the
          * contexts it runs, and the bytes decide whether the kept one is the one at pc. */
-        spu_smc_stub_plan* P = 0;
+        spu_smc_stub_plans* P = 0;
         if (s_spu_smc_stub_cache > 0) {
             spu_ch_tls* const T = spu_ch_of(ctx);
-            if (__builtin_expect(!T->smc_plan, 0)) T->smc_plan = calloc(1, sizeof(spu_smc_stub_plan));
-            P = (spu_smc_stub_plan*)T->smc_plan;
+            if (__builtin_expect(!T->smc_plan, 0)) T->smc_plan = calloc(1, sizeof(spu_smc_stub_plans));
+            P = (spu_smc_stub_plans*)T->smc_plan;
         }
         if (spu_smc_stub_fast_p(ctx, P)) return 1;
     }
@@ -5182,8 +5738,7 @@ typedef struct {
 _Static_assert(sizeof(spu_ib_memo_ent) == 64, "one memo entry per cache line");
 #define SPU_IB_MEMO_SLOTS 256u                       /* power of two */
 static SPU_TLS spu_ib_memo_ent t_ib_memo[SPU_IB_MEMO_SLOTS];
-static int s_ib_fast = -1;
-static int s_ib_irq_fast;   /* SPU_IB_IRQ_FAST (read by spu_ib_fast_init) */
+/* s_ib_fast, s_ib_irq_fast (SPU_IB_IRQ_FAST, read by spu_ib_fast_init): s_rm */
 
 static __attribute__((noinline)) int spu_ib_fast_init(void)
 {
@@ -5217,12 +5772,12 @@ void spu_ib_fast_ab_set(int off)
     if (cfg > 0) s_ib_fast = off ? 0 : 1;
 }
 
-static int s_ib_memo_reval = -1;
+/* s_ib_memo_reval: s_rm */
 static inline int spu_ib_memo_reval_on(void)
 {
     if (__builtin_expect(s_ib_memo_reval < 0, 0)) {
         const char* e = getenv("SPU_IB_MEMO_REVAL");
-        s_ib_memo_reval = !(e && e[0] == '0');
+        s_ib_memo_reval = e && e[0] == '0' ? 0 : e && e[0] == '2' ? 2 : 1;
     }
     return s_ib_memo_reval;
 }
@@ -5263,9 +5818,29 @@ static __attribute__((noinline)) spu_fn spu_ib_resolve_fill(spu_context* ctx, ui
  * covers pc, which spu_rc_outside answers for the slots as they are now (the
  * resolver's own first test). Then the entry is kept at the new generation
  * and answers as a hit would (no pic_delta: none is set for slot -1).
+ * v00.98: an entry a slot answered holds too, at a new generation, while that slot is what it was (image, address,
+ * size, base) and no slot before it covers pc: the resolver takes the first slot covering pc and then asks the
+ * registry chain by (address, image) alone. The EDGE job claims its fragments one after another, and each claim
+ * had sent every remembered branch into the others through the chain again. SPU_IB_MEMO_REVAL=2: the chain runs all
+ * the same and a different answer is reported ([ib-reval]).
  * Otherwise the chain fills the entry. The generation and registry count are
  * read here, before any slot is read, as the caller read them before. Out of
  * line, so the hit path keeps its small frame. */
+static __attribute__((noinline, cold)) void spu_ib_reval_verify(spu_context* ctx, uint32_t pc, const spu_ib_memo_ent* m,
+                                                                unsigned gen, uint32_t regs)
+{
+    static unsigned long long s_n, s_bad;
+    const uint32_t delta0 = ctx->pic_delta;
+    spu_ib_memo_ent t = *m;
+    const spu_fn fn = spu_ib_resolve_fill(ctx, pc, &t, gen, regs);
+    const uint32_t delta1 = ctx->pic_delta;
+    ctx->pic_delta = delta0;
+    const int bad = fn != m->fn || t.slot != m->slot || delta1 != delta0;
+    const unsigned long long n = __atomic_add_fetch(&s_n, 1u, __ATOMIC_RELAXED);
+    const unsigned long long b = bad ? __atomic_add_fetch(&s_bad, 1u, __ATOMIC_RELAXED) : __atomic_load_n(&s_bad, __ATOMIC_RELAXED);
+    if ((bad && b <= 16) || (n & 0xFFFFFu) == 0)
+        fprintf(stderr, "[ib-reval] %llu answers kept and checked, %llu different%s\n", n, b, bad ? " (this one)" : "");
+}
 static __attribute__((noinline)) spu_fn spu_ib_memo_miss(spu_context* ctx, uint32_t pc, spu_ib_memo_ent* m)
 {
     const unsigned gen = spu_rc_gen(ctx);
@@ -5275,6 +5850,20 @@ static __attribute__((noinline)) spu_fn spu_ib_memo_miss(spu_context* ctx, uint3
         spu_ib_memo_reval_on() && spu_rc_outside(ctx, pc)) {
         m->gen = gen;
         return m->fn;
+    }
+    if (m->ctx == ctx && m->pc == pc && m->slot >= 0 && m->regs == regs && m->img == ctx->image_id &&
+        m->ovl == ctx->resident_ovl && m->task == ctx->resident_task && spu_ib_memo_reval_on() &&
+        ctx->resident_code[m->slot].image_id == m->s_img && ctx->resident_code[m->slot].lsa == m->s_lsa &&
+        ctx->resident_code[m->slot].size == m->s_size && ctx->resident_code[m->slot].base == m->s_base) {   /* v00.98 */
+        int k = 0;
+        while (k < m->slot && !(ctx->resident_code[k].image_id &&
+                                pc - ctx->resident_code[k].lsa < ctx->resident_code[k].size)) k++;
+        if (k == m->slot) {
+            m->gen = gen;
+            if (m->fn && m->s_base) ctx->pic_delta = m->s_lsa - m->s_base;
+            if (__builtin_expect(s_ib_memo_reval == 2, 0)) spu_ib_reval_verify(ctx, pc, m, gen, regs);
+            return m->fn;
+        }
     }
     return spu_ib_resolve_fill(ctx, pc, m, gen, regs);
 }
@@ -5362,6 +5951,14 @@ static void spu_pm_select_answer(spu_context* ctx)
                   const uint8_t* n = ctx->ls + 0x1C8;   /* spuNum */
                   sel = spurs_poll_select(((uint32_t)q[0] << 24) | ((uint32_t)q[1] << 16) | ((uint32_t)q[2] << 8) | q[3],
                                           cur, ((uint32_t)n[0] << 24) | ((uint32_t)n[1] << 16) | ((uint32_t)n[2] << 8) | n[3]);
+                  if (sel & 0x100u) {   /* SPURS_POLL_SOON: a run of the SPU helper, and it stays */
+                      /* The Wws job manager (LS 0x2DE0) asks again only once the decrementer has passed LS 0x15A0, which
+                       * it has set before this call; 0 there: before its next job. Known by its table of the
+                       * intervals, a halfword at LS 0x15B0 + the SPU's number. */
+                      static const uint8_t gap[7] = { 0x30, 0x30, 0x30, 0x30, 0x30, 0x0C, 0x00 };
+                      sel &= 0xFFu;
+                      if (memcmp(ctx->ls + 0x15B0, gap, sizeof gap) == 0) memset(ctx->ls + 0x15A0, 0, 16);
+                  }
               }
               ctx->gpr[3] = spu_make_preferred_u32(0);
               ctx->gpr[3]._u32[0] = sel;     /* selected workload */
@@ -5401,7 +5998,7 @@ static __attribute__((noinline)) void spu_indirect_branch_full(spu_context* ctx)
     { extern int spu_irq_regs_maybe_restore(spu_context*);
       if (ctx->irq_saved && spu_irq_regs_maybe_restore(ctx)) {
           static int s_it = -1; if (s_it < 0) s_it = getenv("SPU_IRQTRACE") ? 1 : 0;
-          static int _r = 0;
+          static unsigned _r = 0;
           if (s_it && _r++ < 200)
               fprintf(stderr, "[irq] IRET restore at srr0=0x%05X\n", ctx->pc & SPU_LS_MASK);
       } }
@@ -5447,6 +6044,7 @@ static __attribute__((noinline)) void spu_indirect_branch_full(spu_context* ctx)
      * to yield/select workloads instead of parking an entire SPU host thread.
      * Image 22 is the legacy standalone HLE CRI task runner. */
     if (ctx->pc == SPURS_TASKSET_PM_SYSCALL_LS) {
+        spu_tls_check(ctx, "taskset syscall", ctx->gpr[3]._u32[0]);   /* v00.70 SPU_TLS_CHECK */
         uint32_t sc = ((uint32_t)ctx->ls[0x27C4] << 24) | ((uint32_t)ctx->ls[0x27C5] << 16)
                     | ((uint32_t)ctx->ls[0x27C6] << 8)  | ctx->ls[0x27C7];
         /* A task dispatched standalone (no policy module in this local store)
@@ -5459,6 +6057,22 @@ static __attribute__((noinline)) void spu_indirect_branch_full(spu_context* ctx)
             (ctx->resident_task && spu_lookup(SPURS_TASKSET_PM_SYSCALL_LS, ctx->resident_task)) ||
             (ctx->resident_ovl  && spu_lookup(SPURS_TASKSET_PM_SYSCALL_LS, ctx->resident_ovl));
         int standalone = !ctx->policy_mode && sc == SPURS_TASKSET_PM_SYSCALL_LS && !lifted;
+        {   /* v00.66: SPU_LIVELOCK_DUMP set -> every syscall-address entry of a task that is not the FMOD/cri
+             * images 2/4/22, with how this branch decides (the spear freeze: image 3's EXIT came back to its link) */
+            static int s_ld = -1;
+            if (s_ld < 0) { const char* e = getenv("SPU_LIVELOCK_DUMP"); s_ld = e && *e; }
+            if (s_ld && ctx->image_id != 2 && ctx->image_id != 4 && ctx->image_id != 22) {
+                static unsigned _n = 0;
+                if (_n++ < 200)
+                    fprintf(stderr, "[spu] pm-syscall img=%d r3=0x%X link=0x%05X sc=0x%X lifted=%d (img %d task %d ovl %d) "
+                                    "policy_mode=%d standalone=%d -> %s\n", ctx->image_id, ctx->gpr[3]._u32[0],
+                            ctx->gpr[0]._u32[0] & SPU_LS_MASK, sc, lifted,
+                            spu_lookup(SPURS_TASKSET_PM_SYSCALL_LS, ctx->image_id) != 0,
+                            ctx->resident_task, ctx->resident_ovl, (int)ctx->policy_mode, standalone,
+                            (ctx->image_id == 22 || standalone || (ctx->policy_mode && sc == SPURS_TASKSET_PM_SYSCALL_LS))
+                                ? "HLE" : "not HLE");
+            }
+        }
         if (ctx->image_id == 22 || standalone ||
             (ctx->policy_mode && sc == SPURS_TASKSET_PM_SYSCALL_LS)) {
             spu_spurs_taskset_syscall(ctx);
@@ -5568,7 +6182,7 @@ static __attribute__((noinline)) void spu_indirect_branch_full(spu_context* ctx)
      * context pointer and spinning on a DMA to what were really its own
      * opcodes. The work is already done by the time it returns. */
     if (!ctx->policy_mode && ctx->pc == SPU_JOB_RETURN_LS) {
-        static int _n = 0;
+        static unsigned _n = 0;
         if (_n++ < 4)
             fprintf(stderr, "[spurs-job] img=%d returned to the job manager \n",
                     ctx->image_id);
@@ -5607,7 +6221,7 @@ static __attribute__((noinline)) void spu_indirect_branch_full(spu_context* ctx)
                          ((uint32_t)ctx->ls[p0+2] << 8) | ctx->ls[p0+3];
             if ((w >> 21) == 0u) {                 /* stop / stopd */
                 ctx->stop_code = w & 0x3FFFu;
-                static int _n = 0;
+                static unsigned _n = 0;
                 if (_n++ < 8)
                     fprintf(stderr, "[spu] img=%d exit: synthesised stop 0x%04X at LS 0x%05X\n",
                             ctx->image_id, ctx->stop_code, p0);
@@ -5661,7 +6275,7 @@ static __attribute__((noinline)) void spu_indirect_branch_full(spu_context* ctx)
           static int s_iu = -1;
           if (s_iu < 0) { const char* e = getenv("SPU_INTERP_UNLIFTED"); s_iu = e ? 1 : 0; }
           if (s_iu && w0) {
-              static int _n = 0;
+              static unsigned _n = 0;
               if (_n++ < 8)
                   fprintf(stderr, "[spu] img=%d interpreting unlifted LS 0x%05X "
                           "(runtime-loaded code)\n", ctx->image_id, p);
@@ -5721,7 +6335,7 @@ static __attribute__((noinline)) void spu_indirect_branch_full(spu_context* ctx)
         ctx->pc >= 0x4000 && ctx->pc < 0x3E000 &&
         ((uint32_t)ctx->ls[ctx->pc] | ctx->ls[ctx->pc+1] |
          ctx->ls[ctx->pc+2] | ctx->ls[ctx->pc+3]) == 0) {
-        static int _n = 0;
+        static unsigned _n = 0;
         if (_n++ < 8) {
             /* Ground-truth dump of the WWS code-buffer resolution at dispatch
              * (wwsjob-rosetta offsets). jobEntry = lsaJobCodeBuffer + [buf+0x10];
@@ -5757,7 +6371,7 @@ static __attribute__((noinline)) void spu_indirect_branch_full(spu_context* ctx)
      * this names its early-out path instead. */
     { static int s_jt = -1;
       if (s_jt < 0) { const char* e = getenv("SPU_JOBTRACE"); s_jt = e ? 1 : 0; }
-      if (s_jt && ctx->resident_ovl >= 200) { static int _n = 0;
+      if (s_jt && ctx->resident_ovl >= 200) { static unsigned _n = 0;
         uint32_t p = ctx->pc & SPU_LS_MASK;
         /* Full trail, but only start logging once the job body proper begins
          * (pc in the job code buffer >= 0x4000) so the cap isn't spent on the
@@ -5873,7 +6487,7 @@ static __attribute__((noinline)) void spu_indirect_branch_full(spu_context* ctx)
     if (ctx->image_id == 2 && ctx->policy_mode && ctx->pc == 0 &&
         (ctx->gpr[0]._u32[0] & SPU_LS_MASK) >= 0xA00 &&
         (ctx->gpr[0]._u32[0] & SPU_LS_MASK) < 0x3700) {
-        static int _n = 0;
+        static unsigned _n = 0;
         if (_n++ < 8)
             fprintf(stderr, "[wws-jobret] staged job returned to kernel (LS 0); "
                     "resuming PM at link 0x%05X\n", ctx->gpr[0]._u32[0] & SPU_LS_MASK);
@@ -5897,7 +6511,7 @@ static __attribute__((noinline)) void spu_indirect_branch_full(spu_context* ctx)
      * The initial entry is called directly, not through here, so any arrival at
      * LS 0 in this path is a re-entry. Treat it as job end. */
     if (!ctx->policy_mode && ctx->pc == 0 && ctx->image_id > 0) {
-        static int _n = 0;
+        static unsigned _n = 0;
         if (_n++ < 8)
             fprintf(stderr, "[spurs-job] img=%d returned to the job manager "
                     "(branch to LS 0) -- job complete\n", ctx->image_id);
@@ -5981,7 +6595,7 @@ static __attribute__((noinline)) void spu_indirect_branch_full(spu_context* ctx)
     { static int s_img = -2; static uint32_t s_pcmin = 0;
       if (s_img == -2) { const char* e = getenv("SPU_MISS_DUMP_IMG"); s_img = e ? atoi(e) : -1;
         const char* p = getenv("SPU_MISS_DUMP_PCMIN"); s_pcmin = p ? (uint32_t)strtoul(p,0,0) : 0; }
-      static int _n=0;
+      static unsigned _n=0;
       uint32_t misspc = ctx->pc & SPU_LS_MASK;
       if ((s_img < 0 || ctx->image_id == s_img) && misspc >= s_pcmin && _n++ < 2) {
         fprintf(stderr, "[SPU] branch-to-0 lr=0x%05X r1=0x%05X\n",

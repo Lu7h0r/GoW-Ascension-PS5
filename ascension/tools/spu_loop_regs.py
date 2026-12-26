@@ -3,7 +3,7 @@
 The lifter's register-local form (ps3kit/tools/spu_lifter.py, xregs "hya") stores a register to ctx->gpr at its last
 write in a basic block, so at every block boundary ctx->gpr is current. In a loop whose body is one block, that is a
 store of every register the loop writes on every pass: 0x73E0's 0x7BB4 loop of module 218 (the EDGE job; 10% of all
-samples at the user's save, v00.19) writes 54 registers a pass and stores all 54, each pass. otavix010's PC port
+samples at the test save, v00.19) writes 54 registers a pass and stores all 54, each pass. otavix010's PC port
 (gow-ascension-pc, scripts_edge/laco_local.py) gives such loops register locals of their own; this does the same in
 our lift, for every such loop of every lifted module:
 
@@ -163,10 +163,6 @@ def transform_function(body, stats):
 
 def transform_file(path, dry):
     text = open(path, encoding="utf-8", newline="").read()
-    if text.startswith("/* SPU_REGPASS"):
-        # a wb lift (ps3kit/tools/spu_regpass.py) keeps loop registers in locals already; this pass's stores and its
-        # marker lines would also confuse the hooks' sync points: refuse rather than do something half right
-        sys.exit(f"spu_loop_regs: {path}: made by spu_regpass.py (wb): nothing to do here, and nothing may be added")
     if "spu_xst(" not in text:
         return 0, 0
     lines = text.split("\n")

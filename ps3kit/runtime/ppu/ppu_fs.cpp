@@ -205,13 +205,33 @@ static char    g_fd_path[FS_MAX][192];   /* guest path per fd (diagnostics) */  
 static DIR*  g_dirs[FS_MAX];
 static char  g_dir_path[FS_MAX][1024];   /* host path per open dir (for readdir stat) */
 
+/* v01.02: finding a free slot and filling it is one step: two threads opening at once could both take the same one. */
+static std::mutex g_fd_alloc;
+/* v01.02: a file nothing was read from yet gets its 64 KiB stdio buffer from the game's own heap, kept with the slot.
+ * The PS5's C library takes it from libkernel's ~12 MiB pool (ps5/kit/ps5_kobj.c), and the ~30 archives a level holds
+ * open had 2 MiB of that. FS_OWN_BUF=0: the library's, as before. Set before the slot is seen by anyone. */
+#define FS_BUF_BYTES (64u * 1024u)
+static char* g_fd_buf[FS_MAX];
+static void fd_own_buffer(int fd, FILE* f)
+{
+#if defined(__PROSPERO__)   /* not the PS4: its library's buffer is 1 KiB inside the FILE, no pool to protect */
+    static const bool on = [] { const char* e = getenv("FS_OWN_BUF"); return !(e && e[0] == '0'); }();
+    if (!on) return;
+    if (!g_fd_buf[fd]) g_fd_buf[fd] = (char*)malloc(FS_BUF_BYTES);
+    if (g_fd_buf[fd]) setvbuf(f, g_fd_buf[fd], _IOFBF, FS_BUF_BYTES);
+#else
+    (void)fd; (void)f;
+#endif
+}
 static int fd_alloc_file(FILE* f)
 {
-    for (int i = 3; i < FS_MAX; i++) if (!g_files[i] && !g_dirs[i]) { g_files[i] = f; return i; }
+    std::lock_guard<std::mutex> hold(g_fd_alloc);
+    for (int i = 3; i < FS_MAX; i++) if (!g_files[i] && !g_dirs[i]) { fd_own_buffer(i, f); g_files[i] = f; return i; }
     return -1;
 }
 static int fd_alloc_dir(DIR* d)
 {
+    std::lock_guard<std::mutex> hold(g_fd_alloc);
     for (int i = 3; i < FS_MAX; i++) if (!g_files[i] && !g_dirs[i]) { g_dirs[i] = d; return i; }
     return -1;
 }
@@ -438,12 +458,14 @@ static inline void fs_mark_written(uint32_t buf, uint64_t len)
 }
 
 /* LD_TEX_WATCH (ps4_vm.c): a read the kernel does into guest memory, bracketed so that no page of it is
- * write-protected (armed for the texture checks) while the kernel writes it, and so that it counts as written. */
+ * write-protected (armed for the texture checks) while the kernel writes it, and so that it counts as written.
+ * LD_TEX_SWATCH (tex_swatch.h): told on both sides too, on every host. */
+#include "../spu/tex_swatch.h"
 #if defined(__ORBIS__)
 extern "C" void ps4_vm_watch_io(uint32_t addr, uint64_t size, int begin);
-#define FS_WATCH_IO(addr, size, begin) ps4_vm_watch_io((addr), (size), (begin))
+#define FS_WATCH_IO(addr, size, begin) (ps4_vm_watch_io((addr), (size), (begin)), tex_swatch_wrote((addr), (size)))
 #else
-#define FS_WATCH_IO(addr, size, begin) ((void)0)
+#define FS_WATCH_IO(addr, size, begin) tex_swatch_wrote((addr), (size))
 #endif
 
 /* When the game last read a file (ps3_qpc_us), for the loading-screen turbo
@@ -514,7 +536,7 @@ static void cellFsRead(ppu_context* ctx)
      * the end of the log and look identical to reads that never happen.
      * FS_READ_ALL=1 logs every read; otherwise a per-fd first-read line plus a
      * periodic summary is enough to tell the two apart. */
-    { static uint64_t tot=0; static int _n=0;
+    { static uint64_t tot=0; static unsigned _n=0;
       static uint64_t per_fd[64]; static uint32_t cnt_fd[64];
       tot+=n;
       if (fd>=0 && fd<64) { per_fd[fd]+=n; cnt_fd[fd]++; }
@@ -878,7 +900,7 @@ static void cellFsUtime(ppu_context* ctx) { ctx->gpr[3] = CELL_OK; }   /* timest
  * than return CELL_OK with *sdata_fd never written. */
 static void cellFsSdataOpenByFd(ppu_context* ctx)
 {
-    static int n;
+    static unsigned n;
     if (n++ < 4) fprintf(stderr, "[fs] cellFsSdataOpenByFd(fd=%d) not implemented -> CELL_ENOSYS\n",
                          (int)(uint32_t)ctx->gpr[3]);
     ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOSYS;

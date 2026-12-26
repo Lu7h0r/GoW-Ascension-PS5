@@ -21,9 +21,9 @@
  * scripts_edge/pl_modelo.py; gancho aplicado por scripts_edge/edge_nativo.py. */
 #ifndef GOWA_PL_0074C580_H
 #define GOWA_PL_0074C580_H
-#include "../gowa_avx2_emu.h"   /* PS4 v00.22: GOWA_AVX2/GOWA_FMA, the AVX2/FMA intrinsics on the Jaguar */
 #include <stdlib.h>
 #include <string.h>
+#include "../edge_gowa/gpu_trim.h"   /* edge-gpu3 (ours): GOWA_EDGE_GPU_TRIM */
 
 #ifndef GOWA_EDGE_NATIVO_ON_DEF   /* ours: the guard their other headers have */
 #define GOWA_EDGE_NATIVO_ON_DEF
@@ -66,7 +66,7 @@ static int pl74_recusa(void)
  * a soma arredondada para zero em double e depois para float dá o mesmo que arredondar para zero
  * direto (truncar duas vezes é truncar uma). Entradas: denormal = 0 (DAZ da SPU); |x| >= 2^16
  * vira +-2^16 (cobre o expoente 255, que na SPU é número: todos esses saturam no cflts). */
-#if defined(__AVX512F__) || (defined(SPU_SX_RZ) && defined(GOWA_AVX2))
+#if defined(__AVX512F__) || (defined(SPU_SX_RZ) && defined(__AVX2__))
 #include <immintrin.h>
 #define PL_RAPIDO 1
 /* 8 faixas = 2 vértices x 4 componentes. Palavras da LS (big-endian) para o host. */
@@ -128,6 +128,10 @@ static inline __m256i pl_meias(__m256i v, int altos)
                  : _mm256_shuffle_epi8(v, _mm256_setr_epi8(1, 0, 5, 4, 9, 8, 13, 12, -1, -1, -1, -1, -1, -1, -1, -1,
                                                            1, 0, 5, 4, 9, 8, 13, 12, -1, -1, -1, -1, -1, -1, -1, -1));
 }
+#if defined(SPU_SX_RZ) && defined(SPU_SX_DAZ) && defined(__FMA__)
+#include "../edge_gowa/pl74c_trim.h"   /* v00.99 (ours): GOWA_PL74C_TRIM */
+#define PL74_TRIM4 1
+#endif
 #endif
 
 static int pl_0074C580_nativo(spu_context* ctx)
@@ -180,7 +184,37 @@ static int pl_0074C580_nativo(spu_context* ctx)
     const __m256i desl4 = _mm256_setr_epi32(21, 21, 22, 32, 21, 21, 22, 32);
     const __m256i mask4 = _mm256_setr_epi32(0x7FF, 0x7FF, 0x3FF, 0, 0x7FF, 0x7FF, 0x3FF, 0);
     const __m256i pos4 = _mm256_setr_epi32(0, 11, 22, 0, 0, 11, 22, 0);
+    /* edge-gpu3 (ours, GOWA_EDGE_GPU_TRIM): a job the GPU pass lights packs ids 28-30 for its first two vertexes only
+     * (vertex 0 carries the mark); the others' bytes 36-53 stay as the buffer had them, as stale as the arrays were */
+    const int trim = egl_trim_pl74(ctx, p[4], p[5], p[6]);
+#if PL74_TRIM4
+    uint8_t* outro = NULL;   /* v00.99 (ours): check mode's other result */
+#endif
     for (uint32_t v = 0; v < n; v += 2, o += 108) {
+        if (trim && v) {
+#if PL74_TRIM4   /* v00.99 (ours): four vertexes a pass, up to the last two (edge_gowa/pl74c_trim.h) */
+            if (v == 2) {
+                const uint32_t m = pl74f_do(ls, o, p, n, &outro);
+                v += m;
+                o += 54u * m;
+            }
+#endif
+            const uint32_t d = 16u * v;
+            const __m256i t3 = pl_meias(pl_fma_cflts8(pl_entrada8(pl_carrega2(&ls[p[1] + d])), M3, A3, 65536.0), 1);
+            __m256i f4 = pl_fma_cflts8(pl_entrada8(pl_carrega2(&ls[p[2] + d])), M4, A4, 2147483648.0);
+            f4 = _mm256_sllv_epi32(_mm256_and_si256(_mm256_srlv_epi32(f4, desl4), mask4), pos4);
+            f4 = _mm256_or_si256(f4, _mm256_shuffle_epi32(f4, 0xF5));
+            f4 = _mm256_or_si256(f4, _mm256_shuffle_epi32(f4, 0xAA));
+            for (int k = 0; k < 2; k++) {
+                uint8_t* r = o + 54 * k;
+                const uint32_t dk = d + 16u * (uint32_t)k;
+                _mm_storeu_si128((__m128i*)r, _mm_loadu_si128((const __m128i*)&ls[p[0] + dk]));
+                _mm_storel_epi64((__m128i*)(r + 12), k ? _mm256_extracti128_si256(t3, 1) : _mm256_castsi256_si128(t3));
+                pl_put32(r + 20, (uint32_t)(k ? _mm256_extract_epi32(f4, 4) : _mm256_extract_epi32(f4, 0)));
+                memcpy(r + 24, &ls[p[3] + dk], 12);   /* id 27 (12 bytes: 36-53 are left as they are) */
+            }
+            continue;
+        }
         const uint32_t d = 16u * v;
         const __m256i t3 = pl_meias(pl_fma_cflts8(pl_entrada8(pl_carrega2(&ls[p[1] + d])), M3, A3, 65536.0), 1);
         __m256i f4 = pl_fma_cflts8(pl_entrada8(pl_carrega2(&ls[p[2] + d])), M4, A4, 2147483648.0);
@@ -202,6 +236,9 @@ static int pl_0074C580_nativo(spu_context* ctx)
             _mm_storel_epi64((__m128i*)(r + 48), k ? _mm256_extracti128_si256(h30, 1) : _mm256_castsi256_si128(h30));
         }
     }
+#if PL74_TRIM4
+    if (__builtin_expect(outro != NULL, 0)) pl74f_compare(&ls[r5 + 108], outro, n);
+#endif
 #else
     u128 m3, a3, s4, b4;
     for (int c = 0; c < 4; c++) { m3._u32[c] = 0x46FFFF00u; a3._u32[c] = 0xBF000000u; }

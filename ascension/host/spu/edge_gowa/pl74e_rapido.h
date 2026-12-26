@@ -14,10 +14,9 @@
  * "edge disable pl74EF90/R") brings theirs back alone. */
 #ifndef GOWA_PL74E_RAPIDO_H
 #define GOWA_PL74E_RAPIDO_H
-#include "../gowa_avx2_emu.h"   /* PS4 v00.22: GOWA_AVX2/GOWA_FMA, the AVX2/FMA intrinsics on the Jaguar */
 #include "edge_otavix/pl_0074EF90.h"   /* pl752_* (pl_00752710.h), pl74e_igual */
 
-#if PL752_VETOR && defined(GOWA_AVX2)
+#if PL752_VETOR && defined(__AVX2__)
 static inline int pl74e_r_toca(uint32_t tb, uint32_t a, uint32_t len)
 {
     a &= SPU_LS_MASK;
@@ -60,6 +59,9 @@ typedef struct {
     int valid;
     uint8_t key[192];
     pl752_sh sh[24];
+#if EDGE3_PL752
+    v3o_tab once;       /* v00.99: vec3_once.h */
+#endif
 } pl74e_r_cache;
 static __attribute__((aligned(64))) pl74e_r_cache s_pl74e_cache[64];
 static pl74e_r_cache* pl74e_r_cache_of(spu_context* ctx)
@@ -75,6 +77,7 @@ static pl74e_r_cache* pl74e_r_cache_of(spu_context* ctx)
     }
     return NULL;
 }
+#include "edge3_pl74e.h"   /* edge3: GOWA_PL752_VEC, the batches in registers */
 static int pl74e_r_escreve(spu_context* ctx, uint32_t ent, uint32_t pb, uint32_t v1, uint32_t v2, uint32_t n, uint32_t tab,
                            const int32_t* vies, const double* esc)
 {
@@ -86,6 +89,9 @@ static int pl74e_r_escreve(spu_context* ctx, uint32_t ent, uint32_t pb, uint32_t
     if (!cc) return 0;
     if (!cc->valid || memcmp(cc->key, ls + tb, 192)) {
         for (uint32_t s = 0; s < 12u; s++) pl74e_r_prep1(ls, tb, s, &cc->sh[2u * s]);
+#if EDGE3_PL752
+        v3o_make(&cc->once, cc->sh);
+#endif
         memcpy(cc->key, ls + tb, 192);
         cc->valid = 1;
     }
@@ -114,6 +120,9 @@ static int pl74e_r_escreve(spu_context* ctx, uint32_t ent, uint32_t pb, uint32_t
             _mm256_storeu_si256((__m256i*)(ls + pb + 16u * i), _mm256_shuffle_epi8(_mm256_castps_si256(f), bs));
         }
     }
+#if EDGE3_PL752
+    if (edge3_pl752_on()) { pl74ev_vetores(ls, ent, v1, v2, n, tb, cc, hi, &hi_made); return 1; }   /* edge3 (GOWA_PL752_VEC) */
+#endif
     /* the two vectors of each vertex, PL752_PARES pairs a batch (pl752_contas: the 0x752710 arithmetic) */
     for (uint32_t p0 = 0; p0 < n; p0 += PL752_PARES) {
         uint32_t f1[4 * PL752_PARES], f2[4 * PL752_PARES], ab1[4 * PL752_PARES], ab2[4 * PL752_PARES];
@@ -155,7 +164,7 @@ static int pl74e_r_escreve(spu_context* ctx, uint32_t ent, uint32_t pb, uint32_t
  * original's epilogue */
 static __attribute__((noinline)) int pl74e_r_nativo(spu_context* ctx)
 {
-#if PL752_VETOR && defined(GOWA_AVX2)
+#if PL752_VETOR && defined(__AVX2__)
     u128* g = ctx->gpr;
     const uint32_t off = g[35]._u32[0];
     if (!off || (off & 31u) || (0u - off) > 0x10000u) return 0;

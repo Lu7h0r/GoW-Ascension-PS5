@@ -20,6 +20,8 @@
 
 /* Hoisted: code below was added above the original include block, so these
  * have to be visible from here rather than 160 lines further down. */
+#include "ps3emu/ps3_trace.h"
+extern "C" unsigned long long ps3_qpc_us(void);
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,7 +48,7 @@
 #endif
 extern "C" uint32_t ppu_prof_resolve_host(void* ra);
 extern "C" unsigned long long ps3_qpc_us(void);   /* cellGcmSys.c: [ww] t= */
-extern "C" void (*volatile g_occl_rdiag_fn)(uint32_t, uint32_t, int, uint32_t, uint32_t);   /* cellGcmSys.c: OCCL_RDIAG */
+#include "../spu/occl_rdiag.h"   /* g_occl_rdiag_fn, cellGcmSys.c: OCCL_RDIAG */
 
 /* Resolve the GUEST function on the host stack (closest lifted entry below
  * each frame) -- the same trick the [BLOCK] profiler uses. */
@@ -935,6 +937,19 @@ static inline void ppu_resv_break(uint64_t addr)   /* MUST hold g_resv_lock */
         if (c && c->reserve_addr == a) c->reserve_addr = PPU_RESV_INVALID;
     }
 }
+/* ppu_resv_break(addr) and ppu_resv_break(addr + 4) in one walk over the contexts (each is a cache line that its own
+ * thread writes all the time). */
+static inline void ppu_resv_break2(uint64_t addr)
+{
+    const uint64_t a = (uint32_t)addr, b = (uint32_t)(addr + 4);
+    long n = g_resv_ctx_n; if (n > PPU_RESV_MAX) n = PPU_RESV_MAX;
+    for (long i = 0; i < n; i++) {
+        ppu_context* c = g_resv_ctxs[i];
+        if (!c) continue;
+        const uint64_t r = c->reserve_addr;
+        if (r == a || r == b) c->reserve_addr = PPU_RESV_INVALID;
+    }
+}
 /* RESV_DIAG: detect a stwcx whose ctx isn't in the registry -- if that fires,
  * that thread's reservations are never broken by others (ABA slips through), and
  * the fix is to register it (not plain-store invalidation). One line per ctx. */
@@ -1021,7 +1036,7 @@ extern "C" int ppu_stwcx32(uint64_t ea, uint32_t expected, uint32_t val)
     { static int64_t s_cw = -2;
       if (s_cw == -2) { const char* e = getenv("PPU_CASWATCH"); s_cw = e ? (int64_t)(strtoul(e, 0, 16) & ~127u) : -1; }
       if (ok && s_cw >= 0 && ((uint32_t)ea & ~127u) == (uint32_t)s_cw) {
-          static int n; if (n++ < 200)
+          static unsigned n; if (n++ < 200)
               fprintf(stderr, "[caswatch] 0x%08X %08X -> %08X lr=0x%08X tid=%u\n", (uint32_t)ea, expected, val,
                       self ? (uint32_t)self->lr : 0u, self ? (unsigned)self->thread_id : 0u); } }
     /* PPU_CAS_FAIL=1: histogram the EAs whose store-conditional keeps FAILING.
@@ -1085,7 +1100,7 @@ extern "C" int ppu_stdcx64(uint64_t ea, uint64_t expected, uint64_t val)
         if (ok) spu_coh_notify_write((uint32_t)ea);
         spu_lockline_unlock_ea((uint32_t)ea);
     }
-    if (ok) { ppu_resv_break(ea); ppu_resv_break(ea + 4); }  /* 8-byte store spans two words */
+    if (ok) ppu_resv_break2(ea);  /* 8-byte store spans two words */
     resv_unlock(L);
     if (ok && g_wtrace_span && ppu_wtrace_in((uint32_t)ea, 8))
         ppu_wtrace_cas((uint32_t)ea, 8, &new_raw, __builtin_return_address(0));
@@ -1144,7 +1159,7 @@ static LONG WINAPI ppu_guard_veh(EXCEPTION_POINTERS* ep)
              * reports the LINE BASE as the faulting address, so an exact match
              * misses precisely the writer we are hunting. */
             if ((guest & ~31u) == (s_guard_ea & ~31u)) {
-                static int _cs = 0;
+                static unsigned _cs = 0;
                 if (_cs++ < 6) {
                     /* The writer's own arguments, live. The guard fires INSIDE
                      * the writing routine, so for a memset/memcpy/arena-init
@@ -1193,7 +1208,7 @@ static LONG WINAPI ppu_guard_veh(EXCEPTION_POINTERS* ep)
     if (code == EXCEPTION_SINGLE_STEP && s_guard_page) {
         { uint32_t nowv = __builtin_bswap32(*(volatile uint32_t*)(vm_base + s_guard_ea));
           if (s_guard_pre && !nowv) {
-              static int _z = 0;
+              static unsigned _z = 0;
               if (_z++ < 3) {
                   fprintf(stderr, "[GUARD] CLEARED 0x%08X: 0x%08X -> 0\n",
                           s_guard_ea, s_guard_pre);
@@ -1276,7 +1291,7 @@ static int vm_oob_report(uint32_t a, uint32_t n)
             fprintf(stderr, "[vm] OOB access 0x%08X (+%u)\n", a, n);
 #ifdef _WIN32
             /* one-shot backtrace on the first OOB so the lifted caller is known */
-            static int bt = 0;
+            static unsigned bt = 0;
             if (bt++ < 3) {
                 void* fr[20]; USHORT m = RtlCaptureStackBackTrace(0, 20, fr, NULL);
                 HMODULE self = NULL;
@@ -1506,6 +1521,7 @@ struct ppu_dispatch_tls {
     int      vcall_sp;
     int      icall_target_set;
     uint32_t icall_target;
+    ppu_context** active;   /* &g_active_ctx of this thread, once a call has looked (PPU_ICALL_TAB) */
     uint32_t vcall_stk[128];
 };
 static PPU_THREAD_LOCAL ppu_dispatch_tls t_dispatch;
@@ -2010,7 +2026,7 @@ static __attribute__((noinline)) void barrier_watch_hit_slow(uint32_t a, uint32_
       if (s_wvg == (const char*)-1) s_wvg = getenv("PPU_WVAL_GATE");
       if (s_wv && v == s_wv && a >= s_wvlo && a < s_wvhi &&
           (!s_wvg || GetFileAttributesA(s_wvg) != INVALID_FILE_ATTRIBUTES)) {
-          static int _n = 0;
+          static unsigned _n = 0;
           if (_n++ < 24) {
               fprintf(stderr, "[wv] 0x%08X <- 0x%X (w%d) guest-fn=0x%08X\n",
                       a, v, width, ppu_prof_resolve_host(ra));
@@ -2097,7 +2113,7 @@ static __attribute__((noinline)) void barrier_watch_hit_slow(uint32_t a, uint32_
     uint32_t b = g_barrier_sync_watch;
     if (!b) return;
     if (a >= b + 0x40 && a < b + 0xC0) {
-        static int _n = 0;
+        static unsigned _n = 0;
         if (_n++ < 48)
             fprintf(stderr, "[sync-write] +0x%02X <- 0x%X (w%d) guest-fn=0x%08X\n",
                     a - b, v, width, ppu_prof_resolve_host(ra));
@@ -2285,18 +2301,41 @@ static uint32_t g_addr[PPU_HASH_SIZE];
 static ppu_fn   g_fn[PPU_HASH_SIZE];
 static uint32_t g_fn_count = 0;
 
+/* v01.00 (PPU_ICALL_TAB, default on; =0: as before): the guest functions that indirect calls have reached, one
+ * 64-bit word each, by guest address: the address below, the host function above as its distance from this table.
+ * ps3_indirect_call read two tables (g_addr, g_fn: a cache line of 1 MB and one of 2 MB) per call; the two together
+ * were half its time on the main thread in the bull fight. A direct-mapped cache in front of them: filled by the
+ * call that found nothing here, and a registration takes its address out again. Both under g_icall_lock, so that no
+ * call can meet an entry older than a registration that is over; a fill that finds the lock taken leaves it at that. */
+#define PPU_ICALL_TAB_BITS 16
+/* (Seen by the lifted code: ppu_icall_inline.h probes it at each call site. Hidden, so without a GOT.) */
+extern "C" { extern uint64_t g_ppu_icall_tab[1u << PPU_ICALL_TAB_BITS] __attribute__((visibility("hidden")));
+uint64_t g_ppu_icall_tab[1u << PPU_ICALL_TAB_BITS] __attribute__((aligned(64))); }
+#define g_icall_tab g_ppu_icall_tab
+static int g_icall_lock;
+static inline uint32_t icall_slot(uint32_t addr) { return (addr >> 2) & ((1u << PPU_ICALL_TAB_BITS) - 1u); }
+static void icall_tab_lock(void) { while (__atomic_exchange_n(&g_icall_lock, 1, __ATOMIC_ACQUIRE)) YieldProcessor(); }
+static void icall_tab_unlock(void) { __atomic_store_n(&g_icall_lock, 0, __ATOMIC_RELEASE); }
+static void icall_tab_forget(uint32_t addr)   /* the lock held, the new function stored */
+{
+    uint64_t* const e = &g_icall_tab[icall_slot(addr)];
+    if ((uint32_t)__atomic_load_n(e, __ATOMIC_RELAXED) == addr) __atomic_store_n(e, 0, __ATOMIC_SEQ_CST);
+}
+
 extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
 {
     uint32_t a = (uint32_t)addr;
     uint32_t i = (a * 2654435761u) & PPU_HASH_MASK;
     /* Bounded probe: never loop past the whole table. A full table (function
      * count >= PPU_HASH_SIZE) would otherwise spin forever here at startup. */
+    icall_tab_lock();
     for (uint32_t probes = 0; probes < PPU_HASH_SIZE; probes++) {
-        if (g_fn[i] == nullptr) { g_addr[i] = a; g_fn[i] = fn; g_fn_count++; return; }
-        if (g_addr[i] == a) { g_fn[i] = fn; return; }   /* overwrite */
+        if (g_fn[i] == nullptr) { g_addr[i] = a; g_fn[i] = fn; g_fn_count++; icall_tab_forget(a); icall_tab_unlock(); return; }
+        if (g_addr[i] == a) { g_fn[i] = fn; icall_tab_forget(a); icall_tab_unlock(); return; }   /* overwrite */
         i = (i + 1) & PPU_HASH_MASK;
     }
-    static int warned = 0;
+    icall_tab_unlock();
+    static unsigned warned = 0;
     if (warned++ < 4)
         fprintf(stderr, "[ppu] function table full (%u/%u) -- raise PPU_HASH_BITS; "
                 "0x%08X dropped\n", g_fn_count, (unsigned)PPU_HASH_SIZE, a);
@@ -2323,11 +2362,24 @@ extern "C" uint32_t ppu_prof_resolve_host(void* ra)
               });
         if (!g_inv_n) return 0;
     }
+    /* v01.00: the answers of before, by return address (every HLE call and syscall asks, always from the same few
+     * hundred places; the search below is 15 steps over 300 KB). One 64-bit word: the distance from g_inv above,
+     * the guest address below; an address too far from g_inv is searched for each time. */
+    static uint64_t s_seen[1024];
+    const int64_t far = (int64_t)((uintptr_t)ra - (uintptr_t)g_inv);
+    const uint32_t key = (uint32_t)far;
+    uint64_t* const seen = far == (int64_t)(int32_t)key && key ? &s_seen[(key * 2654435761u) >> 22] : nullptr;
+    if (seen) {
+        const uint64_t v = __atomic_load_n(seen, __ATOMIC_RELAXED);
+        if ((uint32_t)(v >> 32) == key) return (uint32_t)v;
+    }
     /* greatest host fn <= ra */
     uint32_t lo = 0, hi = g_inv_n;
     while (lo < hi) { uint32_t mid = (lo + hi) / 2;
         if (g_inv[mid].host <= ra) lo = mid + 1; else hi = mid; }
-    return lo ? g_inv[lo - 1].guest : 0;
+    const uint32_t guest = lo ? g_inv[lo - 1].guest : 0;
+    if (seen) __atomic_store_n(seen, (uint64_t)key << 32 | guest, __ATOMIC_RELAXED);
+    return guest;
 }
 
 static ppu_fn ppu_lookup(uint32_t a)
@@ -2704,11 +2756,12 @@ static PPU_THREAD_LOCAL uint32_t g_icall_target;
 static PPU_THREAD_LOCAL int      g_icall_target_set;
 #endif
 extern "C" void ps3_indirect_call(ppu_context* ctx);
+static void ps3_indirect_call_lookup(ppu_context* ctx);
 extern "C" void ps3_indirect_call_to(ppu_context* ctx, uint32_t target)
 {
     g_icall_target = target;
     g_icall_target_set = 1;
-    ps3_indirect_call(ctx);
+    ps3_indirect_call_lookup(ctx);   /* the target is not in CTR: never by the table */
 }
 
 /* The fast path below does what ps3_indirect_call_impl does for a call that
@@ -2739,7 +2792,93 @@ static int icall_fast_decide(void)
  * so its buffers and stack cookie stay out of the fast path's frame. */
 static __attribute__((noinline)) void ps3_indirect_call_full(ppu_context* ctx);
 
+/* PPU_ICALL_TAB: the calls that the table has are done here: one probe, one thread-local block (with -femulated-tls
+ * each is a call: g_active_ctx's address is kept in the block). An entry exists only while the fast path is allowed,
+ * and ps3_indirect_call_to never comes here, so neither is asked again. Same bookkeeping, same order. */
+static int g_icall_tab_on = -1;
+static unsigned long g_icall_fills;   /* the lab's "icall" */
 extern "C" void ps3_indirect_call(ppu_context* ctx)
+{
+#if defined(PPU_DISPATCH_TLS1) && PPU_DISPATCH_TLS1
+    ppu_dispatch_tls* t = &t_dispatch;
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__("" : "+r"(t));   /* a call with -femulated-tls: before anything that would have to be kept over it */
+#endif
+    const uint32_t addr = (uint32_t)ctx->ctr;
+    const uint64_t ent = __atomic_load_n(&g_icall_tab[icall_slot(addr)], __ATOMIC_RELAXED);
+    const int64_t off = (int64_t)ent >> 32;
+    if (__builtin_expect((uint32_t)ent == addr && off != 0, 1)) {
+        ppu_context** const active = t->active;
+        if (__builtin_expect(active != nullptr && t->dispatch_depth <= 4000, 1)) {
+            *active = ctx;
+            t->dispatch_depth++;
+            const int sp = t->vcall_sp;
+            if (sp < 128) t->vcall_stk[sp] = addr;
+            t->vcall_sp = sp + 1;
+            ((ppu_fn)((uintptr_t)g_icall_tab + (uintptr_t)off))(ctx);
+            while (__builtin_expect(PPU_TRAMP(ctx) != 0, 0)) {
+                void (*tf)(void*) = PPU_TRAMP(ctx);
+                PPU_TRAMP(ctx) = 0;
+                tf(ctx);
+            }
+            if (t->vcall_sp > 0) t->vcall_sp--;
+            t->dispatch_depth--;
+            return;
+        }
+    }
+#endif
+    ps3_indirect_call_lookup(ctx);
+}
+
+/* A call made at its site (ppu_icall_inline.h) came back with a cross-fragment tail call pending. */
+#if defined(PPU_TRAMP_CTX) && PPU_TRAMP_CTX
+extern "C" __attribute__((noinline, cold)) void ppu_icall_drain(ppu_context* ctx)
+{
+    while (PPU_TRAMP(ctx)) {
+        void (*tf)(void*) = PPU_TRAMP(ctx);
+        PPU_TRAMP(ctx) = 0;
+        tf(ctx);
+    }
+}
+#endif
+
+static void icall_tab_fill(uint32_t addr, ppu_fn fn)
+{
+#if defined(PPU_DISPATCH_TLS1) && PPU_DISPATCH_TLS1
+    if (__builtin_expect(g_icall_tab_on < 0, 0)) {
+        const char* e = getenv("PPU_ICALL_TAB");
+        g_icall_tab_on = !(e && *e == '0');
+    }
+    if (!g_icall_tab_on) return;
+    t_dispatch.active = &g_active_ctx;
+    const int64_t off = (int64_t)((uintptr_t)fn - (uintptr_t)g_icall_tab);
+    if (off != (int64_t)(int32_t)off || off == 0) return;
+    if (__atomic_exchange_n(&g_icall_lock, 1, __ATOMIC_ACQUIRE)) return;   /* the next call fills it */
+    if (g_icall_tab_on && ppu_lookup(addr) == fn) {   /* (registered anew since the caller looked: not this one) */
+        __atomic_store_n(&g_icall_tab[icall_slot(addr)], (uint64_t)(uint32_t)off << 32 | addr, __ATOMIC_RELAXED);
+        g_icall_fills++;
+    }
+    icall_tab_unlock();
+#else
+    (void)addr; (void)fn;
+#endif
+}
+/* The lab's "icall [0|1]": the table live. Off, every call looks in the two tables, as before. */
+extern "C" void ppu_icall_lab(const char* arg, char* out, unsigned long size)
+{
+    if (arg && (*arg == '0' || *arg == '1')) {
+        icall_tab_lock();
+        g_icall_tab_on = *arg == '1';
+        if (!g_icall_tab_on)
+            for (uint32_t i = 0; i < 1u << PPU_ICALL_TAB_BITS; i++) __atomic_store_n(&g_icall_tab[i], 0, __ATOMIC_SEQ_CST);
+        icall_tab_unlock();
+    }
+    unsigned used = 0;
+    for (uint32_t i = 0; i < 1u << PPU_ICALL_TAB_BITS; i++) used += g_icall_tab[i] != 0;
+    snprintf(out, size, "icall table %d: %u functions in it, filled %lu times\n", g_icall_tab_on, used, g_icall_fills);
+}
+
+static __attribute__((noinline)) void ps3_indirect_call_lookup(ppu_context* ctx)
 {
     int fast = g_icall_fast;
     if (__builtin_expect(fast < 0, 0)) g_icall_fast = fast = icall_fast_decide();
@@ -2747,6 +2886,7 @@ extern "C" void ps3_indirect_call(ppu_context* ctx)
         const uint32_t addr = (uint32_t)ctx->ctr;
         const ppu_fn fn = addr ? ppu_lookup(addr) : nullptr;
         if (__builtin_expect(fn != nullptr, 1) && g_dispatch_depth <= 4000) {
+            icall_tab_fill(addr, fn);
             g_active_ctx = ctx;
             g_dispatch_depth++;
             if (g_vcall_sp < 128) g_vcall_stk[g_vcall_sp] = addr;
@@ -3003,7 +3143,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
             if (_rec && _opd && vm_base) {
                 uint32_t _c = __builtin_bswap32(*(volatile uint32_t*)(vm_base + _opd));
                 if (_c && (_c & 3) == 0) {
-                    static int _n2 = 0;
+                    static unsigned _n2 = 0;
                     if (_n2++ < 8)
                         fprintf(stderr, "[ppu] OPD-RECOVER: ctr=0 -> dispatching opd[0]=0x%08X\n", _c);
                     addr = _c;
@@ -3073,7 +3213,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
         uint32_t toc_reg = (uint32_t)ctx->gpr[2];
         ppu_fn fn2 = ppu_lookup(toc_reg);
         if (fn2) {
-            static int _n = 0;
+            static unsigned _n = 0;
             if (_n++ < 8) fprintf(stderr, "[ppu] OPD-swap fixup: ctr=0x%08X not a func, using r2=0x%08X\n", addr, toc_reg);
             ctx->gpr[2] = addr;        /* callee TOC = the (TOC) value from the code slot */
             addr = toc_reg; ctx->ctr = toc_reg;
@@ -3086,7 +3226,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
          * and blow the host stack. Cap the depth, log once, then unwind. */
         int& s_depth = g_dispatch_depth;
         if (s_depth > 4000) {
-            static int warned = 0;
+            static unsigned warned = 0;
             if (warned++ < 8)
                 fprintf(stderr, "[ppu] recursion cap @0x%08X depth=%d -- skipping\n", addr, s_depth);
             return;
@@ -3153,7 +3293,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
         { static int _nv=-1; if(_nv<0){ const char* e=getenv("PPU_NOOP_BAD_VCALL"); _nv=e?1:0; }
           if(_nv && ((tgt & 3u)!=0u || tgt < 0x10000u || tgt >= 0x40000000u)) _invalid = true; }
         if (_invalid) {
-            static int _gn = 0;
+            static unsigned _gn = 0;
             if (_gn++ < 12) fprintf(stderr, "[ppu] garbage vcall -> 0x%08X this=0x%08X (uninit/stale object) -- no-op, r3=0\n", tgt, (uint32_t)ctx->gpr[3]);
 #ifdef _WIN32
             if (getenv("PPU_VCALL_BT")) { static int _b=0; if(_b < 4 && ++_b){
@@ -3408,6 +3548,9 @@ extern "C" void lv2_syscall(ppu_context* ctx)
           const char* e = getenv("PPU_GUARD_EA");
           if (e && *e) ppu_guard_page((uint32_t)strtoul(e, 0, 16)); } }
     uint64_t num = ctx->gpr[11];
+    struct _Tr { uint64_t n; unsigned long long t0; uint32_t lr;   /* ps3_trace.h: the main thread's calls of 20 us and more; id = the guest LR in 128-byte steps */
+        ~_Tr() { if (t0) { const unsigned long long t1 = ps3_qpc_us(); if (t1 - t0 >= 20) ps3_tr_span(PS3_TR_SYS, (int)(lr >> 7), (uint32_t)n, t0, t1); } }
+    } _tr{ num, __builtin_expect(g_ps3_tr_on, 0) && ctx->thread_id == g_ps3_tr_main_tid ? ps3_qpc_us() : 0ull, (uint32_t)ctx->lr };
     /* Milestone: which lv2 calls this title makes, in first-occurrence order.
      * Formatting the key each time is noise next to the profiler stamp below,
      * which resolves a host return address to a guest function. */
@@ -3438,7 +3581,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
     /* One-shot: resolve the guest function that makes the flag=100 spin syscall
      * (num=141 r3=0x64), so we can inspect its lifted arg setup (is mode=garbage a
      * lift bug or a real uninit-object field?). */
-    if (num==141 && (uint32_t)ctx->gpr[3]==0x64) { static int _s=0; if(_s++<3){
+    if (num==141 && (uint32_t)ctx->gpr[3]==0x64) { static unsigned _s=0; if(_s++<3){
         void* ra=__builtin_return_address(0); char* mb=(char*)GetModuleHandleA(0);
         uintptr_t tgt=(uintptr_t)ra; uint32_t bg=0; uintptr_t bh=0;
         for(uint64_t k=0;k<function_table_count;k++){ uintptr_t h=(uintptr_t)function_table[k].func; if(h<=tgt&&h>bh){bh=h;bg=function_table[k].addr;} }
@@ -3616,7 +3759,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
                 for (uint32_t i = 0; i < bn; i++) bt[i] = (char)vm_read8(buf + i);
                 bt[bn] = 0;
                 if (strstr(bt, pat)) {
-                    static int tn = 0;
+                    static unsigned tn = 0;
                     if (tn++ < 3) {
                         fprintf(stderr, "%c[TTY_BT] \"%.90s\"%c", 10, bt, 10);
                         ppu_log_host_chain("tty-bt");
@@ -3635,7 +3778,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
             if (strstr(pt, "belong to pool") || strstr(pt, "Bad signature") ||
                 strstr(pt, "sentinel") || strstr(pt, "double-deallocate") ||
                 strstr(pt, "out of memory on request")) {
-                static int pc = 0;
+                static unsigned pc = 0;
                 if (pc++ < 3) { fprintf(stderr, "\n[POOLTRACE] \"%.90s\"\n", pt); ppu_log_host_chain("pool-corrupt"); }
             }
         }
@@ -3939,7 +4082,7 @@ extern "C" uint32_t ppu_load_elf(const char* path)
                       for (;;) {
                           if (memcmp(vm_base + keep_ea, keep, keep_len)) {
                               memcpy(vm_base + keep_ea, keep, keep_len);
-                              static int n = 0;
+                              static unsigned n = 0;
                               if (n++ < 8) fprintf(stderr, "[keep] restored 0x%08X%c", keep_ea, 10);
                           }
                           Sleep(2);
@@ -4200,7 +4343,7 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
      * sys_mutex -- LBP's main + bringup threads both held the GCM lock at once
      * and concurrently-emitted fences vanished (the boot-loading stall). */
     { extern uint64_t ppu_thread_register_main(void);
-      ctx.thread_id = ppu_thread_register_main(); }
+      ctx.thread_id = ppu_thread_register_main(); g_ps3_tr_main_tid = (uint32_t)ctx.thread_id; }
     /* For samplers on other threads (a port's periodic stack dump): the main
      * thread's context lives on this frame, not in the thread table. */
     g_ppu_main_ctx = &ctx;

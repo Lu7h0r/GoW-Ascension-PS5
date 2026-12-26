@@ -1,3 +1,117 @@
+# AMD FidelityFX SDK files in this tree
+
+The FidelityFX files below are AMD's (AMD FidelityFX SDK 2.4.0, `Kits/FidelityFX`), copied unmodified into
+`ps3kit/libs/video/third_party/ffx/` (same relative paths). Every one of them carries AMD's MIT notice in its
+header, and every one is listed in the SDK's `docs/license.md` among the source files "subject to the following
+license": the MIT licence quoted at the end of this file (not the binary-only licence at its top, which covers
+the rest of the SDK). Nothing of the SDK's signed DLLs, samples or tools is in this tree.
+
+## The PC build: FSR 3.1 through AMD's DLLs (headers only)
+
+`api/include/ffx_api.h`, `api/include/ffx_api_types.h`, `api/include/ffx_api_loader.h`, `api/include/dx12/ffx_api_dx12.h`,
+`framegeneration/include/ffx_framegeneration.h`, `framegeneration/include/ffx_framegeneration_api_types.h`,
+`framegeneration/include/dx12/ffx_api_framegeneration_dx12.h`, `upscalers/include/ffx_upscale.h` (`ffx_api.h` has one
+marked ps3kit change for the C mode it is built in).
+
+## The PS5 build: FSR 3 frame generation (frame interpolation + optical flow on the Vulkan backend) and FSR 1
+
+Compiled into the PS5 title (the God of War project's `ps5/cmake/ps5.cmake`, `ps5/gpu/ps5_fg.cpp`), or the HLSL
+the SPIR-V below is compiled from:
+
+- `api/include/vk/ffx_api_vk.h`
+- `api/internal/ffx_interface.h`
+- `api/internal/ffx_internal_types.h`
+- `api/internal/ffx_util.h`
+- `api/internal/ffx_assert.h`
+- `api/internal/ffx_error.h`
+- `api/internal/ffx_message.h`
+- `api/internal/ffx_object_management.h`
+- `api/internal/ffx_object_management.cpp`
+- `api/internal/ffx_blob_decompress.h`
+- `api/internal/ffx_blob_compression.h`
+- `api/internal/gpu/ffx_core.h`
+- `api/internal/gpu/ffx_core_hlsl.h`
+- `api/internal/gpu/ffx_core_cpu.h`
+- `api/internal/gpu/ffx_core_gpu_common.h`
+- `api/internal/gpu/ffx_core_gpu_common_half.h`
+- `api/internal/gpu/ffx_core_portability.h`
+- `api/internal/gpu/ffx_common_types.h`
+- `backend/vk/ffx_vk.cpp`
+- `backend/vk/ffx_vk.h`
+- `framegeneration/fsr3/include/ffx_frameinterpolation.h`
+- `framegeneration/fsr3/include/ffx_opticalflow.h`
+- `framegeneration/fsr3/include/gpu/spd/ffx_spd.h`
+- `framegeneration/fsr3/internal/ffx_frameinterpolation.cpp`
+- `framegeneration/fsr3/internal/ffx_frameinterpolation_private.h`
+- `framegeneration/fsr3/internal/ffx_frameinterpolation_shaderblobs.cpp`
+- `framegeneration/fsr3/internal/ffx_frameinterpolation_shaderblobs.h`
+- `framegeneration/fsr3/internal/ffx_opticalflow.cpp`
+- `framegeneration/fsr3/internal/ffx_opticalflow_private.h`
+- `framegeneration/fsr3/internal/ffx_opticalflow_shaderblobs.cpp`
+- `framegeneration/fsr3/internal/ffx_opticalflow_shaderblobs.h`
+- `upscalers/fsr3/include/gpu/fsr1/ffx_fsr1.h`
+- `framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h`
+- `framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_callbacks_hlsl.h`
+- `framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_common.h`
+- `framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_compute_game_vector_field_inpainting_pyramid.h`
+- `framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_compute_inpainting_pyramid.h`
+- `framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_debug_view.h`
+- `framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_disocclusion_mask.h`
+- `framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_game_motion_vector_field.h`
+- `framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_inpainting.h`
+- `framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_optical_flow_vector_field.h`
+- `framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_reconstruct_dilated_velocity_and_previous_depth.h`
+- `framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_reconstruct_previous_depth.h`
+- `framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_resources.h`
+- `framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_setup.h`
+- `framegeneration/fsr3/include/gpu/opticalflow/ffx_opticalflow_callbacks_hlsl.h`
+- `framegeneration/fsr3/include/gpu/opticalflow/ffx_opticalflow_common.h`
+- `framegeneration/fsr3/include/gpu/opticalflow/ffx_opticalflow_compute_luminance_pyramid.h`
+- `framegeneration/fsr3/include/gpu/opticalflow/ffx_opticalflow_compute_optical_flow_v5.h`
+- `framegeneration/fsr3/include/gpu/opticalflow/ffx_opticalflow_compute_scd_divergence.h`
+- `framegeneration/fsr3/include/gpu/opticalflow/ffx_opticalflow_filter_optical_flow_v5.h`
+- `framegeneration/fsr3/include/gpu/opticalflow/ffx_opticalflow_generate_scd_histogram.h`
+- `framegeneration/fsr3/include/gpu/opticalflow/ffx_opticalflow_prepare_luma.h`
+- `framegeneration/fsr3/include/gpu/opticalflow/ffx_opticalflow_resources.h`
+- `framegeneration/fsr3/include/gpu/opticalflow/ffx_opticalflow_scale_optical_flow_advanced_v5.h`
+- `framegeneration/fsr3/internal/shaders/ffx_frameinterpolation_compute_game_vector_field_inpainting_pyramid_pass.hlsl`
+- `framegeneration/fsr3/internal/shaders/ffx_frameinterpolation_compute_inpainting_pyramid_pass.hlsl`
+- `framegeneration/fsr3/internal/shaders/ffx_frameinterpolation_debug_view_pass.hlsl`
+- `framegeneration/fsr3/internal/shaders/ffx_frameinterpolation_disocclusion_mask_pass.hlsl`
+- `framegeneration/fsr3/internal/shaders/ffx_frameinterpolation_game_motion_vector_field_pass.hlsl`
+- `framegeneration/fsr3/internal/shaders/ffx_frameinterpolation_inpainting_pass.hlsl`
+- `framegeneration/fsr3/internal/shaders/ffx_frameinterpolation_optical_flow_vector_field_pass.hlsl`
+- `framegeneration/fsr3/internal/shaders/ffx_frameinterpolation_pass.hlsl`
+- `framegeneration/fsr3/internal/shaders/ffx_frameinterpolation_reconstruct_and_dilate_pass.hlsl`
+- `framegeneration/fsr3/internal/shaders/ffx_frameinterpolation_reconstruct_previous_depth_pass.hlsl`
+- `framegeneration/fsr3/internal/shaders/ffx_frameinterpolation_setup_pass.hlsl`
+- `framegeneration/fsr3/internal/shaders/ffx_opticalflow_compute_luminance_pyramid_pass.hlsl`
+- `framegeneration/fsr3/internal/shaders/ffx_opticalflow_compute_optical_flow_advanced_pass_v5.hlsl`
+- `framegeneration/fsr3/internal/shaders/ffx_opticalflow_compute_scd_divergence_pass.hlsl`
+- `framegeneration/fsr3/internal/shaders/ffx_opticalflow_filter_optical_flow_pass_v5.hlsl`
+- `framegeneration/fsr3/internal/shaders/ffx_opticalflow_generate_scd_histogram_pass.hlsl`
+- `framegeneration/fsr3/internal/shaders/ffx_opticalflow_prepare_luma_pass.hlsl`
+- `framegeneration/fsr3/internal/shaders/ffx_opticalflow_scale_optical_flow_advanced_pass_v5.hlsl`
+
+`upscalers/fsr3/include/gpu/fsr1/ffx_fsr1.h` is the source of FSR 1's EASU, which `ps3kit/libs/video/rsx_fsr1_ps5.h`
+carries written out as one stand-alone SM5 pixel shader (AMD's notice in that file); the present pass's RCAS
+(`rsx_live_draw.c` `ld_rcas_pso`) was already there.
+
+## Ours (not AMD's), beside them
+
+- `api/internal/ffx_backends.h`: a stand-in for AMD's header of that name (which pulls in the ffx_api provider
+  machinery and a driver-provider class the SDK's source drop does not contain): the two declarations frame
+  interpolation and optical flow need.
+- `ps5/ffx_ps5_shim.h`: MSVC's bounds-checked string functions and the Vulkan loader's global functions for the
+  PS5 compiler (forced into each FFX file; the FFX sources are compiled unmodified).
+- `ps5/miniz/miniz.h`: a stub for `ffx_blob_decompress.h` (our shader blobs are never compressed).
+- `ps5/gen_ffx_spirv.py`: compiles AMD's frame interpolation and optical flow shaders (the `.hlsl` and headers
+  listed above) to SPIR-V with Microsoft's DirectX Shader Compiler and writes `ps5/spirv/*_permutations.h`.
+- `ps5/spirv/*_permutations.h` (generated): the compiled form of AMD's MIT shaders (each header repeats AMD's
+  notice), in the layout the SDK's `*_shaderblobs.cpp` include.
+
+---
+
 The following license applies to all files except as noted below. 
 
 Copyright (C)  Advanced Micro Devices, Inc. All rights reserved. 

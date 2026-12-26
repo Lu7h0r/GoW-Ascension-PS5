@@ -297,6 +297,8 @@ unsigned g_rsx_dsp_pso_stable = 1;
 static u8 s_pso_vol[RSX_DSP_NUM_REGS];
 static u8 s_pso_quiet[RSX_DSP_NUM_REGS];
 static u8 s_bind_quiet[RSX_DSP_NUM_REGS];   /* 1: never counts, 2: counts in g_rsx_dsp_raster_epoch */
+unsigned rsx_dsp_table_rev = 1;             /* W2_FRUN: moves when a list above or the kind table changes */
+static void dsp_table_moved(void) { __atomic_fetch_add(&rsx_dsp_table_rev, 1u, __ATOMIC_RELEASE); }
 static void dsp_bind_quiet_init(void)
 {
     for (u32 m = 0x0000; m < 0x0100; m += 4) s_bind_quiet[m >> 2] = 1;   /* NV406E: ref, semaphores */
@@ -320,6 +322,7 @@ void rsx_dispatch_bind_quiet(u32 lo, u32 hi)
 {
     for (u32 m = lo & ~3u; m <= hi && (m >> 2) < RSX_DSP_NUM_REGS; m += 4) s_bind_quiet[m >> 2] = 1;
     g_rsx_dsp_vp_gen++;   /* DRAW-COST */
+    dsp_table_moved();
 }
 void rsx_dispatch_pso_epoch_enable(void)
 {
@@ -356,6 +359,7 @@ void rsx_dispatch_pso_epoch_enable(void)
     g_rsx_dsp_pso_epoch++;
     g_rsx_dsp_vp_gen++; g_rsx_dsp_pso_stable++;   /* DRAW-COST */
     __atomic_store_n(&rsx_dsp_pso_epoch_on, 1, __ATOMIC_RELEASE);
+    dsp_table_moved();
 }
 /* DRAW-COST (DRAWOPT_PSO, rsx_live_draw.c): the registers the pipeline choice
  * reads (s_pso_quiet clear) whose changes do not end a reuse of the bindings
@@ -375,6 +379,7 @@ void rsx_dispatch_pso_quiet(u32 lo, u32 hi)
 {
     for (u32 m = lo & ~3u; m <= hi && (m >> 2) < RSX_DSP_NUM_REGS; m += 4) s_pso_quiet[m >> 2] = 1;
     g_rsx_dsp_vp_gen++; g_rsx_dsp_pso_stable++;   /* DRAW-COST */
+    dsp_table_moved();
 }
 /* DRAW-COST (DRAWOPT_PSO): registers [lo, hi] still count in
  * g_rsx_dsp_pso_epoch but not in g_rsx_dsp_pso_stable. */
@@ -382,6 +387,7 @@ void rsx_dispatch_pso_volatile(u32 lo, u32 hi)
 {
     for (u32 m = lo & ~3u; m <= hi && (m >> 2) < RSX_DSP_NUM_REGS; m += 4) s_pso_vol[m >> 2] = 1;
     g_rsx_dsp_pso_stable++;
+    dsp_table_moved();
 }
 static inline void dsp_pso_note(const rsx_dispatch* rsx, u32 idx, u32 arg)
 {
@@ -649,6 +655,7 @@ void rsx_dispatch_set_table(int on)
         __atomic_store_n(&s_dsp_kind_ready, 1, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&rsx_dispatch_table, on ? 1 : 0, __ATOMIC_RELEASE);
+    dsp_table_moved();
 }
 
 static int dsp_table_decide(void)
@@ -668,7 +675,7 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
      * "load constant 461" command header, i.e. FIFO words stored as shader
      * constants. Drop it, and say what it was. */
     if (idx >= RSX_DSP_NUM_REGS) {
-        static int n = 0;
+        static unsigned n = 0;
         if (n++ < 8)
             fprintf(stderr, "[rsx-dispatch] method 0x%05X (arg 0x%08X) out of range -- dropped\n",
                     method, arg);
@@ -717,6 +724,7 @@ void rsx_dispatch_w2_set(int on)
 {
     if (on && rsx_dispatch_table == 1 && s_dsp_kind_ready) rsx_dsp_kind_p = s_dsp_kind2;
     else rsx_dsp_kind_p = s_dsp_kind;
+    dsp_table_moved();
 }
 int rsx_dispatch_w2_nop_run(rsx_dispatch* rsx, u32 count, u32 last_arg)
 {
@@ -777,6 +785,25 @@ int rsx_dispatch_w2_prog_run(rsx_dispatch* rsx, u32 type, u32 method, u32 count,
     return 1;
 }
 
+/* W2_FRUN: rsx_dispatch.h. note[] says what dsp_pso_note does for a changed value, test for test. */
+int rsx_dispatch_w2_export(u8* kind, u8* note, u32 n)
+{
+    if (s_w2_constlog < 0) s_w2_constlog = getenv("RSX_CONST_LOG") != NULL;
+    const int counting = rsx_dsp_pso_epoch_on != 0;
+    for (u32 i = 0; i < n && i < RSX_DSP_NUM_REGS; i++) {
+        kind[i] = rsx_dsp_kind_p[i];
+        u32 b = 0;
+        if (counting) {
+            if (!s_pso_quiet[i]) b |= RSX_DSP_NOTE_PSO | (s_pso_vol[i] ? 0u : RSX_DSP_NOTE_STABLE);
+            if (i == (M_VP_START_FROM_ID >> 2)) b |= RSX_DSP_NOTE_VPGEN;
+            if (!s_bind_quiet[i]) b |= RSX_DSP_NOTE_BIND;
+            else if (s_bind_quiet[i] == 2) b |= RSX_DSP_NOTE_RASTER;
+        }
+        note[i] = (u8)b;
+    }
+    return rsx_dispatch_table == 1 && !s_w2_constlog && w2_quiet_ok();
+}
+
 /* WALK2 cut 3b (W2_LEAN, ascension host/walk/walk2): rsx_dispatch_method with its rare work out of line. The
  * compiled rsx_dispatch_method inlines dsp_method_effects (vertex-constant folding with float code), dsp_vp_const
  * and the out-of-range report, so EVERY word pays their prologue: seven pushes, an xmm6 save and the matching
@@ -784,7 +811,7 @@ int rsx_dispatch_w2_prog_run(rsx_dispatch* rsx, u32 type, u32 method, u32 count,
  * rare ones in noinline functions: the plain word is a leaf. rsx_live_draw_method calls this one under W2_LEAN. */
 __attribute__((noinline)) static void dsp_w2_bad(u32 method, u32 arg)
 {
-    static int n = 0;
+    static unsigned n = 0;
     if (n++ < 8)
         fprintf(stderr, "[rsx-dispatch] method 0x%05X (arg 0x%08X) out of range -- dropped\n", method, arg);
 }

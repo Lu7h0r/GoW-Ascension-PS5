@@ -17,6 +17,20 @@
  *                                      pauses itself (LD_MENU_AUTOPAUSE=0: no such press);
  *       another button joins         = not for the menu: the pad is handed on as it is (SELECT+START quit is read
  *                                      before this gate and is not touched).
+ *   - with the panel closed, L1+L2+L3+R1+R2+R3 held together for LD_MENU_COMBO_MS (default 150) asks the menu to
+ *     open (g_pad_menu_combo_req; the quick menu, 2026-12-03: the consoles' way in, as their pads have no F1 and
+ *     SELECT is the touch pad). The renderer closes the panel with the same six (rsx_ingame_menu.h). The game never
+ *     acts on the chord:
+ *       four of the six down at once     = the game reads all six as up until every one of them is let go (a block
+ *                                          or a guard held before that ends there);
+ *       an L3 / R3 click                 = held back for LD_MENU_COMBO_GUARD_MS (default 200; 0 never) after the last
+ *                                          of the six went down, since it may be the start of the chord, and a
+ *                                          shoulder pressed while one is held back is held back with it: let go
+ *                                          sooner = a short press for the game, still held after it without the
+ *                                          chord = handed on as it is. L1 / R1 / L2 / R2 pressed before the fourth
+ *                                          button reach the game at once (holding them back would delay every block).
+ *     As for the SELECT hold, one short SELECT press is handed to the game as the panel opens when the game is not
+ *     in its pause menu (LD_MENU_AUTOPAUSE=0: none). LD_MENU_COMBO=0: no chord at all, nothing held back.
  * Nothing here runs unless the menu enabled itself (g_pad_menu_enabled): with LD_INGAME_MENU=0 the cost is one read
  * of a flag per pad read. The counters (cellPad_menu_counters) are the proof that the game got nothing. */
 #ifndef CELLPAD_MENU_H
@@ -113,11 +127,140 @@ static int pad_menu_tap_due(unsigned long long now)
     return 1;
 }
 
+/* ---- L1+L2+L3+R1+R2+R3 (see the top) ---- */
+#define PAD_MENU_CHORD  (CELL_PAD_CTRL_L1 | CELL_PAD_CTRL_L2 | CELL_PAD_CTRL_L3 | CELL_PAD_CTRL_R1 | CELL_PAD_CTRL_R2 | CELL_PAD_CTRL_R3)
+#define PAD_MENU_STICKS (CELL_PAD_CTRL_L3 | CELL_PAD_CTRL_R3)
+volatile long g_pad_menu_combo_req;       /* the six were held long enough with the panel closed; the menu takes it */
+static int s_pc_cfg = -1, s_pc_ms = 150, s_pc_guard_ms = 200;
+static unsigned s_pc_prev;                /* the six as the last read held them */
+static unsigned s_pc_pend;                /* held back from the game: a stick click, and shoulders pressed after it */
+static unsigned s_pc_tap;                 /* handed on as a short press: held-back buttons let go early */
+static int s_pc_chord;                    /* four or more of the six were down: they read as up until all are let go */
+static int s_pc_armed = 1;                /* the chord counts again once it was not whole */
+static int s_pc_tap_reads;
+static unsigned long long s_pc_pend_at, s_pc_whole_at, s_pc_seen, s_pc_tap_until;
+static volatile long long s_pc_strip_reads, s_pc_pend_reads, s_pc_taps, s_pc_opens;
+
+static void pad_menu_combo_cfg(void)
+{
+    if (s_pc_cfg >= 0) return;
+    const char* e = getenv("LD_MENU_COMBO");
+    if ((e = getenv("LD_MENU_COMBO_MS")) && e[0]) {
+        s_pc_ms = atoi(e);
+        if (s_pc_ms < 50) s_pc_ms = 50;
+        if (s_pc_ms > 3000) s_pc_ms = 3000;
+    }
+    if ((e = getenv("LD_MENU_COMBO_GUARD_MS")) && e[0]) {
+        s_pc_guard_ms = atoi(e);
+        if (s_pc_guard_ms < 0) s_pc_guard_ms = 0;
+        if (s_pc_guard_ms > 1000) s_pc_guard_ms = 1000;
+    }
+    e = getenv("LD_MENU_COMBO");
+    s_pc_cfg = !(e && e[0] == '0');
+}
+/* 1 when L1+L2+L3+R1+R2+R3 opens and closes the panel (LD_MENU_COMBO); *ms: how long the six are held. */
+int cellPad_menu_combo(int* ms)
+{
+    pad_menu_combo_cfg();
+    if (ms) *ms = s_pc_ms;
+    return s_pc_cfg;
+}
+/* strip_reads: reads handed to the game with the six taken out (a chord); pend_reads: reads with a stick click held
+ * back; taps: held-back presses handed on as short presses; opens: times the chord asked for the panel. */
+void cellPad_menu_combo_counters(long long* strip_reads, long long* pend_reads, long long* taps, long long* opens)
+{
+    *strip_reads = s_pc_strip_reads; *pend_reads = s_pc_pend_reads; *taps = s_pc_taps; *opens = s_pc_opens;
+}
+
+/* Buttons out of / into a read that carries data: the digital bits and the shoulders' pressure. */
+static void pad_menu_bits(CellPadData* d, unsigned bits, int on)
+{
+    if (!bits || d->button[1] == 0) return;
+    const u16 lo = (u16)(bits & 0xFFu), hi = (u16)((bits >> 8) & 0xFFu);
+    if (on) { d->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= lo; d->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= hi; }
+    else { d->button[CELL_PAD_BTN_OFFSET_DIGITAL1] &= (u16)~lo; d->button[CELL_PAD_BTN_OFFSET_DIGITAL2] &= (u16)~hi; }
+    const u16 p = on ? 255 : 0;
+    if (bits & CELL_PAD_CTRL_L1) d->button[CELL_PAD_BTN_OFFSET_PRESS_L1] = p;
+    if (bits & CELL_PAD_CTRL_R1) d->button[CELL_PAD_BTN_OFFSET_PRESS_R1] = p;
+    if (bits & CELL_PAD_CTRL_L2) d->button[CELL_PAD_BTN_OFFSET_PRESS_L2] = p;
+    if (bits & CELL_PAD_CTRL_R2) d->button[CELL_PAD_BTN_OFFSET_PRESS_R2] = p;
+}
+
+/* Every read of port 0, open or not: the chord's hold time, the request to open, and (panel closed) what of the six
+ * this read must not show the game, which it takes out. */
+static void pad_menu_chord(CellPadData* d, unsigned btn, unsigned long long now)
+{
+    pad_menu_combo_cfg();
+    if (!s_pc_cfg) return;
+    const unsigned held = btn & PAD_MENU_CHORD, down = held & ~s_pc_prev;
+    s_pc_prev = held;
+    int n = 0;
+    for (unsigned b = held; b; b &= b - 1) n++;
+    if (held != PAD_MENU_CHORD) { s_pc_whole_at = 0; s_pc_armed = 1; }
+    else if (!s_pc_whole_at || now - s_pc_seen > 250) s_pc_whole_at = now;   /* a gap in the reads (a loading screen) */
+    s_pc_seen = now;
+    if (n >= 4) s_pc_chord = 1;
+    else if (!held) s_pc_chord = 0;
+    if (g_pad_menu_block || s_pm_wait) {
+        /* the panel is open (it reads the six itself to close) or closing (the read is neutral): the chord that
+         * closed it must not open it again */
+        if (held == PAD_MENU_CHORD) s_pc_armed = 0;
+        s_pc_pend = 0; s_pc_tap = 0; s_pc_tap_reads = 0;
+        return;
+    }
+    unsigned strip = 0;
+    if (s_pc_chord) {
+        if (s_pc_pend || s_pc_tap) { s_pc_pend = 0; s_pc_tap = 0; s_pc_tap_reads = 0; }
+        strip = PAD_MENU_CHORD;
+        static int logs;
+        if (down && logs < 20 && n == 4) {
+            logs++;
+            printf("[menu] four of L1 L2 L3 R1 R2 R3 down (0x%04X): the game reads all six as up until they are let go\n", held);
+            fflush(stdout);
+        }
+    } else if (s_pc_guard_ms > 0) {
+        const unsigned add = s_pc_pend || (down & PAD_MENU_STICKS) ? down : 0;
+        if (add) { s_pc_pend |= add; s_pc_pend_at = now; }
+        const unsigned up = s_pc_pend & ~held;   /* let go while held back: a short press for the game */
+        if (up) { s_pc_tap |= up; s_pc_tap_reads = 3; s_pc_tap_until = now + 80; s_pc_pend &= held; s_pc_taps++; }
+        if (s_pc_pend && now - s_pc_pend_at >= (unsigned long long)s_pc_guard_ms) s_pc_pend = 0;   /* no chord: as it is */
+        strip = s_pc_pend;
+    }
+    if (strip) {
+        pad_menu_bits(d, strip & btn, 0);
+        if (strip == PAD_MENU_CHORD) s_pc_strip_reads++; else s_pc_pend_reads++;
+    }
+    if (s_pc_tap) {
+        if (s_pc_tap_reads > 0 || now < s_pc_tap_until) {
+            pad_menu_bits(d, s_pc_tap, 1);
+            if (d->button[1] != 0 && s_pc_tap_reads > 0) s_pc_tap_reads--;
+        } else s_pc_tap = 0;
+    }
+    if (s_pc_armed && held == PAD_MENU_CHORD && now - s_pc_whole_at >= (unsigned long long)s_pc_ms) {
+        s_pc_armed = 0;
+        /* a real controller counts only with the game's window in front (as the SELECT hold) */
+        if ((s_host_state[0].buttons & PAD_MENU_CHORD) != PAD_MENU_CHORD || pad_host_window_focused()) {
+            if (s_pm_autopause < 0) { const char* e = getenv("LD_MENU_AUTOPAUSE"); s_pm_autopause = !(e && e[0] == '0'); }
+            const int paused = cellPad_menu_game_paused();
+            const int send = s_pm_autopause && paused == 0;
+            if (send) { pad_menu_tap_start(now); s_pm_sel_pause++; }
+            s_pm_last_pause_sent = send;
+            s_pc_opens++;
+            printf("[menu] L1+L2+L3+R1+R2+R3 held %llu ms: the game did not get them; the game's pause menu is %s -> %s\n",
+                   now - s_pc_whole_at, paused == 1 ? "up" : paused == 0 ? "not up" : "unknown",
+                   send ? "one short SELECT press is handed to the game so it pauses" : "no press is handed to the game");
+            fflush(stdout);
+            g_pad_menu_combo_req = 1;
+        }
+    }
+}
+
 static void pad_menu_gate(CellPadData* d)
 {
     const unsigned btn = (unsigned)(d->button[CELL_PAD_BTN_OFFSET_DIGITAL1] & 0xFF) |
                          ((unsigned)(d->button[CELL_PAD_BTN_OFFSET_DIGITAL2] & 0xFF) << 8);
     const unsigned long long now = GetTickCount64();
+    pad_menu_chord(d, btn, now);   /* L1+L2+L3+R1+R2+R3: takes the six out of d when the game must not see them */
     /* a read with len 0 (nothing new since the last one) carries no sticks: keep the last ones */
     const int has = d->button[1] != 0;
     const int lx = has ? (int)d->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] : 128;

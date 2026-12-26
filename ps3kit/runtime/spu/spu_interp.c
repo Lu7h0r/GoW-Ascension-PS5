@@ -397,7 +397,10 @@ uint32_t g_spu_interp_last_pc = 0;
  * apart. */
 /* GET_REPORTs the FIFO walker has executed (cellGcmSys counts them): lets a
  * trace start at a given frame instead of burning its budget during boot. */
-volatile long g_gcm_report_count = 0;
+/* On a line of its own: written ~800 times a frame, and beside it lay s_trace and the watches the SPU threads read. */
+struct gcm_report_count_line { volatile long v; char pad_[64 - sizeof(long)]; };   /* libs/video/gcm_walk.h has the same */
+struct gcm_report_count_line g_gcm_report_count_line __attribute__((aligned(64), used));
+#define g_gcm_report_count (g_gcm_report_count_line.v)
 void spu_pcwatch(spu_context* ctx, uint32_t pc)
 {
     /* SPU_ITRACE_MOD=<hex> [SPU_ITRACE_WID=<wid>] [SPU_ITRACE_MAX=<n>]

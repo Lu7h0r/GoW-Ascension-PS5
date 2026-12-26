@@ -27,18 +27,29 @@
 #if defined(__SSSE3__)
 #include <tmmintrin.h>
 #endif
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 /* v00.35, SPU_SMC_STUB_CACHE (default on with SPU_SMC_STUB_FAST; =0: off): the job manager writes the same stub at
  * the same place before nearly every call, and the decode below (a word at a time: ~0.3% of all samples on the PS5
  * in v00.34, with the self-write check) found the same block each time. A caller may keep the last block it ran: its
  * address, its bytes and what the decode made of them. When the bytes at that address are those bytes again, the
  * decode and its checks would give the same answer (they read nothing else), so it is reused; the transfers and
- * the branch run as always. */
+ * the branch run as always.
+ * v00.98: SPU_SMC_STUB_WAYS blocks instead of one. The job manager writes its save stub (stqa) and its restore stub
+ * (lqa) at the same address in turns, so the one kept block was never the next one asked for and every call decoded
+ * again. And seq: the block's transfers are one kind, of registers in a row at addresses in a row, i.e. one copy of n
+ * quadwords, which the run below does 32 bytes at a time in the same order (never set when a store reaches 0x1320,
+ * which has its own path). */
+#define SPU_SMC_STUB_WAYS 4u
 typedef struct spu_smc_stub_plan {
     uint32_t valid, pc0, n, w;   /* the block [pc0, pc0 + 4 * (n + 1)): n transfers, then its bi w */
+    uint32_t seq, seq_reg, seq_a;   /* 1 a load block, 2 a store block, of registers seq_reg.. at seq_a..; 0: neither */
     uint8_t  raw[4u * 257u];     /* its bytes as they were decoded */
     uint32_t ins[256];
 } spu_smc_stub_plan;
+typedef struct spu_smc_stub_plans { uint32_t next; spu_smc_stub_plan way[SPU_SMC_STUB_WAYS]; } spu_smc_stub_plans;
 static int s_spu_smc_stub_cache = -1;
 static int spu_smc_stub_fast_on(void)
 {
@@ -69,17 +80,22 @@ static inline uint32_t spu_smc_stub_word(const spu_context* ctx, uint32_t a)
 
 /* 1: the block ran and ended in its branch (ctx->pc, g_spu_trampoline_fn set
  * as the microstep's bi sets them); 0: not this shape, nothing changed.
- * P (SPU_SMC_STUB_CACHE): the caller's kept block, or NULL. */
-static int spu_smc_stub_fast_p(spu_context* ctx, spu_smc_stub_plan* P)
+ * PS (SPU_SMC_STUB_CACHE): the caller's kept blocks, or NULL. */
+static int spu_smc_stub_fast_p(spu_context* ctx, spu_smc_stub_plans* PS)
 {
     const uint32_t pc0 = ctx->pc & SPU_LS_MASK & ~3u;
     uint32_t ins_local[256];
     const uint32_t* ins = ins_local;
-    uint32_t p = pc0, n = 0, w, stores = 0;
-    if (P && P->valid && P->pc0 == pc0 && spu_smc_stub_same(ctx->ls + pc0, P->raw, 4u * (P->n + 1u))) {
-        ins = P->ins; n = P->n; w = P->w;      /* the decode's answer for these bytes (it held then) */
-        goto run;
-    }
+    uint32_t p = pc0, n = 0, w = 0, stores = 0;
+    uint32_t seq = 0, seq_reg = 0, seq_a = 0;
+    if (PS)
+        for (uint32_t i = 0; i < SPU_SMC_STUB_WAYS; i++) {
+            const spu_smc_stub_plan* const P = &PS->way[i];
+            if (!P->valid || P->pc0 != pc0 || !spu_smc_stub_same(ctx->ls + pc0, P->raw, 4u * (P->n + 1u))) continue;
+            ins = P->ins; n = P->n; w = P->w;      /* the decode's answer for these bytes (it held then) */
+            seq = P->seq; seq_reg = P->seq_reg; seq_a = P->seq_a;
+            goto run;
+        }
     for (;;) {
         if (p > SPU_LS_SIZE - 4u) return 0;
         w = spu_smc_stub_word(ctx, p);
@@ -98,8 +114,17 @@ static int spu_smc_stub_fast_p(spu_context* ctx, spu_smc_stub_plan* P)
             const uint32_t a = (((ins[k] >> 7) & 0xFFFFu) << 2) & SPU_LS_MASK & ~15u;
             if (a < end && pc0 < a + 16u) return 0;          /* it writes its own words */
         }
-    if (P) {   /* SPU_SMC_STUB_CACHE: keep it (its bytes are still the ones decoded: nothing ran yet) */
+    if (PS) {   /* SPU_SMC_STUB_CACHE: keep it (its bytes are still the ones decoded: nothing ran yet) */
+        spu_smc_stub_plan* const P = &PS->way[PS->next++ % SPU_SMC_STUB_WAYS];
         P->valid = 0;
+        const uint32_t op = ins[0] >> 23, r0 = ins[0] & 0x7Fu, a0 = (((ins[0] >> 7) & 0xFFFFu) << 2) & SPU_LS_MASK & ~15u;
+        int row = r0 + n <= 128u && a0 + 16u * n <= SPU_LS_SIZE &&
+                  !(op == 0x041u && a0 <= 0x1320u && 0x1320u < a0 + 16u * n);
+        for (uint32_t k = 1; k < n && row; k++)
+            row = (ins[k] >> 23) == op && (ins[k] & 0x7Fu) == r0 + k &&
+                  ((((ins[k] >> 7) & 0xFFFFu) << 2) & SPU_LS_MASK & ~15u) == a0 + 16u * k;
+        P->seq = row ? (op == 0x041u ? 2u : 1u) : 0u; P->seq_reg = r0; P->seq_a = a0;
+        seq = P->seq; seq_reg = r0; seq_a = a0;
         P->pc0 = pc0; P->n = n; P->w = w;
         memcpy(P->raw, ctx->ls + pc0, 4u * (n + 1u));
         memcpy(P->ins, ins_local, 4u * n);
@@ -116,6 +141,17 @@ run:    /* No store lands in the block, so these are the words the step loop
     if (g_spu_ls_probe == 0 && g_spu_ls_watch_n == 0 && g_spu_smc_watch == 0) {
         const __m128i bswap = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
         uint8_t* const ls = ctx->ls;
+#if defined(__AVX2__)
+        if (seq) {   /* v00.98 */
+            const __m256i bs2 = _mm256_broadcastsi128_si256(bswap);
+            const uint8_t* s = seq == 2u ? (const uint8_t*)&ctx->gpr[seq_reg] : ls + seq_a;
+            uint8_t* d = seq == 2u ? ls + seq_a : (uint8_t*)&ctx->gpr[seq_reg];
+            uint32_t k = 0;
+            for (; k + 2u <= n; k += 2u, s += 32, d += 32)
+                _mm256_storeu_si256((__m256i*)d, _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)s), bs2));
+            if (k < n) _mm_storeu_si128((__m128i*)d, _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)s), bswap));
+        } else
+#endif
         for (uint32_t k = 0; k < n; k++) {
             const uint32_t x = ins[k];
             const uint32_t a = (((x >> 7) & 0xFFFFu) << 2) & SPU_LS_MASK & ~15u;

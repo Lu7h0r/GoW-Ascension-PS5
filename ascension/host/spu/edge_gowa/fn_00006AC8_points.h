@@ -1,5 +1,5 @@
 /* Native version of module 218's 0x6AC8 (EDGE's point lights) outer loop, 0x6BE0 with its inner loop 0x6DE0 (v00.30):
- * 1.5% of all samples at the user's save on the PS5 when lifted.
+ * 1.5% of all samples at the test save on the PS5 when lifted.
  *
  * 0x6AC8 (r3 the colours, r4 the positions, r6 the index list, r7 the count, r8 the light table, r9/r10 the first light
  * and the end, r11 bit 8: the sums start at 0.5, r12's byte: the blend, r13 the intensity) lights r7 vertices, eight a
@@ -67,10 +67,9 @@
  * above PTL_LMAX. Needs AVX2 + FMA (the PS5); elsewhere always 0. */
 #ifndef GOWA_FN_00006AC8_POINTS_H
 #define GOWA_FN_00006AC8_POINTS_H
-#include "../gowa_avx2_emu.h"   /* PS4 v00.22: GOWA_AVX2/GOWA_FMA, the AVX2/FMA intrinsics on the Jaguar */
 #include "fn_000073E0_lights.h"
 
-#if defined(GOWA_AVX2) && defined(GOWA_FMA) && defined(SPU_XFLOAT_APPROX) && defined(SPU_ASSUME_SPU_FP) && SPU_H2
+#if defined(__AVX2__) && defined(__FMA__) && defined(SPU_XFLOAT_APPROX) && defined(SPU_ASSUME_SPU_FP) && SPU_H2
 
 #define PTL_LMAX 64u                     /* lights a call (the game: 1-3) */
 #define PTL_NMAX (SPU_LS_SIZE / 128u)    /* passes a call (the game: 1-65) */

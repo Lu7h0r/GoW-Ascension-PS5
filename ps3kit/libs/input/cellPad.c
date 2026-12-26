@@ -162,7 +162,7 @@ static u8 pad_xinput_stick_to_u8(short raw, short deadzone)
  * round range of a modern stick stretched toward the near-square range of a
  * DualShock 3, which PS3 games are tuned for. Without it a diagonal flick
  * reached only ~62% on each axis (per-axis deadzone, round gate), and the
- * right-stick evade did not always fire (user, 2026-11-11). Factor as in
+ * right-stick evade did not always fire (2026-11-11). Factor as in
  * RPCS3's "Squircling Factor" (default 4000 there; a full diagonal then
  * reaches ~88% per axis). PS3_PAD_SQUIRCLE=<factor>, 0 = the old per-axis
  * conversion. Y: XInput up is positive, PS3 up is 0. */
@@ -1268,6 +1268,8 @@ static void pad_poll_backend(void)
     { static int nohost = -1;   /* mpnet kit: a test window must not follow the player's controller */
       if (nohost < 0) { const char* e = getenv("PS3_PAD_NO_HOST"); nohost = (e && e[0] == '1') ? 1 : 0; }
       if (nohost) { memset(&s_host_state[0], 0, sizeof(s_host_state[0])); s_host_state[0].connected = 1;
+                    s_host_state[0].analog_lx = s_host_state[0].analog_ly = 128;   /* centred: 0 was "dodge" held (v00.98) */
+                    s_host_state[0].analog_rx = s_host_state[0].analog_ry = 128;
                     pad_movie_skip(); return; } }
 
 #if PAD_BACKEND_XINPUT
@@ -1360,6 +1362,23 @@ void cellPad_poll(void)
  * written for host pointers and was never actually invoked until its NIDs
  * were fixed.) These used to be redeclared here with a 64-bit address
  * parameter, which conflicts with the header now that it is included. */
+
+/* The lab's scripted presses (gowa_ps4.cpp, "pad <mask> <polls> [lx ly [rx ry]]"): a ring of 64, one writer (the lab's
+ * thread), one reader (port 0's poll). -1 leaves a stick alone. Returns how many wait, or -1 when the ring is full. */
+static short s_lab_pad[64][6];
+static unsigned s_lab_pad_head, s_lab_pad_tail;
+int cellPad_lab_press(unsigned mask, int polls, const int st[4])
+{
+    const unsigned h = __atomic_load_n(&s_lab_pad_head, __ATOMIC_RELAXED);
+    const unsigned n = h - __atomic_load_n(&s_lab_pad_tail, __ATOMIC_ACQUIRE);
+    if (polls <= 0) return (int)n;
+    if (n >= 64) return -1;
+    short* p = s_lab_pad[h & 63];
+    p[0] = (short)mask; p[1] = (short)(polls > 3000 ? 3000 : polls);
+    for (int k = 0; k < 4; k++) p[2 + k] = (short)(st[k] < -1 ? -1 : st[k] > 255 ? 255 : st[k]);
+    __atomic_store_n(&s_lab_pad_head, h + 1, __ATOMIC_RELEASE);
+    return (int)n + 1;
+}
 
 s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
 {
@@ -1539,7 +1558,18 @@ skip_inject: ;
       if (s_pf < 0) { const char* e = getenv("PAD_FILE");
                       s_pf = (e && *e) ? 1 : 0;
                       if (s_pf) { strncpy(pf_path, e, sizeof pf_path - 1); pf_path[sizeof pf_path - 1] = 0; } }
-      if (s_pf && port_no == 0) {
+      /* v01.00: the lab's "pad" command (cellPad_lab_press): the same presses from a ring in memory. The file above is
+       * opened and rewritten on the title's main thread: 4.5 ms a press on the PS5, a hitch no player has. */
+      if (port_no == 0 && held_n <= 0) {
+          const unsigned t = __atomic_load_n(&s_lab_pad_tail, __ATOMIC_RELAXED);
+          if (t != __atomic_load_n(&s_lab_pad_head, __ATOMIC_ACQUIRE)) {
+              const short* p = s_lab_pad[t & 63];
+              held_mask = (unsigned short)p[0]; held_n = p[1] > 0 ? p[1] : 1;
+              for (int k = 0; k < 4; k++) held_st[k] = p[2 + k];
+              __atomic_store_n(&s_lab_pad_tail, t + 1, __ATOMIC_RELEASE);
+          }
+      }
+      if ((s_pf || held_n > 0) && port_no == 0) {
           if (held_n <= 0) {
               FILE* f = fopen(pf_path, "rb");
               if (f) {
@@ -1921,7 +1951,7 @@ s32 cellPadPeriphGetInfo(CellPadPeriphInfo* info_guest)
       for (unsigned int _o = 0; _o < sizeof(CellPadPeriphInfo); _o += 4)
           vm_write32((unsigned long long)ea + _o, *(u32*)((char*)info + _o)); }
 
-    { static int _n = 0;
+    { static unsigned _n = 0;
       if (_n++ < 2)
           printf("[cellPad] PeriphGetInfo(max=%u now=%u) -> STANDARD class\n",
                  info->max_connect, connected); }

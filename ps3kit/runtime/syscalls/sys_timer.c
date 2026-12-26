@@ -286,6 +286,35 @@ static inline void m_usleep_stat(int64_t qpc_start, uint64_t usec)
 }
 #endif
 
+#ifndef _WIN32
+/* SYS_USLEEP_SPIN_US (v01.01, default 0: every usleep a nanosleep, as before; 60: on; live: the lab's "sw uspin <us>").
+ * Off: in the bull fight without the frame cap it was slower (+0.48 ms a frame, error 0.21; the slowest tenth +1.0).
+ * The title's main thread polls with usleep(30) (func_003763C8 for the GPU's GET to reach its last PUT, a few a frame),
+ * and on the PS5 a nanosleep of 30 us comes back after ~137 us. That thread has a processor of its own, so its sleeps
+ * up to this long pass with PAUSE until just their end. A series of them (less than 100 us between two) that has gone on
+ * for SYS_USLEEP_SPIN_TOTAL us (500) is a long wait, such as the one at the frame rate's cap: it sleeps as before. */
+volatile int g_sys_usleep_spin_us = -1;
+static uint64_t s_mus_last, s_mus_start, s_mus_total;   /* the main thread's alone */
+static int main_usleep_spin(const ppu_context* ctx, uint64_t usec)
+{
+    if (ctx->thread_id != 1) return 0;
+    int lim = g_sys_usleep_spin_us;
+    if (__builtin_expect(lim < 0 || !s_mus_total, 0)) {
+        const char* e = getenv("SYS_USLEEP_SPIN_US");
+        if (lim < 0) g_sys_usleep_spin_us = lim = e && *e ? atoi(e) : 0;
+        e = getenv("SYS_USLEEP_SPIN_TOTAL");
+        s_mus_total = (e && atoi(e) > 0 ? (uint64_t)atoi(e) : 500u) * 1000u;
+    }
+    if (lim <= 0 || usec > (uint64_t)lim) return 0;
+    const uint64_t t0 = ps3__mono_ns(), end = t0 + usec * 1000u;
+    if (t0 - s_mus_last > 100000u) s_mus_start = t0;
+    if (t0 - s_mus_start > s_mus_total) return 0;
+    while (ps3__mono_ns() < end) __builtin_ia32_pause();
+    s_mus_last = end;
+    return 1;
+}
+#endif
+
 /* ---------------------------------------------------------------------------
  * sys_timer_usleep
  *
@@ -361,7 +390,7 @@ int64_t sys_timer_usleep(ppu_context* ctx)
       if (s_wo < 0) { const char* e = getenv("PS3_WAIT_OBJ");
                       s_wo = e ? (long)strtoul(e, 0, 16) : 0; }
       if (s_wo && (uint32_t)ctx->lr == (uint32_t)s_wo) {
-        static int _n = 0;
+        static unsigned _n = 0;
         if (_n++ < 8) {
           /* Dump the words at EVERY plausible object register, not just r29.
            * Which register holds the object is per-title -- r29 was right for
@@ -517,13 +546,14 @@ int64_t sys_timer_usleep(ppu_context* ctx)
         m_usleep_stat(qpc_start.QuadPart, usec);   /* speed/main */
     }
 #else
-    if (usec > 0) {
+    if (usec > 0 && !main_usleep_spin(ctx, usec)) {
         struct timespec ts;
         ts.tv_sec  = (time_t)(usec / 1000000);
         ts.tv_nsec = (long)((usec % 1000000) * 1000);
         /* the whole time: a signal (a host profiler's sample, a thread dump) ends nanosleep early, and the guest's
          * sleep would come back short; the time left is slept again */
         while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+        if (ctx->thread_id == 1) s_mus_last = ps3__mono_ns();   /* a sleep in a series of short ones */
     }
 #endif
 

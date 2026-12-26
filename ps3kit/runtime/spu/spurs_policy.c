@@ -120,20 +120,64 @@ SPU_THREAD_LOCAL volatile unsigned g_wws_batch_gets = 0;   /* loadCommands (LS 0
 #define SPURS_PM_INSTANCES 4
 #define SPURS_PM_MAX_WKL 32   /* CellSpurs2: 32 workloads */
 struct PmInstance;
-struct PmSlot { SRWLOCK lock; spu_context* ctx; uint64_t data; struct PmInstance* owner;
-    const uint8_t* pm; uint32_t size, wid; spu_lifted_entry_fn entry; int image_id; };
+struct PmSlot { SRWLOCK lock; spu_context* ctx; uint64_t data;
+    const uint8_t* pm; uint32_t size; spu_lifted_entry_fn entry; int image_id; };
 static struct PmInstance {
-    int used, retiring;
+    int used, retiring, closing[SPURS_PM_MAX_WKL];
     unsigned users, workload_users[SPURS_PM_MAX_WKL];
     uint32_t ea;
     struct PmSlot slots[SPURS_PM_MAX_WKL][6];
 } s_pm_instances[SPURS_PM_INSTANCES];
 static SRWLOCK s_pm_directory_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE s_pm_directory_wake;
-static struct PmSlot* policy_slot(uint32_t ea, uint32_t wid, uint32_t lane)
+/* v01.01: the directory without its lock. Every run of a policy module (~900 a frame in a fight, half of them under 10 us)
+ * took the one exclusive lock twice, to find its slot and to give it back: the six workers met there, and the waits and
+ * wake-ups in the system were 3% of all processor time (4 ms of SPU time a frame), not counting the time asleep.
+ * A user now announces itself first (users, workload_users) and only then looks whether the instance is still the one it
+ * wants and nobody retires it; a retirer announces first (retiring, closing[wid], under the lock) and only then looks for
+ * users. All of it is sequentially consistent, so at least one of the two sees the other: the user steps back and takes
+ * the lock (it then sees what it always saw), or the retirer waits or answers "busy" as it always did.
+ * SPURS_PM_FAST=0 (lab: sw pmfast 0): through the lock every time, as before. The counts are shared by both ways. */
+volatile int g_spurs_pm_fast = -1;
+#define PM_SEQ __ATOMIC_SEQ_CST
+static void policy_users_drop(struct PmInstance* pi, uint32_t wid)
+{
+    __atomic_sub_fetch(&pi->workload_users[wid], 1, PM_SEQ);
+    __atomic_sub_fetch(&pi->users, 1, PM_SEQ);
+    if (__builtin_expect(__atomic_load_n(&pi->retiring, PM_SEQ), 0)) {   /* somebody waits for the last user */
+        AcquireSRWLockExclusive(&s_pm_directory_lock);
+        WakeAllConditionVariable(&s_pm_directory_wake);
+        ReleaseSRWLockExclusive(&s_pm_directory_lock);
+    }
+}
+static struct PmSlot* policy_slot_fast(uint32_t ea, uint32_t wid, uint32_t lane, struct PmInstance** owner)
+{
+    for (unsigned i = 0; i < SPURS_PM_INSTANCES; i++) {
+        struct PmInstance* pi = &s_pm_instances[i];
+        if (!__atomic_load_n(&pi->used, __ATOMIC_ACQUIRE) || __atomic_load_n(&pi->ea, __ATOMIC_RELAXED) != ea) continue;
+        __atomic_add_fetch(&pi->users, 1, PM_SEQ);
+        __atomic_add_fetch(&pi->workload_users[wid], 1, PM_SEQ);
+        if (!__atomic_load_n(&pi->retiring, PM_SEQ) && !__atomic_load_n(&pi->closing[wid], PM_SEQ) &&
+            __atomic_load_n(&pi->used, PM_SEQ) && __atomic_load_n(&pi->ea, PM_SEQ) == ea) {
+            *owner = pi;
+            return &pi->slots[wid][lane];
+        }
+        policy_users_drop(pi, wid);
+        return NULL;
+    }
+    return NULL;
+}
+static struct PmSlot* policy_slot(uint32_t ea, uint32_t wid, uint32_t lane, struct PmInstance** owner)
 {
     struct PmInstance* free_slot = NULL;
     struct PmSlot* slot = NULL;
+    if (__builtin_expect(g_spurs_pm_fast < 0, 0)) {
+        const char* e = getenv("SPURS_PM_FAST"); g_spurs_pm_fast = !(e && e[0] == '0');
+    }
+    if (g_spurs_pm_fast && (slot = policy_slot_fast(ea, wid, lane, owner)) != NULL) {
+        AcquireSRWLockExclusive(&slot->lock);
+        return slot;
+    }
     AcquireSRWLockExclusive(&s_pm_directory_lock);
     for (unsigned i = 0; i < SPURS_PM_INSTANCES; i++) {
         struct PmInstance* pi = &s_pm_instances[i];
@@ -144,14 +188,17 @@ static struct PmSlot* policy_slot(uint32_t ea, uint32_t wid, uint32_t lane)
         if (!pi->used && !free_slot) free_slot = pi;
     }
     if (!slot && free_slot) {
-        free_slot->used = 1; free_slot->ea = ea;
+        __atomic_store_n(&free_slot->ea, ea, PM_SEQ);
+        __atomic_store_n(&free_slot->used, 1, PM_SEQ);   /* last: policy_slot_fast looks at it first */
         slot = &free_slot->slots[wid][lane];
     }
     if (slot) {
         for (unsigned i = 0; i < SPURS_PM_INSTANCES; i++)
             if (s_pm_instances[i].used && s_pm_instances[i].ea == ea) {
-                slot->owner = &s_pm_instances[i]; slot->wid = wid;
-                slot->owner->users++;slot->owner->workload_users[wid]++; break;
+                *owner = &s_pm_instances[i];
+                __atomic_add_fetch(&s_pm_instances[i].users, 1, PM_SEQ);
+                __atomic_add_fetch(&s_pm_instances[i].workload_users[wid], 1, PM_SEQ);
+                break;
             }
     }
     ReleaseSRWLockExclusive(&s_pm_directory_lock);
@@ -159,11 +206,13 @@ static struct PmSlot* policy_slot(uint32_t ea, uint32_t wid, uint32_t lane)
     return slot;
 }
 
-static void policy_slot_release(struct PmSlot* slot)
+static void policy_slot_release(struct PmSlot* slot, struct PmInstance* owner, uint32_t wid)
 {
     ReleaseSRWLockExclusive(&slot->lock);
+    if (g_spurs_pm_fast) { policy_users_drop(owner, wid); return; }
     AcquireSRWLockExclusive(&s_pm_directory_lock);
-    slot->owner->users--;slot->owner->workload_users[slot->wid]--;
+    __atomic_sub_fetch(&owner->workload_users[wid], 1, PM_SEQ);
+    __atomic_sub_fetch(&owner->users, 1, PM_SEQ);
     WakeAllConditionVariable(&s_pm_directory_wake);
     ReleaseSRWLockExclusive(&s_pm_directory_lock);
 }
@@ -178,7 +227,9 @@ int spurs_policy_release_workload(uint32_t ea, uint32_t wid)
     for (unsigned i = 0; i < SPURS_PM_INSTANCES; i++) {
         struct PmInstance* pi = &s_pm_instances[i];
         if (!pi->used || pi->ea != ea) continue;
-        if (pi->retiring || pi->workload_users[wid]) {
+        __atomic_store_n(&pi->closing[wid], 1, PM_SEQ);   /* before the look at the users (policy_slot_fast) */
+        if (pi->retiring || __atomic_load_n(&pi->workload_users[wid], PM_SEQ)) {
+            __atomic_store_n(&pi->closing[wid], 0, PM_SEQ);
             ReleaseSRWLockExclusive(&s_pm_directory_lock); return -1;
         }
         for (unsigned n = 0; n < 6; n++) {
@@ -190,6 +241,7 @@ int spurs_policy_release_workload(uint32_t ea, uint32_t wid)
             slot->data = 0;slot->pm = NULL;slot->size = 0;
             slot->entry = NULL;slot->image_id = 0;
         }
+        __atomic_store_n(&pi->closing[wid], 0, PM_SEQ);
         break;
     }
     ReleaseSRWLockExclusive(&s_pm_directory_lock);
@@ -206,8 +258,8 @@ void spurs_policy_release_instance(uint32_t ea)
         struct PmInstance* pi = &s_pm_instances[i];
         if (!pi->used || pi->ea != ea) continue;
         if (pi->retiring) break;
-        pi->retiring = 1;
-        while (pi->users)
+        __atomic_store_n(&pi->retiring, 1, PM_SEQ);   /* before the look at the users (policy_slot_fast) */
+        while (__atomic_load_n(&pi->users, PM_SEQ))
             SleepConditionVariableSRW(&s_pm_directory_wake, &s_pm_directory_lock, INFINITE, 0);
         for (unsigned w = 0; w < SPURS_PM_MAX_WKL; w++) for (unsigned n = 0; n < 6; n++) {
             struct PmSlot* slot = &pi->slots[w][n];
@@ -221,7 +273,9 @@ void spurs_policy_release_instance(uint32_t ea)
             slot->data = 0; slot->pm = NULL; slot->size = 0; slot->entry = NULL; slot->image_id = 0;
             ReleaseSRWLockExclusive(&slot->lock);
         }
-        pi->used = 0; pi->retiring = 0; pi->ea = 0;
+        __atomic_store_n(&pi->used, 0, PM_SEQ);
+        __atomic_store_n(&pi->ea, 0, PM_SEQ);
+        __atomic_store_n(&pi->retiring, 0, PM_SEQ);   /* last: a late user of the old instance finds it unused */
         break;
     }
     ReleaseSRWLockExclusive(&s_pm_directory_lock);
@@ -248,7 +302,8 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
      * once; re-entries keep LS and only refresh the entry registers and the
      * (possibly game-updated) kernel-context fields. */
     if (wid >= SPURS_PM_MAX_WKL || spu_num >= 6) return -1;
-    struct PmSlot* resident = policy_slot(spurs_ea, wid, spu_num);
+    struct PmInstance* owner = NULL;
+    struct PmSlot* resident = policy_slot(spurs_ea, wid, spu_num, &owner);
     if (!resident) return -1;
     spu_context* ctx = resident->ctx;
     int first = 0;
@@ -272,7 +327,7 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
      * lanes {0,...} while the first drained fine). */
     if (!ctx) {
         ctx = (spu_context*)malloc(sizeof(spu_context));
-        if (!ctx) { policy_slot_release(resident); return -1; }
+        if (!ctx) { policy_slot_release(resident, owner, wid); return -1; }
         resident->ctx = ctx;
         first = 1;
         /* SPU_CTX_LOG=1: policy-module contexts are PERSISTENT and there is one
@@ -291,7 +346,7 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
                resident->pm != pm_host || resident->size != pm_size ||
                resident->entry != entry || resident->image_id != image_id) {
         if (!s_fresh) {
-            static SPU_THREAD_LOCAL int _n = 0;
+            static SPU_THREAD_LOCAL unsigned _n = 0;
             if (_n++ < 8)
                 fprintf(stderr, "[spurs-pm] wid=%u spu=%u workload data changed "
                         "0x%llX -> 0x%llX: fresh PM context\n", wid, spu_num,
@@ -424,7 +479,7 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
     if (tracing) {
         g_pm_flow_n = 0;
         s_flow_arm_ms = ps3_ms_now();
-        { static SPU_THREAD_LOCAL int _a = 0; if (_a++ < 8) {
+        { static SPU_THREAD_LOCAL unsigned _a = 0; if (_a++ < 8) {
             fprintf(stderr, "[pm-flow] ARM wid=%u spu=%u (watch=0x%08X)\n",
                     wid, spu_num, g_barrier_sync_watch); fflush(stderr); } }
         /* Watchdog: the traced run has been observed to HANG the jobmanager
@@ -640,7 +695,7 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
     { extern void spu_evlog(const spu_context*, const char*, uint32_t, uint32_t);
       spu_evlog(ctx, "RUN-end polls/exited", g_spurs_pm_polls, g_spurs_pm_exited); }
     int result = g_spurs_pm_exited ? 0 : -2;
-    policy_slot_release(resident);
+    policy_slot_release(resident, owner, wid);
     return result;
 }
 

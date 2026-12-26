@@ -378,7 +378,102 @@ static uint64_t st_fingerprint(const uint8_t* image, uint32_t size)
     free(copy);
     return full;
 }
-static int st_pool_dispatch(spu_async_job* j) { (void)j; return 0; }
+/* ST_POOL on a POSIX host (v00.95, the PS5): the game starts ~10 SPURS tasks a frame, five of them from the PPU main
+ * thread (cellSpursCreateTask2: 0.17 ms each there, a pthread_create and its stack on the frame's critical path). A
+ * task thread that has finished parks and takes the next task: a wake instead of a new thread. Between two tasks the
+ * thread's own variables (emulated thread-locals) are put back to what a new thread has, except the ones made before
+ * its first task (the kit's record of the thread): ps5_emutls_mark / ps5_emutls_reset (ps5_emutls.c). Without those
+ * two (another platform) there is no pool. ST_POOL=0: a thread per task, as before. ST_POOL_MAX (24) park at most;
+ * a parked thread leaves after ST_POOL_IDLE_MS (10000). Live: the lab's "stpool 0|1". */
+extern int  ps5_emutls_mark(uint8_t* bits, size_t bytes) __attribute__((weak));
+extern void ps5_emutls_reset(const uint8_t* bits, size_t bytes) __attribute__((weak));
+#define ST_TLS_BITS 256u   /* bytes: 2048 variables */
+typedef struct st_worker { volatile LONG go; spu_async_job* job; struct st_worker* next; int idle; uint8_t kept[ST_TLS_BITS]; } st_worker;
+static st_worker* s_stp_idle;
+static SRWLOCK s_stp_lock = SRWLOCK_INIT;
+volatile int g_st_pool = -1;
+static unsigned s_stp_max = 24, s_stp_idle_ms = 10000;
+static volatile long s_stp_parked;
+volatile long long g_st_pool_new, g_st_pool_reuse, g_st_pool_plain, g_st_pool_left;
+static void* spu_async_thread_pooled(void* p)
+{
+    st_worker* w = (st_worker*)p;
+    { extern void spu_tls_fresh_thread(const char*); spu_tls_fresh_thread("SPU task"); }
+    ps3_host_thread_name("SPU task");
+    const int can = ps5_emutls_mark(w->kept, sizeof w->kept);   /* 0: too many variables to tell apart */
+    spu_async_job* j = w->job;
+    for (;;) {
+        spu_async_run(j);
+        if (!can || g_st_pool <= 0) break;
+        ps5_emutls_reset(w->kept, sizeof w->kept);
+        AcquireSRWLockExclusive(&s_stp_lock);
+        if ((unsigned)s_stp_parked >= s_stp_max) { ReleaseSRWLockExclusive(&s_stp_lock); break; }
+        const LONG seen = w->go;
+        w->job = NULL; w->idle = 1; w->next = s_stp_idle; s_stp_idle = w;
+        s_stp_parked++;
+        ReleaseSRWLockExclusive(&s_stp_lock);
+        int leave = 0;
+        while (__atomic_load_n(&w->go, __ATOMIC_ACQUIRE) == seen) {
+            LONG cmp = seen;
+            if (WaitOnAddress((volatile VOID*)&w->go, &cmp, sizeof(LONG), s_stp_idle_ms)) continue;
+            if (__atomic_load_n(&w->go, __ATOMIC_ACQUIRE) != seen) break;
+            AcquireSRWLockExclusive(&s_stp_lock);
+            if (w->idle) {                       /* still parked: off the list, and the thread ends */
+                st_worker** pp = &s_stp_idle;
+                while (*pp && *pp != w) pp = &(*pp)->next;
+                if (*pp) *pp = w->next;
+                s_stp_parked--;
+                leave = 1;
+            }
+            ReleaseSRWLockExclusive(&s_stp_lock);
+            if (leave) break;
+        }
+        if (leave) break;
+        j = w->job;
+    }
+    __atomic_add_fetch(&g_st_pool_left, 1, __ATOMIC_RELAXED);
+    free(w);
+    return NULL;
+}
+static int st_pool_dispatch(spu_async_job* j)
+{
+    if (__builtin_expect(g_st_pool < 0, 0)) {
+        const char* e = getenv("ST_POOL");
+        const int on = !(e && *e == '0') && ps5_emutls_mark && ps5_emutls_reset;
+        e = getenv("ST_POOL_MAX"); if (e && atoi(e) >= 0) s_stp_max = (unsigned)atoi(e);
+        e = getenv("ST_POOL_IDLE_MS"); if (e && atoi(e) > 0) s_stp_idle_ms = (unsigned)atoi(e);
+        g_st_pool = on;
+        fprintf(stderr, "[st] SPURS task threads are %s (ST_POOL; at most %u parked)\n", on ? "kept and used again" : "made per task", s_stp_max);
+    }
+    if (!g_st_pool) { __atomic_add_fetch(&g_st_pool_plain, 1, __ATOMIC_RELAXED); return 0; }
+    AcquireSRWLockExclusive(&s_stp_lock);
+    st_worker* w = s_stp_idle;
+    if (w) { s_stp_idle = w->next; w->next = NULL; w->idle = 0; w->job = j; s_stp_parked--; }
+    ReleaseSRWLockExclusive(&s_stp_lock);
+    if (w) {
+        __atomic_add_fetch(&w->go, 1, __ATOMIC_SEQ_CST);
+        WakeByAddressSingle((PVOID)&w->go);
+        __atomic_add_fetch(&g_st_pool_reuse, 1, __ATOMIC_RELAXED);
+        return 1;
+    }
+    w = (st_worker*)calloc(1, sizeof *w);
+    if (!w) return 0;
+    w->job = j;
+    pthread_t th; pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) { free(w); return 0; }
+    const int prc = pthread_attr_setstacksize(&attr, (size_t)256 << 20) == 0 ? pthread_create(&th, &attr, spu_async_thread_pooled, w) : 1;
+    pthread_attr_destroy(&attr);
+    if (prc != 0) { free(w); return 0; }
+    pthread_detach(th);
+    __atomic_add_fetch(&g_st_pool_new, 1, __ATOMIC_RELAXED);
+    return 1;
+}
+void st_pool_lab(const char* arg, char* out, unsigned long size)
+{
+    if (arg && (*arg == '0' || *arg == '1')) g_st_pool = *arg == '1' && ps5_emutls_mark && ps5_emutls_reset;
+    snprintf(out, size, "stpool %d: %lld threads made, %lld tasks on a kept thread, %lld with the pool off, %ld parked, %lld left\n",
+             g_st_pool, g_st_pool_new, g_st_pool_reuse, g_st_pool_plain, s_stp_parked, g_st_pool_left);
+}
 static inline void st_disp_note(unsigned long long t0) { (void)t0; }
 static inline unsigned long long st_disp_t0(void) { return 0; }
 void st_srw_acquire(SRWLOCK* l) { AcquireSRWLockExclusive(l); }

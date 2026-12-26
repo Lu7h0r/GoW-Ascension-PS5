@@ -47,9 +47,6 @@ call_re = re.compile(PFX + r"([0-9A-F]{8})\(ctx\); SPU_CALL_END\(ctx, 0x([0-9A-F
 label_re = re.compile(r"\bloc_([0-9A-F]{8}(?:_fim)?)\b")
 ret_re = re.compile(r"SPU_RET\(ctx\);")
 idiom_ld = "_r2 = spu_xld(ctx, 2); _r2 = spu_xv(spu_ai(spu_xu(_r2), 8)); spu_xst(ctx, 2, _r2);"
-# the same in a write-back lift (ASCENSION_SPU_WB, ps3kit/tools/spu_regpass.py): r2 is stored at the exit, inside its
-# braces, before the transfer the merge turns into EHG_XFER_IB1
-idiom_ld_wb = "_r2 = spu_xld(ctx, 2); _r2 = spu_xv(spu_ai(spu_xu(_r2), 8));"
 
 
 def parse(text):
@@ -75,7 +72,7 @@ def parse(text):
 
 def idiom_target(body):
     """`ai r2, r2, 8; bid/bie r2` (the piece an interrupt toggle's `brsl r2, .+4` lands on): the address after it"""
-    if len(body) == 3 and body[1].strip() in (idiom_ld, idiom_ld_wb) and "SPU_XFER_IB(ctx, spu_xw(_r2));" in body[2]:
+    if len(body) == 3 and body[1].strip() == idiom_ld and "SPU_XFER_IB(ctx, spu_xw(_r2));" in body[2]:
         return True
     return False
 
@@ -163,7 +160,7 @@ def stub_or_lifted(fn, owner):
     return f"ehs_{fn:08X}" if fn in owner else f"{PFX}{fn:08X}"
 
 
-def generate(src_path, header_inc=None):
+def generate(src_path):
     text = open(src_path, encoding="utf-8", newline="").read()
     nl = "\r\n" if "\r\n" in text else "\n"
     text = text.replace("\r\n", "\n")
@@ -197,7 +194,7 @@ def generate(src_path, header_inc=None):
     o.append("#define SPU_XFLOAT_APPROX 1")
     o.append("#endif")
     o.append("#endif")
-    o.append(f'#include "{header_inc or f"../../src/spu/{JOB}/spu_recomp.h"}"')
+    o.append(f'#include "../../src/spu/{JOB}/spu_recomp.h"')
     o.append('#include "spu_helpers.h"')
     for inc in includes:
         o.append(inc.replace("/* EDGE_NATIVE */", "/* as the lift (tools/edge_hooks.py) */"))
@@ -272,12 +269,7 @@ def main():
     if not os.path.isabs(out):
         out = os.path.join(asc, out)
     src = os.path.join(root, JOB, "spu_recomp.c")
-    # the lift's header, as seen from the output (../../src/spu/... for the default; src/spu-wb for ASCENSION_SPU_WB)
-    try:
-        inc = os.path.relpath(os.path.join(root, JOB, "spu_recomp.h"), os.path.dirname(out)).replace(os.sep, "/")
-    except ValueError:      # another drive (Windows)
-        inc = os.path.abspath(os.path.join(root, JOB, "spu_recomp.h")).replace(os.sep, "/")
-    text, stats, nstubs, npieces = generate(src, inc)
+    text, stats, nstubs, npieces = generate(src)
     if "--check" in sys.argv:
         old = open(out, encoding="utf-8", newline="").read() if os.path.exists(out) else ""
         same = old == text

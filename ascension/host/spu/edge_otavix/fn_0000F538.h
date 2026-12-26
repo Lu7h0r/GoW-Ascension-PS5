@@ -14,7 +14,6 @@
  * GOWA_EDGE_NATIVO=1 liga. Gancho (scripts_edge/edge_nativo.py): antes do vk do laço, saltando para depois dele. */
 #ifndef GOWA_FN_0000F538_H
 #define GOWA_FN_0000F538_H
-#include "../gowa_avx2_emu.h"   /* PS4 v00.22: GOWA_AVX2/GOWA_FMA, the AVX2/FMA intrinsics on the Jaguar */
 #include <stdlib.h>
 #include <string.h>
 #include <immintrin.h>
@@ -75,7 +74,7 @@ static inline int f538_quatro(uint8_t* ls, uint32_t in, uint32_t out, __m512 A, 
     _mm512_storeu_si512(ls + out, f538_bswap(_mm512_castps_si512(f538_z(m))));
     return 1;
 }
-#elif defined(SPU_SX_RZ) && defined(GOWA_AVX2) && defined(GOWA_FMA)
+#elif defined(SPU_SX_RZ) && defined(__AVX2__) && defined(__FMA__)
 #define F538_VETOR 2
 static inline __m256 f538_z8(__m256 x)
 {
@@ -123,6 +122,7 @@ static inline int f538_dois(uint8_t* ls, uint32_t in, uint32_t out, __m256 A, __
 #else
 #define F538_VETOR 0
 #endif
+#include "../edge_gowa/edge3_f538.h"   /* edge3: GOWA_F538_REG, the groups in registers */
 
 /* GOWA_F538_STATS=1: grupos feitos e refeitos pelo caminho exato */
 static __attribute__((noinline)) int fn_0000F538_nativo(spu_context* ctx)
@@ -148,6 +148,7 @@ static __attribute__((noinline)) int fn_0000F538_nativo(spu_context* ctx)
 #endif
     for (uint32_t j = 0; j < g; j++) {
         const uint32_t pi = in + 128u * j, po = out + 128u * j;
+        if (F538R_GRUPO(ls, pi, po, A, B, C, D)) continue;   /* edge3 (GOWA_F538_REG): the same results, no buffer */
         /* conta numa cópia do grupo e grava os 128 bytes juntos (serve também no lugar, out == in); um bloco com valor
          * fora do alcance é refeito pelo caminho exato (lido da LS antes da gravação do grupo): na prática só o
          * último grupo, com o lixo além do fim dos vértices (0xFFFFFFFF etc.), que o original também grava */

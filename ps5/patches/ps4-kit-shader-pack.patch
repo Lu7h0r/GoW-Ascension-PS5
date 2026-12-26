@@ -1,0 +1,130 @@
+diff --git a/gpu/ps4_d3d12.h b/gpu/ps4_d3d12.h
+index d59fe24..6e27245 100644
+--- a/gpu/ps4_d3d12.h
++++ b/gpu/ps4_d3d12.h
+@@ -53,6 +53,7 @@ typedef struct {
+     unsigned helpers;                          // helper connections now
+ } ps4_d3dcompile_stats_t;
+ void ps4_d3dcompile_stats(ps4_d3dcompile_stats_t* out);
++int ps4_d3dcompile_from_pack(void);  // this thread's last D3DCompile was answered by the pack
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/gpu/ps4_d3dcompile.c b/gpu/ps4_d3dcompile.c
+index 0bfb4a5..aea2c60 100644
+--- a/gpu/ps4_d3dcompile.c
++++ b/gpu/ps4_d3dcompile.c
+@@ -167,9 +167,51 @@ typedef struct {
+     uint32_t offset, size;
+ } pack_entry_t;
+ 
+-static unsigned char* s_pack;
++static unsigned char* s_pack;  // the whole file, or NULL: the pack stays on disk (s_pack_fd)
++static int s_pack_fd = -1;     // a pack above PACK_IN_MEMORY: its index in memory, each shader read when it is asked for
+ static const pack_entry_t* s_pack_index;
+ static uint32_t s_pack_count;
++#define PACK_IN_MEMORY (48u << 20)
++
++static int read_at(int fd, void* p, size_t n, off_t at) {
++    unsigned char* s = (unsigned char*)p;
++    while (n) {
++        const ssize_t got = pread(fd, s, n, at);
++        if (got < 0 && errno == EINTR) continue;
++        if (got <= 0) return 0;
++        s += got;
++        at += got;
++        n -= (size_t)got;
++    }
++    return 1;
++}
++
++// A pack too large to hold: header and index. 1 when used; the file stays open.
++static int load_pack_index(int fd, uint64_t size, const char* path) {
++    unsigned char h[16];
++    uint32_t count = 0;
++    pack_entry_t* index = NULL;
++    int ok = read_at(fd, h, sizeof h, 0) && memcmp(h, "PDXBPAK1", 8) == 0;
++    if (ok) {
++        memcpy(&count, h + 8, 4);
++        ok = count && 16 + (uint64_t)count * sizeof *index <= size;
++    }
++    if (ok) ok = (index = (pack_entry_t*)malloc((size_t)count * sizeof *index)) != NULL;
++    if (ok) ok = read_at(fd, index, (size_t)count * sizeof *index, 16);
++    for (uint32_t i = 0; ok && i < count; i++)
++        ok = index[i].size && (uint64_t)index[i].offset + index[i].size <= size &&
++             (i == 0 || index[i - 1].key < index[i].key);
++    if (!ok) {
++        say("%s is not a shader pack (or is cut short): not used", path);
++        free(index);
++        return 0;
++    }
++    s_pack_index = index;
++    s_pack_count = count;
++    s_pack_fd = fd;
++    say("pack %s: %u shaders (%llu KiB, read from disk one by one)", path, count, (unsigned long long)(size >> 10));
++    return 1;
++}
+ 
+ static void load_pack(const char* path) {
+     const int fd = open(path, O_RDONLY);
+@@ -180,7 +222,12 @@ static void load_pack(const char* path) {
+     struct stat st;
+     unsigned char* bytes = NULL;
+     size_t size = 0;
+-    if (fstat(fd, &st) == 0 && st.st_size >= 16) {
++    st.st_size = 0;
++    if (fstat(fd, &st) == 0 && st.st_size > (off_t)PACK_IN_MEMORY) {
++        if (!load_pack_index(fd, (uint64_t)st.st_size, path)) close(fd);
++        return;
++    }
++    if (st.st_size >= 16) {
+         size = (size_t)st.st_size;
+         bytes = (unsigned char*)malloc(size);
+         size_t at = 0;
+@@ -500,6 +547,10 @@ static shader_name_t name_of(const char* profile, const char* entry, const char*
+     return name;
+ }
+ 
++// Whether this thread's last D3DCompile was answered by the pack: a caller with a cache of its own need not keep it.
++static _Thread_local int t_from_pack;
++int ps4_d3dcompile_from_pack(void) { return t_from_pack; }
++
+ HRESULT WINAPI D3DCompile(const void* data, SIZE_T data_size, const char* filename, const D3D_SHADER_MACRO* macros,
+                           ID3DInclude* include, const char* entry, const char* profile, UINT flags1, UINT flags2,
+                           ID3DBlob** shader, ID3DBlob** messages) {
+@@ -507,15 +558,34 @@ HRESULT WINAPI D3DCompile(const void* data, SIZE_T data_size, const char* filena
+     unsigned char* code = NULL;
+     uint32_t code_size = 0;
+     HRESULT hr;
++    t_from_pack = 0;
+     if (shader) *shader = NULL;
+     if (messages) *messages = NULL;
+     if (!data || !shader) return E_INVALIDARG;
+     if (!build_request(&r, data, data_size, filename, macros, include != NULL, entry, profile, flags1, flags2))
+         return E_OUTOFMEMORY;
+ 
+-    const pack_entry_t* packed = s_pack ? pack_find(r.key, r.check) : NULL;
++    const pack_entry_t* packed = s_pack_count ? pack_find(r.key, r.check) : NULL;
++    if (packed && s_pack_fd >= 0) {
++        unsigned char* bytes = (unsigned char*)malloc(packed->size);
++        uint32_t total = 0;   // the container's own size: a file replaced under us, or a damaged one, is not taken
++        if (bytes && packed->size >= 32 && read_at(s_pack_fd, bytes, packed->size, (off_t)packed->offset))
++            memcpy(&total, bytes + 24, 4);
++        if (total == packed->size && memcmp(bytes, "DXBC", 4) == 0) {
++            t_from_pack = 1;
++            hr = make_blob(bytes, packed->size, shader);
++            free(bytes);
++            free(r.bytes);
++            __atomic_add_fetch(&s_count_pack, 1, __ATOMIC_RELAXED);
++            return hr;
++        }
++        free(bytes);
++        say("the pack's shader %016llx cannot be read: compiled instead", (unsigned long long)r.key);
++        packed = NULL;
++    }
+     if (packed) {
+         free(r.bytes);
++        t_from_pack = 1;
+         __atomic_add_fetch(&s_count_pack, 1, __ATOMIC_RELAXED);
+         return make_blob(s_pack + packed->offset, packed->size, shader);
+     }

@@ -87,7 +87,7 @@ static int64_t sys_tty_write(ppu_context* ctx)
               char tmp[512]; uint32_t n = len < 511 ? len : 511;
               memcpy(tmp, vm_base + buf_ea, n); tmp[n] = 0;
               if (strstr(tmp, pat)) {
-                  static int _n = 0;
+                  static unsigned _n = 0;
                   if (_n++ < 4) {
                       uint32_t sp = (uint32_t)ctx->gpr[1];
                       fprintf(stderr, "[TTY_BT] \"%.70s\" tid=%llu cia=0x%08X lr=0x%08X chain:",
@@ -162,7 +162,7 @@ static int64_t sys_tty_write(ppu_context* ctx)
                 strstr(ptmp, "double-deallocate") ||
                 strstr(ptmp, "out of memory on request")) {
                 extern void ppu_log_host_chain(const char*);
-                static int _pn = 0;
+                static unsigned _pn = 0;
                 if (_pn++ < 3) { fprintf(stderr, "[POOLTRACE] %.90s\n", ptmp); ppu_log_host_chain("pool-corrupt"); }
             }
         }
@@ -898,7 +898,7 @@ int spu_dispatch_frame_by_queue(uint32_t comp_queue, uint32_t work_ea)
                   fprintf(stderr, "%c", 10);
               } } } }
         { static int _wh = -1; if (_wh < 0) _wh = getenv("SPU_WORKDESC_HDR") ? 1 : 0;
-          if (_wh && work_ea > 0x1000000u && vm_base) { static int _n = 0; if (_n++ < 40)
+          if (_wh && work_ea > 0x1000000u && vm_base) { static unsigned _n = 0; if (_n++ < 40)
               fprintf(stderr, "[WORKHDR] tid=0x%X ea=0x%08X w0=%u w1=%u f2=%g f3=%g%c",
                       t->tid, work_ea, vm_read_be32(work_ea), vm_read_be32(work_ea+4),
                       (double)*(const float*)&(const uint32_t){0}, 0.0, 10); }
@@ -1453,7 +1453,7 @@ static int64_t sys_spu_thread_write_spu_mb_handler(ppu_context* ctx)
          * ponytail: reports success for a word it could not deliver. The
          * real fix is resident SPU threads, or a printf port that resolves
          * to its thread; this is the floor until one of those exists. */
-        static int warned = 0;
+        static unsigned warned = 0;
         if (warned++ < 8) {
             fprintf(stderr, "[SPU] write_spu_mb: thread 0x%X not found -- "
                             "dropping the word and reporting CELL_OK, as the "
@@ -1511,7 +1511,7 @@ static int64_t sys_spu_thread_write_spu_mb_handler(ppu_context* ctx)
                 waited++;
             }
             if (spu_channel_has_data(&c->ch_in_mbox)) {
-                static int _n = 0;
+                static unsigned _n = 0;
                 if (_n++ < 8)
                     fprintf(stderr, "[SPU] write_spu_mb tid=0x%X val=0x%08X -> BUSY after "
                             "%d ms (mailbox still holds 0x%08X)\n",
@@ -1519,13 +1519,13 @@ static int64_t sys_spu_thread_write_spu_mb_handler(ppu_context* ctx)
                 ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)CELL_EBUSY;
                 return (int64_t)(int32_t)CELL_EBUSY;
             }
-            { static int _n = 0;
+            { static unsigned _n = 0;
               if (_n++ < 8)
                   fprintf(stderr, "[SPU] write_spu_mb tid=0x%X: waited %d ms for the "
                           "mailbox to drain\n", tid, waited); }
         }
 
-        { static int _n = 0;
+        { static unsigned _n = 0;
           if (_n++ < 32)
               fprintf(stderr, "[SPU] write_spu_mb tid=0x%X val=0x%08X -> live worker\n",
                       tid, val); }
@@ -1610,7 +1610,7 @@ static int spu_deliver_user_event(spu_context* spu, uint32_t value)
      * the ports cellSpursAttachLv2EventQueue bound; the rest stays as it was. */
     extern uint32_t spurs_port_queue(uint32_t port);
     if (!spu->spu_group_id && (code >= 128 || !spurs_port_queue(code & 63))) {
-        if (code < 128) { static int n; if (n++ < 16)
+        if (code < 128) { static unsigned n; if (n++ < 16)
             fprintf(stderr, "[spu-evt] SPURS user event on unbound port %u dropped (img=%d value=0x%08X)\n",
                     code & 63, spu->image_id, value); }
         return 0;
@@ -1725,7 +1725,7 @@ static void ydkj_spu_out_mbox_deliver(uint32_t group_id, uint32_t spu_id,
     }
     if (!q && t && t->connected_queue) q = t->connected_queue;
     if (!q) { spu_group_t* g = spu_find_group(group_id); if (g) q = g->event_queue_id; }
-    { static int s_d = 0; if (getenv("SPU_MBOXTRACE") && s_d++ < 64)
+    { static unsigned s_d = 0; if (getenv("SPU_MBOXTRACE") && s_d++ < 64)
         fprintf(stderr, "[SPU->PPU] deliver? spu=0x%X intr=%d val=0x%08X q=%u (thread %s)\n",
                 spu_id, is_intr, value, q, t ? "found" : "MISSING"); }
     if (!q) return;
@@ -1810,7 +1810,7 @@ static int64_t sys_spu_thread_read_ls_handler(ppu_context* ctx)
     uint32_t value_ea  = (uint32_t)ctx->gpr[5];
     uint32_t type      = (uint32_t)ctx->gpr[6];
     { static int s_t = -1; if (s_t < 0) s_t = getenv("SPU_LSREAD_TRACE") ? 1 : 0;
-      static int n = 0;
+      static unsigned n = 0;
       if (s_t && n++ < 12)
           { extern void ppu_guest_caller(char*, size_t);
             char who[64]; ppu_guest_caller(who, sizeof who);
@@ -1831,7 +1831,7 @@ static int64_t sys_spu_thread_read_ls_handler(ppu_context* ctx)
           for (int k = 0; k < 8; k++)
               vm_base[value_ea + k] = (uint8_t)(v >> (56 - 8 * k));
           { static int s_t = -1; if (s_t < 0) s_t = getenv("SPU_LSREAD_TRACE") ? 1 : 0;
-            static int n = 0;
+            static unsigned n = 0;
             if (s_t && n++ < 8)
                 fprintf(stderr, "[spu-readls] chain 0x%08X off=0x%05X -> 0x%llX\n",
                         tid, ls_offset, (unsigned long long)v); }
@@ -2047,7 +2047,7 @@ static int64_t sys_spu_image_import_handler(ppu_context* ctx)
      * syscall in between -- something it derives from the filled struct keeps
      * it unsatisfied. Print the guest caller chain for the first few so the
      * retry loop can be identified. */
-    { static int _bt_n = 0;
+    { static unsigned _bt_n = 0;
       if (_bt_n++ < 3) {
           /* Matches func_entry in the generated ppu_recomp.h. */
           struct lv2_bt_fentry { uint64_t addr; void* func; const char* name; };

@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_write*: guest EA -> host, byte-swapped */
+#include "../../runtime/spu/tex_swatch.h"   /* tex_swatch_wrote: a write through a host pointer (LD_TEX_SWATCH) */
 #include <stddef.h>   /* offsetof */
 #include "../guest_struct.h"   /* GUEST_EA, guest_struct_load/store */
 
@@ -428,6 +429,7 @@ s32 cellGifDecDecodeData(CellGifDecMainHandle mainHandle,
         }
 
         memcpy(GUEST_PTR(data, u8*), pixels, total);
+        tex_swatch_wrote((uint32_t)(uintptr_t)data, total);
         stbi_image_free(pixels);
 
         printf("[cellGifDec]   decoded %ux%u (%u bytes)\n", (u32)w, (u32)h, total);

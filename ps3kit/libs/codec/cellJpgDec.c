@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_write32 (BE store into guest) */
+#include "../../runtime/spu/tex_swatch.h"   /* tex_swatch_wrote: a write through a host pointer (LD_TEX_SWATCH) */
 #include <stddef.h>   /* offsetof */
 
 /* vm_base: base pointer for the PS3 guest address space */
@@ -488,6 +489,7 @@ s32 cellJpgDecDecodeData(CellJpgDecMainHandle mainHandle,
         }
 
         memcpy(data_host, pixels, total);
+        tex_swatch_wrote(data_addr, total);
         stbi_image_free(pixels);
 
         printf("[cellJpgDec]   decoded %ux%u (%u bytes) -> guest 0x%08X\n",

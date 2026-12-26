@@ -395,10 +395,10 @@ static void ts_unlock(void) { InterlockedExchange(&s_ts_lock, 0); }
 static void ts_bits_clear(uint32_t ea, uint8_t m)
 {
     extern uint8_t* vm_base;
-    spu_lockline_lock();
+    spu_lockline_lock_only(ea, 1u);   /* v01.00 (SPU_LL_ONELINE): this byte's line, not every stripe */
     vm_base[ea] &= (uint8_t)~m;
     if (spu_coh_is_reserved(ea)) spu_coh_notify_write(ea);
-    spu_lockline_unlock();
+    spu_lockline_unlock_only(ea, 1u);
 }
 
 static void spu_taskset_mark(uint32_t taskset_ea, uint32_t t, int on)
@@ -489,8 +489,14 @@ static void spu_taskset_task_exited(uint32_t taskset_ea, uint32_t done_task)
     ts_unlock();
 }
 
+/* v00.68: SPURS tasks between the start and the end of spu_async_run (each holds a 256 KB local store and its
+ * thread's spu_context, ~300 KB of stack); spu_channels.c's unarmed-halt line prints it. */
+extern struct spu_tasks_live_line { volatile long n; char pad_[64 - sizeof(long)]; } g_spu_tasks_live_l;   /* spu_channels.c */
+#define s_tasks_live (g_spu_tasks_live_l.n)
+
 static void spu_async_run(spu_async_job* j)
 {
+    __atomic_add_fetch(&s_tasks_live, 1, __ATOMIC_RELAXED);
     spu_taskset_mark(j->taskset_ea, j->taskid, 1);
     /* Persistent per-taskset LS: acquire (+serialize) the taskset's LS, or fall
      * back to a fresh per-dispatch LS when disabled / no taskset. */
@@ -566,7 +572,7 @@ static void spu_async_run(spu_async_job* j)
                                                      j->args_ea, 23, 1, j->have_r3 ? j->r3 : 0, 0);
                 fprintf(stderr, "[cri] taskset policy RETURNED rc=%d\n", prc);
                 fflush(stderr);
-                free(ls); free(j); return;
+                free(ls); free(j); __atomic_sub_fetch(&s_tasks_live, 1, __ATOMIC_RELAXED); return;
             }
             /* YDKJ HLE cri-task path (image 22, cri_mpvps3spurs.elf): the real
              * SPURS kernel/policy would build the task's SpursTasksetContext (LS
@@ -846,6 +852,8 @@ static void spu_async_run(spu_async_job* j)
     }
     free(j);
     { extern void spu_taskset_task_ended(void); spu_taskset_task_ended(); }
+    __atomic_sub_fetch(&s_tasks_live, 1, __ATOMIC_RELAXED);
+    { extern void spu_tls_emutls_note(void); spu_tls_emutls_note(); }   /* v00.72: the kit's emutls repairs, if any */
 }
 
 #ifdef _WIN32
@@ -869,7 +877,15 @@ static DWORD WINAPI spu_async_thread(LPVOID p) {
     return 0;
 }
 #else
-static void* spu_async_thread(void* p) { ps3_host_thread_name("SPU task"); spu_async_run((spu_async_job*)p); return NULL; }
+static void* spu_async_thread(void* p)
+{
+    /* v00.71 (SPU_TLS_FRESH, spu_channels.c): before this thread's first thread-local of its own, drop an emutls array
+     * it did not make (a recycled thread's leftover). */
+    { extern void spu_tls_fresh_thread(const char*); spu_tls_fresh_thread("SPU task"); }
+    ps3_host_thread_name("SPU task");
+    spu_async_run((spu_async_job*)p);
+    return NULL;
+}
 #endif
 
 #include "spu_stask.inc"   /* stask: ST_FPC / ST_POOL / ST_API_SPIN (all off by default) */
@@ -984,9 +1000,19 @@ static volatile unsigned long long s_parked_t_ms[SPU_PARKED_MAX];
 static _Thread_local uint32_t s_diag_link;
 void spu_taskset_note_wait_link(uint32_t link) { s_diag_link = link; }
 
+/* v01.00, SPU_PARKED_FILTER (default on; =0: every commit looks through s_parked): spu_taskset_line_committed runs
+ * after every PUTLLC / PUTLLUC of every SPU and read all 64 entries (8 cache lines the parking tasks write) to find
+ * that the line is no parked taskset's -- the render jobs' never are. One bit per hash of the signalled bitset's
+ * line of every taskset a task ever parked on, set before the entry and never cleared (a title has a handful of
+ * tasksets): a clear bit means no entry can match. */
+static volatile uint64_t s_parked_lines;
+static int s_parked_filter = -1;
+static inline uint64_t parked_line_bit(uint32_t line) { return 1ull << (((line >> 7) * 2654435761u) >> 26); }
 void spu_taskset_parked_add(uint32_t taskset_ea, uint32_t taskId, uint32_t wait_obj)
 {
     uint64_t key = ((uint64_t)taskset_ea << 32) | (uint64_t)(taskId + 1);
+    { const uint64_t b = parked_line_bit((taskset_ea + CSTS_SIGNALLED) & ~127u);
+      if (!(s_parked_lines & b)) __atomic_fetch_or(&s_parked_lines, b, __ATOMIC_SEQ_CST); }
     extern unsigned long long ps3_ms_now(void);
     for (int i = 0; i < SPU_PARKED_MAX; i++)
         if (s_parked[i] == 0) { s_parked_obj[i] = wait_obj; s_parked_link[i] = s_diag_link; s_parked_t_ms[i] = ps3_ms_now();
@@ -1150,6 +1176,8 @@ void spu_taskset_signal_task(uint32_t taskset_ea, uint32_t taskId)
  * re-checks. */
 void spu_taskset_line_committed(uint32_t line)
 {
+    if (__builtin_expect(s_parked_filter < 0, 0)) { const char* e = getenv("SPU_PARKED_FILTER"); s_parked_filter = !(e && e[0] == '0'); }
+    if (s_parked_filter && !(s_parked_lines & parked_line_bit(line))) return;
     for (int i = 0; i < SPU_PARKED_MAX; i++) {
         const uint64_t k = s_parked[i];
         if (!k || (((uint32_t)(k >> 32) + CSTS_SIGNALLED) & ~127u) != line) continue;
@@ -1267,7 +1295,7 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
     { extern unsigned long long ps3_ms_now(void);
       unsigned long long _now = ps3_ms_now();
       spu_diag_note(0, taskset_ea, taskId, s_diag_link, s_wait_exit_ms ? (uint32_t)(_now - s_wait_exit_ms) : 0u);
-      static int _n = 0; if (_n++ < 200 || (_n % 500) == 0)
+      static unsigned _n = 0; if (_n++ < 200 || (_n % 500) == 0)
         fprintf(stderr, "[spu_workload] WAIT_SIGNAL#%d enter task=%u taskset=0x%08X ran=%llums\n",
                 _n, taskId, taskset_ea,
                 s_wait_exit_ms ? (_now - s_wait_exit_ms) : 0ull); }
@@ -1547,7 +1575,18 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     int prc = EINVAL;
-    if (pthread_attr_setstacksize(&attr, 256u << 20) == 0)
+    size_t stack_bytes = 256u << 20;
+#if defined(__PROSPERO__)
+    /* v00.72 SPU_TASK_STACK=libkernel (A/B, default sdk): the PS5 kit cuts the 256 MB request to just under 2 MiB, which
+     * the SDK's pthread_create wrap serves from its cache of direct-memory stacks, given out again once its reaper has
+     * joined the thread that had it (and lost for good when that thread's key destructors never run: v00.69-71's 446
+     * dead threads). Exactly 2 MiB instead goes to libkernel's own stacks (flexible memory, about 2 MiB per live task):
+     * no cache, no reaper. */
+    { static int s_lk = -1;
+      if (s_lk < 0) { const char* e = getenv("SPU_TASK_STACK"); s_lk = e && !strcmp(e, "libkernel"); }
+      if (s_lk) stack_bytes = (size_t)2 << 20; }
+#endif
+    if (pthread_attr_setstacksize(&attr, stack_bytes) == 0)
         prc = pthread_create(&th, &attr, spu_async_thread, j);
     pthread_attr_destroy(&attr);
     /* A host that will not reserve that much still gets the thread, on the

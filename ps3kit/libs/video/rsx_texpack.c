@@ -626,7 +626,7 @@ int rsx_texpack_find(u64 hash, u32 orig_w, u32 orig_h, u32 orig_mips, int same_s
         chain_level(ch.w, ch.h, first, &lw, &lh, &off); t -= (((u64)lw * 4 + 255) & ~255ull) * lh + 512; first++;
     }
     if (first) {
-        static int logged;
+        static unsigned logged;
         chain_level(ch.w, ch.h, first, &lw, &lh, &off);
         if (logged++ < 8)
             fprintf(stderr, "[tex-pack] %016llx.png %ux%u too big to upload at once: drawn at %ux%u%c",

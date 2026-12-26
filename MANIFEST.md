@@ -1,5 +1,10 @@
 # Manifest: what this source release contains, and what was left out
 
+> This file describes the PC release this work started from. The PS5 repository adds `ps5/` (toolchain, platform layer, patches),
+> `scripts/`, `docs/` and the PS5 work inside `ps3kit/` and `ascension/`. Left out in the same way: everything made from the game
+> (`ascension/src/`, `ascension/meta/spu/`, `*_gen.h`, `ibl_*.h`, `edge_hle_merged*.c`, `spu_g6_routines.c`, the shader pack, the
+> trophy set) and any built title.
+
 Made on 2026-11-14 from the author's development tree (the state of 0.1.31,
 the last release). Layout:
 

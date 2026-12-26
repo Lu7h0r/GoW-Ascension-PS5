@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_write*: guest EA -> host, byte-swapped */
+#include "../../runtime/spu/tex_swatch.h"   /* tex_swatch_wrote: a write through a host pointer (LD_TEX_SWATCH) */
 
 /* ---------------------------------------------------------------------------
  * Platform socket abstraction
@@ -690,6 +691,7 @@ s32 cellHttpRecvResponse(CellHttpTransId transId, void* buf, u32 size,
         if (copy > size)
             copy = size;
         memcpy(GUEST_PTR(buf, void*), t->body_overflow, copy);
+        tex_swatch_wrote((uint32_t)(uintptr_t)buf, copy);
         filled += copy;
         t->body_received += copy;
 
@@ -724,6 +726,7 @@ s32 cellHttpRecvResponse(CellHttpTransId transId, void* buf, u32 size,
          * it); recv() into the raw value wrote to the host address of the same
          * number whenever a body outgrew the header read. */
         int n = recv(t->sock, GUEST_PTR(buf, char*) + filled, (int)want, 0);
+        if (n > 0) tex_swatch_wrote((uint32_t)(uintptr_t)buf + filled, (uint32_t)n);
         if (n < 0) {
             /* Error - if we already have some data, return it */
             if (filled > 0)

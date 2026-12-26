@@ -18,7 +18,19 @@
  *   LD_MENU_SCRIPT=<list>   tests: "t=80:open,t=82:shot,t=84:down,t=85:right,t=90:set:sharpen=0,t=110:close"
  *                           (',' or ';' between events; t = seconds since the first frame; actions open close up
  *                           down left right ok shot set:<key>=<value> sel:<key> lang:<code>). With a script the
- *                           panel ignores the pad and the keys.
+ *                           panel ignores the pad and the keys until the script's last event.
+ *   LD_MENU_COMBO=0         L1+L2+L3+R1+R2+R3 held together does not open / close it (default: it does, after
+ *                           LD_MENU_COMBO_MS, default 150; what the game is spared of the chord: cellPad_menu.h)
+ *
+ * The consoles (PS3RECOMP_VKD3D: PS4 / PS5; the quick menu, 2026-12-03): no keyboard, so L1+L2+L3+R1+R2+R3 or SELECT
+ * (the touch pad) held opens it; its text is drawn by the POSIX GDI (runtime/platform/win32_gdi_posix.inc, built-in
+ * faces). What only the PC has is left out (AMD FSR 3.1's DLLs, the keyboard's and the Xbox pad's keys in the hints);
+ * the consoles get the "Upscaler" row (k_menu_upscalers: one line per option, the FSR work's hook) and the
+ * "Diagnostics" page (the kit's profiler, the [perf] / [fps] lines, the [hitch] lines: every diagnostic has an off
+ * switch here). Their settings file (PS3_INGAME_SETTINGS; the platform's default /data/GOWA/settings.ini: "key=value"
+ * lines, the keys the launcher's) keeps every choice: ld_menu_settings_boot takes it in at boot, after env.txt and
+ * before the platform's defaults (env.txt wins over the file, the file over the defaults); a row that env.txt sets
+ * says so (LD_MENU_PINNED).
  *
  * Never opened: one key check and one flag read per presented frame. While it is open the game's pad is neutral
  * (cellPad_menu.h). The game is paused only through its own pause button: holding SELECT hands the game one short
@@ -47,6 +59,10 @@ void cellPad_menu_select_counters(long long* withheld, long long* taps, long lon
                                   long long* pause_reads);
 void cellGcm_set_flip_pace(double fps);
 double cellGcm_flip_pace_fps(void);
+/* L1+L2+L3+R1+R2+R3 (cellPad_menu.h): the request to open; whether the chord is on (LD_MENU_COMBO) and its hold time */
+extern volatile long g_pad_menu_combo_req;
+int cellPad_menu_combo(int* ms);
+void cellPad_menu_combo_counters(long long* strip_reads, long long* pend_reads, long long* taps, long long* opens);
 /* Esc belongs to the panel while it is open (rsx_host_window.h reads it in the window procedure). */
 __declspec(selectany) volatile long g_rsx_menu_owns_esc;
 
@@ -56,8 +72,30 @@ int ascension_patch_set(const char* name, int on);
 int ld_menu_patch_set_none(const char* name, int on) { (void)name; (void)on; return -1; }
 #pragma comment(linker, "/alternatename:ascension_patch_set=ld_menu_patch_set_none")
 
+/* The consoles (the PS4 / PS5 build: vkd3d, no Windows): no keyboard, no AMD FSR 3 DLLs; the Diagnostics page. */
+#if defined(PS3RECOMP_VKD3D) && !defined(_WIN32)
+#define LD_MENU_CONSOLE 1
+/* the kit's hot-spot profiler (ps4-kit ps4_kit_diag.h; the PS5: ps5/kit/ps5_kit.c), weak: without it, no row */
+void ps4_hot_profiler_set_enabled(int on) __attribute__((weak));
+int ps4_hot_profiler_enabled(void) __attribute__((weak));
+#define LD_MENU_SEP "/"
+#else
+#define LD_MENU_CONSOLE 0
+#define LD_MENU_SEP "\\"
+#endif
+/* v00.93: the PS5 has FSR 3 anti-aliasing of its own (rsx_fsr3_ps5.h, AMD's code built in, no DLLs): the
+ * "AMD FSR 3.1" row with Off / Anti-aliasing (frame generation is the Upscaler row's there), switched while
+ * playing, camera motion only (the motion-blur patch stays as the game was started) */
+#if defined(__PROSPERO__)
+#define LD_MENU_PS5_AA 1
+#else
+#define LD_MENU_PS5_AA 0
+#endif
+
 static int ld_fgui_usable(void);   /* ovl3: the overlay's own layer under frame generation (below) */
-enum { MR_FSR, MR_SMAA, MR_SHARP, MR_VIB, MR_VSYNC, MR_CAP, MR_PERF, MR_RS, MR_ANISO, MR_SHADOW, MR_N };
+enum { MR_FSR, MR_SMAA, MR_SHARP, MR_VIB, MR_VSYNC, MR_CAP, MR_PERF, MR_RS, MR_ANISO, MR_SHADOW,
+       MR_UPSCALER, MR_PROF, MR_PERFLOG, MR_HITCH,   /* the quick menu (2026-12-03): the consoles' rows */
+       MR_N };
 typedef struct { const char* val; const char* text; } ld_menu_choice;
 /* The launcher's keys and values (launcher/app/config.py: FSR_MODES, ON_OFF, SHARPEN_LEVELS, VIBRANCE_LEVELS,
  * FPS_CAPS, RENDER_SCALES, ANISO_LEVELS); the texts are short forms of the launcher's. */
@@ -65,7 +103,7 @@ static const ld_menu_choice k_menu_fsr[] = { {"0", "Off"}, {"aa", "Anti-aliasing
 static const ld_menu_choice k_menu_onoff[] = { {"0", "Off"}, {"1", "On"} };
 static const ld_menu_choice k_menu_sharp[] = { {"0", "Off"}, {"40", "40%"}, {"60", "60%"}, {"80", "80%"}, {"100", "100%"} };
 static const ld_menu_choice k_menu_vib[] = { {"0", "Off"}, {"25", "Low"}, {"50", "Medium"}, {"75", "High"}, {"100", "Very high"} };
-/* ovl3 (user, 2026-11-21: "locked 120"): 30 / 60 / 120 (experimental, a real limit on the same pacer as 60) / no limit;
+/* ovl3: 30 / 60 / 120 (experimental, a real limit on the same pacer as 60) / no limit;
  * a game started with the launcher's 40 or 45 shows that value until another is picked */
 static const ld_menu_choice k_menu_cap[] = { {"30", "30 FPS"}, {"60", "60 FPS"}, {"120", "120 FPS (experimental)"},
                                              {"0", "Unlocked (no limit)"} };
@@ -77,6 +115,40 @@ int cellPad_no_shadows(void);            /* libs/input/cellPad.c: PS3_NO_SHADOWS
 void cellPad_set_no_shadows(int on);
 int cellPad_no_shadows_ok(void);         /* 0: the word is not 0/1 (another eboot): the row is grey */
 static const ld_menu_choice k_menu_aniso[] = { {"0", "The game's"}, {"2", "2x"}, {"4", "4x"}, {"8", "8x"}, {"16", "16x"} };
+/* The consoles (the quick menu, 2026-12-03). Frame-rate limits: none, 30, 40, 45, 60, live (cellGcm_set_flip_pace).
+ * Internal resolution: whole times of 1280 x 720 (the renderer rounds a percentage up to whole times: 150 drew at
+ * 2x), no 5K. The hitch log: LD_HITCH_MS off / its default. */
+static const ld_menu_choice k_menu_cap_c[] = { {"0", "Unlocked (no limit)"}, {"30", "30 FPS"}, {"40", "40 FPS"}, {"45", "45 FPS"},
+                                               {"60", "60 FPS"} };
+static const ld_menu_choice k_menu_rs_c[] = { {"100", "HD - 1280 x 720"}, {"200", "2K - 2560 x 1440"}, {"300", "4K - 3840 x 2160"} };
+static const ld_menu_choice k_menu_hitch[] = { {"0", "Off"}, {"40", "On"} };
+
+/* ---- the Upscaler row (the consoles): one line per option -------------------------------------------------------
+ * The hook for the upscaling work (FSR 1 / FSR 3 frame generation on the consoles). An option is the value saved
+ * under the key "upscaler" (and handed to the next start as LD_UPSCALER=<value>, ld_menu_settings_boot), the text the
+ * row shows (ML() translates it when k_menu_tr has it) and the line under the panel. The first option is what runs
+ * without LD_UPSCALER. Adding an option is one line here. How the choice goes live is the upscaler's, given by its
+ * code (included before this file) as
+ *   #define LD_UPSCALER_API 1
+ *   int ld_upscaler_set(const char* val, const char** why);  at a frame's end (after its Present, nothing recorded yet:
+ *        ld_menu_after_present): 1 = live now, 0 = used after a restart, -1 = not possible now (*why: a line for the
+ *        panel, English); for 0 and -1 the choice stays saved for the next start
+ *   const char* ld_upscaler_get(void);  the option running now (NULL: as the game started)
+ * Without it the option the game started with is the one running, and any other is AFTER RESTART. */
+typedef struct { const char* val; const char* text; const char* desc; } ld_menu_upscaler;
+static const ld_menu_upscaler k_menu_upscalers[] = {
+    { "off", "Bilinear + sharpening", "The picture is scaled to the screen with bilinear filtering, then sharpened (Image page)." },
+#if defined(__PROSPERO__)   /* the PS5's (rsx_fsr3_ps5.h, rsx_fsr1_ps5.h: LD_UPSCALER_API) */
+    { "fsr1", "AMD FSR 1", "EASU upscaling to the screen, then RCAS sharpening. Takes a restart unless the game started with it." },
+    { "fsr3fg", "FSR 3 frame gen 2x", "AMD FSR 3: one generated frame between real ones (120 Hz screen). About half a frame of delay." },
+    { "fsr3fg3", "FSR 3 frame gen 3x", "AMD FSR 3: game held to 40 fps, 120 shown (two generated per real one). Needs a 120 Hz screen." },
+#endif
+};
+#define LD_MENU_UPS_N ((int)(sizeof k_menu_upscalers / sizeof k_menu_upscalers[0]))
+#if !defined(LD_UPSCALER_API)
+static int ld_upscaler_set(const char* val, const char** why) { (void)val; *why = ""; return 0; }
+static const char* ld_upscaler_get(void) { return NULL; }
+#endif
 
 typedef struct {
     const char* label; const char* key; const ld_menu_choice* ch; int n;
@@ -84,6 +156,7 @@ typedef struct {
     int cur;           /* the chosen entry; -1: the value the game started with is not in the list */
     int changed;       /* changed in this session: written to the settings file */
     char custom[24];   /* what to show for cur = -1 */
+    int pinned;        /* env.txt sets its switch at every start (LD_MENU_PINNED, the consoles) */
 } ld_menu_row;
 
 static struct {
@@ -115,8 +188,12 @@ static struct {
     ID3D12PipelineState* pso_plain;     /* the same draw without blending (into the frame-generation layer) */
     u32 tex_bw, tex_bh, req_bw, req_bh; /* the swap-chain size the picture was made / asked for */
     unsigned long long anim_us, close_us; float fade_now, fade_close;
+    /* the quick menu (2026-12-03) */
+    int chord_armed; unsigned long long chord_since;   /* L1+L2+L3+R1+R2+R3 while open: let go once, then held */
+    int ups_req, ups_start, ups_live; char ups_why[160]; /* the upscaler: asked for (-1 none), started with, running */
 } s_menu = { 0 };
 
+static int ld_menu_is_open(void) { return s_menu.open; }   /* the About line hides under the panel */
 static int ld_menu_enabled(void)
 {
     static int on = -1;
@@ -357,6 +434,109 @@ static const ld_menu_tr k_menu_tr[] = {   /* generated by host/ovl/tools/ovl4_tr
     { "Not available: this game version has no shadow switch.",
       "No disponible: esta versi\xC3\xB3n del juego no tiene este interruptor.",
       "Indispon\xC3\xADvel: esta vers\xC3\xA3o do jogo n\xC3\xA3o tem esta op\xC3\xA7\xC3\xA3o." },
+    /* the quick menu (2026-12-03): the consoles, the chord, Diagnostics, the upscaler */
+    { "%s, hold SELECT, or L1+L2+L3+R1+R2+R3: this panel",
+      "%s, mant\xC3\xA9n SELECT o L1+L2+L3+R1+R2+R3: este panel",
+      "%s, segure SELECT ou L1+L2+L3+R1+R2+R3: este painel" },
+    { "Hold SELECT (touch pad) or L1+L2+L3+R1+R2+R3: this panel",
+      "Mant\xC3\xA9n SELECT (panel t\xC3\xA1" "ctil) o L1+L2+L3+R1+R2+R3: este panel",
+      "Segure SELECT (touchpad) ou L1+L2+L3+R1+R2+R3: este painel" },
+    { "Hold SELECT (touch pad): this panel",
+      "Mant\xC3\xA9n SELECT (panel t\xC3\xA1" "ctil): este panel",
+      "Segure SELECT (touchpad): este painel" },
+    { "Diagnostics",
+      "Diagn\xC3\xB3stico",
+      "Diagn\xC3\xB3stico" },
+    { "Profiler",
+      "Perfilador",
+      "Perfilador" },
+    { "The kit's hot-spot profiler: profile.log every 10 s. It slows the game while on.",
+      "El perfilador del kit: profile.log cada 10 s. Ralentiza el juego mientras est\xC3\xA1 activo.",
+      "O perfilador do kit: profile.log a cada 10 s. Deixa o jogo mais lento enquanto ligado." },
+    { "Performance log",
+      "Registro de rendimiento",
+      "Log de desempenho" },
+    { "[perf] and [fps] lines in the log every 5 s.",
+      "L\xC3\xADneas [perf] y [fps] en el registro cada 5 s.",
+      "Linhas [perf] e [fps] no log a cada 5 s." },
+    { "Hitch log",
+      "Registro de tirones",
+      "Log de travadas" },
+    { "A [hitch] line in the log for every frame that takes too long.",
+      "Una l\xC3\xADnea [hitch] en el registro por cada fotograma que tarda demasiado.",
+      "Uma linha [hitch] no log para cada quadro que demora demais." },
+    { "Upscaler",
+      "Escalador",
+      "Upscaler" },
+    { "Bilinear + sharpening",
+      "Bilineal + nitidez",
+      "Bilinear + nitidez" },
+    { "The picture is scaled to the screen with bilinear filtering, then sharpened (Image page).",
+      "La imagen se escala a la pantalla con filtro bilineal y luego se le da nitidez (p\xC3\xA1gina Imagen).",
+      "A imagem \xC3\xA9 escalada para a tela com filtro bilinear e depois fica mais n\xC3\xADtida (p\xC3\xA1gina Imagem)." },
+    { "No limit: as many frames as the console can make.",
+      "Sin l\xC3\xADmite: tantos fotogramas como pueda la consola.",
+      "Sem limite: tantos quadros quanto o console conseguir." },
+    { "On a 60 Hz screen 40 and 45 FPS cannot be shown evenly.",
+      "En una pantalla de 60 Hz, 40 y 45 FPS no se muestran de forma uniforme.",
+      "Em uma tela de 60 Hz, 40 e 45 FPS n\xC3\xA3o s\xC3\xA3o exibidos de forma uniforme." },
+    { "On: each frame waits for the screen. Off: a frame the screen cannot take yet is skipped.",
+      "Activado: cada fotograma espera a la pantalla. Desactivado: se salta el fotograma que la pantalla a\xC3\xBAn no puede mostrar.",
+      "Ligado: cada quadro espera a tela. Desligado: o quadro que a tela ainda n\xC3\xA3o pode mostrar \xC3\xA9 pulado." },
+    { "env.txt sets this at every start: a change here lasts until the game restarts.",
+      "env.txt lo fija en cada inicio: un cambio aqu\xC3\xAD dura hasta reiniciar el juego.",
+      "O env.txt define isso a cada in\xC3\xAD" "cio: uma mudan\xC3\xA7" "a aqui dura at\xC3\xA9 reiniciar o jogo." },
+    { "NOT saved: no settings file (PS3_INGAME_SETTINGS)",
+      "NO se guarda: no hay archivo de ajustes (PS3_INGAME_SETTINGS)",
+      "N\xC3\x83O \xC3\xA9 salvo: sem arquivo de ajustes (PS3_INGAME_SETTINGS)" },
+    { "Not possible now: used after a restart.",
+      "No es posible ahora: se usa al reiniciar.",
+      "N\xC3\xA3o \xC3\xA9 poss\xC3\xADvel agora: vale ao reiniciar." },
+    { "About",
+      "Acerca de",
+      "Sobre" },   /* v00.90: the About page */
+    { "PS5 port by",
+      "Port de PS5 por",
+      "Port de PS5 por" },   /* v00.90: the About page */
+    { "PS4 port by",
+      "Port de PS4 por",
+      "Port de PS4 por" },   /* v00.90: the About page */
+    { "Version",
+      "Versi\xC3\xB3n",
+      "Vers\xC3\xA3o" },   /* v00.90: the About page */
+    { "Console",
+      "Consola",
+      "Console" },   /* v00.90: the About page */
+    { "Based on",
+      "Basado en",
+      "Baseado em" },   /* v00.90: the About page */
+    { "Thanks for playing!",
+      "\xC2\xA1Gracias por jugar!",
+      "Obrigado por jogar!" },   /* v00.90: the About page */
+    { "Not with frame generation: set the Upscaler to FSR 1 or Off first.",
+      "No con la generaci\xC3\xB3n de fotogramas: pon antes el Escalador en FSR 1 o Desactivado.",
+      "N\xC3\xA3o com a gera\xC3\xA7\xC3\xA3o de quadros: ponha antes o Upscaler em FSR 1 ou Desligado." },   /* v00.93: PS5 FSR AA */
+    { "Needs the full internal resolution, or the Upscaler Off and a restart.",
+      "Necesita la resoluci\xC3\xB3n interna completa, o el Escalador desactivado y reiniciar.",
+      "Precisa da resolu\xC3\xA7\xC3\xA3o interna completa, ou o Upscaler desligado e reiniciar." },   /* v00.93 */
+    { "Smoother edges than SMAA; costs about 10 FPS (54 -> 45 in a town scene).",
+      "Bordes m\xC3\xA1s suaves que SMAA; cuesta unos 10 FPS (54 -> 45 en una escena de ciudad).",
+      "Bordas mais suaves que o SMAA; custa uns 10 FPS (54 -> 45 numa cena de cidade)." },   /* v00.93 */
+    { "Off. FSR 3 smooths edges better than SMAA, about 10 FPS slower; switches at once.",
+      "Desactivado. FSR 3 suaviza los bordes mejor que SMAA, unos 10 FPS m\xC3\xA1s lento; cambia al instante.",
+      "Desligado. O FSR 3 suaviza as bordas melhor que o SMAA, uns 10 FPS mais lento; muda na hora." },   /* v00.93 */
+    { "Not with FSR 3 anti-aliasing: set AMD FSR 3.1 to Off first.",
+      "No con el antialiasing FSR 3: pon antes AMD FSR 3.1 en Desactivado.",
+      "N\xC3\xA3o com o anti-aliasing FSR 3: ponha antes o AMD FSR 3.1 em Desligado." },   /* v00.93 */
+    { "FSR needs the 'Disable SPU MLAA' patch (PS3_PATCHES in env.txt).",
+      "FSR necesita el parche 'Disable SPU MLAA' (PS3_PATCHES en env.txt).",
+      "O FSR precisa do patch 'Disable SPU MLAA' (PS3_PATCHES no env.txt)." },   /* v00.93 */
+    { "Nothing to enlarge: the game renders at the screen's size. Sharpening only (Image page).",
+      "Nada que ampliar: el juego se dibuja al tama\xC3\xB1o de la pantalla. Solo nitidez (p\xC3\xA1gina Imagen).",
+      "Nada a ampliar: o jogo desenha no tamanho da tela. S\xC3\xB3 nitidez (p\xC3\xA1gina Imagem)." },   /* v00.94 */
+    { "FSR anti-aliasing could not start in this session (see the log).",
+      "El antialiasing FSR no pudo arrancar en esta sesi\xC3\xB3n (ver el registro).",
+      "O anti-aliasing FSR n\xC3\xA3o p\xC3\xB4" "de iniciar nesta sess\xC3\xA3o (veja o log)." },   /* v00.93 */
 };
 static const char* ML(const char* en)
 {
@@ -371,6 +551,55 @@ static void ld_menu_set_lang(const char* code)
     s_menu.dirty = 1;
 }
 
+/* ---- the quick menu's rows (2026-12-03) ------------------------------------------------------------------------- */
+static int ld_menu_prof_ok(void)   /* the kit's profiler is in this build */
+{
+#if LD_MENU_CONSOLE
+    return ps4_hot_profiler_set_enabled != NULL && ps4_hot_profiler_enabled != NULL;
+#else
+    return 0;
+#endif
+}
+/* Whether this build shows row id: the PC has AMD FSR 3.1, the consoles the upscaler and the Diagnostics page. */
+static int ld_menu_row_shown(int id)
+{
+    switch (id) {
+    case MR_FSR: return !LD_MENU_CONSOLE || LD_MENU_PS5_AA;
+    case MR_UPSCALER: case MR_PERFLOG: case MR_HITCH: return LD_MENU_CONSOLE;
+    case MR_PROF: return ld_menu_prof_ok();
+    default: return 1;
+    }
+}
+static int ld_menu_ups_find(const char* v)
+{
+    for (int i = 0; v && i < LD_MENU_UPS_N; i++) if (!strcmp(k_menu_upscalers[i].val, v)) return i;
+    return -1;
+}
+static int ld_menu_ups_running(void)   /* the upscaler option running now (-1: one this table does not list) */
+{
+    const char* r = ld_upscaler_get();
+    return r ? ld_menu_ups_find(r) : s_menu.ups_live;
+}
+static void ld_menu_save(void);
+/* At a frame's end (ld_menu_after_present): the upscaler option asked for. */
+static void ld_menu_ups_apply(void)
+{
+    const int i = s_menu.ups_req;
+    s_menu.ups_req = -1;
+    if (i < 0 || i >= LD_MENU_UPS_N) return;
+    const char* why = "";
+    int r = ld_upscaler_set(k_menu_upscalers[i].val, &why);
+#if !defined(LD_UPSCALER_API)
+    r = i == s_menu.ups_start;   /* nothing to switch: the option the game started with is the one running */
+#endif
+    s_menu.ups_why[0] = 0;
+    if (r > 0) s_menu.ups_live = i;
+    else if (r < 0) snprintf(s_menu.ups_why, sizeof s_menu.ups_why, "%s", why && why[0] ? why : "Not possible now: used after a restart.");
+    fprintf(stderr, "[menu] upscaler %s: %s\n", k_menu_upscalers[i].val,
+            r > 0 ? "live now" : r == 0 ? "at the next start" : "not possible now (kept for the next start)");
+    s_menu.dirty = 1;
+}
+
 /* ---- what is live right now ------------------------------------------------------------------------------------ */
 static int ld_menu_fsr_live(void)   /* 0 off, 1 anti-aliasing, 2 frame generation */
 {
@@ -380,12 +609,19 @@ static int ld_menu_fsr_live(void)   /* 0 off, 1 anti-aliasing, 2 frame generatio
 static int ld_menu_fsr_ok(int mode)
 {
     if (mode == 0) return 1;
+    if (LD_MENU_PS5_AA) return mode == 1 && s_menu.p_mlaa;   /* the PS5: anti-aliasing only (built in) */
     if (!s_menu.fsr_dll || !s_menu.p_mlaa) return 0;
     return mode == 1 ? 1 : s_menu.p_unlock;
 }
 /* Anti-aliasing can be switched on while playing: 1, else 0 and why. */
 static int ld_menu_aa_live_ok(const char** why)
 {
+#if LD_MENU_PS5_AA   /* the PS5: not with frame generation; the render at the back buffers' size */
+    if (s_fsr3.on && !s_fsr3.user_off) { *why = "Not with frame generation: set the Upscaler to FSR 1 or Off first."; return 0; }
+    if (g.width * g_ld_rs != s_fsr3.w || g.height * g_ld_rs != s_fsr3.h) {
+        *why = "Needs the full internal resolution, or the Upscaler Off and a restart."; return 0; }
+    *why = ""; return 1;
+#endif
     if (ascension_patch_on("Disable Motion Blur") > 0 && !s_menu.can_patch) {
         *why = "FSR needs the game's motion blur, off in this session: after a restart."; return 0; }
     if (s_fsr3.on && (g.width * g_ld_rs != s_fsr3.w || g.height * g_ld_rs != s_fsr3.h)) {
@@ -404,6 +640,25 @@ static double ld_menu_user_cap(void)
 static int ld_menu_aa_on(void)
 {
     const char* why = "";
+#if LD_MENU_PS5_AA   /* the PS5 (rsx_fsr3_ps5.h fsr3_aa_setup): camera motion only, the blur patch untouched */
+    if (!ld_menu_aa_live_ok(&why)) { snprintf(s_menu.fsr_why, sizeof s_menu.fsr_why, "%s", why); return 0; }
+    ld_flush(LD_FLUSH_READBACK);   /* everything recorded and queued is done */
+    if (!g.ready) return 0;
+    { const unsigned rw = g.width * g_ld_rs, rh = g.height * g_ld_rs;
+      const unsigned long long t0 = fsr3_now_us();
+      if (!fsr3_aa_setup(g.dev, g.queue, rw, rh, s_fsr3.w, s_fsr3.h, &why)) {
+          snprintf(s_menu.fsr_why, sizeof s_menu.fsr_why, "%s", why[0] ? why : "FSR anti-aliasing could not start in this session (see the log).");
+          return 0;
+      }
+      s_fsr3.have = 0; s_fsr3.have_prev = 0; s_fsr3.up_prev_ok = 0; s_fsr3.obj_seen = 0; s_fsr3.novel_scene = 0;
+      s_fsr3.jit_advance = 0;
+      s_hole.on = -1;        /* hole fill: FSR's jitter opens holes at 1x too */
+      s_reuse.valid = 0;     /* reused draws carry the old (unjittered) transform */
+      s_menu.fsr_why[0] = 0;
+      fprintf(stderr, "[menu] FSR anti-aliasing switched ON at frame %u (%ux%u, moving objects %s; %.0f ms)\n", g_ld_frames, rw, rh,
+              s_fsr3.obj_on ? "from the velocity draws" : "camera motion only", (double)(fsr3_now_us() - t0) / 1000.0); }
+    return 1;
+#endif
     if (!ld_menu_aa_live_ok(&why)) { snprintf(s_menu.fsr_why, sizeof s_menu.fsr_why, "%s", why); return 0; }
     ld_flush(LD_FLUSH_READBACK);   /* everything recorded and queued is done */
     if (!g.ready) return 0;
@@ -441,6 +696,15 @@ static int ld_menu_aa_on(void)
 }
 static void ld_menu_aa_off(void)
 {
+#if LD_MENU_PS5_AA   /* the PS5: SMAA again; AMD's contexts stay made for the next switch-on (fsr3_scale_shutdown) */
+    if (!s_fsr3.scale_on) return;
+    ld_flush(LD_FLUSH_READBACK);
+    if (!g.ready) return;
+    fsr3_scale_shutdown();
+    s_hole.on = -1; s_reuse.valid = 0;
+    fprintf(stderr, "[menu] FSR anti-aliasing switched OFF at frame %u\n", g_ld_frames);
+    return;
+#endif
     if (!s_fsr3.upout && !s_fsr3.scale_on) return;
     ld_flush(LD_FLUSH_READBACK);
     if (!g.ready) return;
@@ -479,7 +743,7 @@ static void ld_menu_fsr_apply(int mode)
     const int live = ld_menu_fsr_live();
     if (mode == live) return;
     if (mode != 1) ld_menu_aa_off();
-    if (mode != 2 && s_fsr3.on && !s_fsr3.user_off) ld_menu_fg(0);
+    if (!LD_MENU_PS5_AA && mode != 2 && s_fsr3.on && !s_fsr3.user_off) ld_menu_fg(0);   /* the PS5: the Upscaler row's */
     if (mode == 1 && !s_fsr3.scale_on) {
         if (s_fsr3.upout) ld_menu_aa_off();   /* FSR's own guard switched it off earlier: start clean */
         ld_menu_aa_on();
@@ -491,7 +755,10 @@ static void ld_menu_fsr_apply(int mode)
 /* After the frame's Present, nothing recorded yet for the next one. */
 static void ld_menu_after_present(void)
 {
-    if (s_menu.state <= 0 || s_menu.fsr_req < 0) return;
+    if (s_menu.state <= 0) return;
+    if (s_menu.ups_req >= 0 || s_menu.fsr_req >= 0) lrs_wait_queue();   /* LD_SPLIT_PRESENT: the Present is made first */
+    if (s_menu.ups_req >= 0) ld_menu_ups_apply();   /* the consoles' upscaler */
+    if (s_menu.fsr_req < 0) return;
     const int mode = s_menu.fsr_req;
     s_menu.fsr_req = -1;
     const unsigned long long t0 = fsr3_now_us();
@@ -527,6 +794,15 @@ static void ld_menu_row_info(int id, char* val, size_t nval, int* grey, const ch
     const char* d = "";
     switch (id) {
     case MR_FSR:
+#if LD_MENU_PS5_AA
+        if (!s_menu.p_mlaa) { *grey = 1; w = 1; d = "FSR needs the 'Disable SPU MLAA' patch (PS3_PATCHES in env.txt)."; break; }
+        if (s_menu.fsr_req >= 0) { *tag = "SWITCHING"; d = ""; break; }
+        if (live == 2) { *grey = 1; *tag = ""; w = 1; d = "Not with frame generation: set the Upscaler to FSR 1 or Off first."; break; }
+        if (r->cur != (live == 1)) { *tag = "AFTER RESTART"; w = 1; d = s_menu.fsr_why[0] ? s_menu.fsr_why : "Used after a restart of the game."; }
+        else d = live == 1 ? "Smoother edges than SMAA; costs about 10 FPS (54 -> 45 in a town scene)."
+                           : "Off. FSR 3 smooths edges better than SMAA, about 10 FPS slower; switches at once.";
+        break;
+#endif
         if (!s_menu.fsr_dll) { *grey = 1; w = 1; d = "FSR unavailable: AMD's amd_fidelityfx_*.dll files are not beside the game."; break; }
         if (!s_menu.p_mlaa) { *grey = 1; w = 1; d = "FSR needs the 'Disable SPU MLAA' patch (launcher, Patches page)."; break; }
         if (s_menu.fsr_req >= 0) { *tag = "SWITCHING"; d = ""; break; }   /* for one frame: done at this frame's end */
@@ -552,7 +828,9 @@ static void ld_menu_row_info(int id, char* val, size_t nval, int* grey, const ch
     case MR_SHARP: d = "Sharpens the final image; too much can look grainy."; break;
     case MR_VIB: d = "Makes the colours richer."; break;
     case MR_VSYNC:
-        d = "Syncs frames to the screen: no tearing, slightly more input delay.";
+        /* the consoles' swap chain never tears: without VSync a frame that finds no free screen buffer is dropped */
+        d = LD_MENU_CONSOLE ? "On: each frame waits for the screen. Off: a frame the screen cannot take yet is skipped."
+                            : "Syncs frames to the screen: no tearing, slightly more input delay.";
         if (live == 2) { *grey = 1; *tag = ""; snprintf(val, nval, "%s", ML("On")); d = "Frame generation needs VSync."; }
         break;
     case MR_CAP:
@@ -563,8 +841,26 @@ static void ld_menu_row_info(int id, char* val, size_t nval, int* grey, const ch
         else if (r->cur >= 0 && !strcmp(r->ch[r->cur].val, "120"))
             d = "Experimental: needs a fast PC; the FPS counter's OVR line shows missed frames.";
         else if (r->cur >= 0 && !strcmp(r->ch[r->cur].val, "0"))
-            d = "No limit: as many frames as this PC and VSync allow.";
+            d = LD_MENU_CONSOLE ? "No limit: as many frames as the console can make." : "No limit: as many frames as this PC and VSync allow.";
+        else if (LD_MENU_CONSOLE && r->cur >= 0 && (!strcmp(r->ch[r->cur].val, "40") || !strcmp(r->ch[r->cur].val, "45")))
+            d = "On a 60 Hz screen 40 and 45 FPS cannot be shown evenly.";
         break;
+    case MR_UPSCALER: {
+        const int run = ld_menu_ups_running();
+        *tag = s_menu.ups_req >= 0 ? "SWITCHING" : r->cur == run ? "LIVE" : "AFTER RESTART";
+        if (s_menu.ups_req >= 0) d = "";   /* v00.94: for one frame, done at this frame's end (as the FSR row) */
+        else if (s_menu.ups_why[0] && r->cur != run) { d = s_menu.ups_why; w = 1; }
+        else if (r->cur != run) { d = "Used after a restart of the game."; w = 1; }
+        else {
+            d = r->cur >= 0 ? k_menu_upscalers[r->cur].desc : "";
+#if defined(LD_UPSCALER_NOTE)   /* v00.94: what the running option does here (FSR 1 with nothing to enlarge) */
+            { const char* n = ld_upscaler_note(); if (n) d = n; }
+#endif
+        }
+        break; }
+    case MR_PROF: d = "The kit's hot-spot profiler: profile.log every 10 s. It slows the game while on."; break;
+    case MR_PERFLOG: d = "[perf] and [fps] lines in the log every 5 s."; break;
+    case MR_HITCH: d = "A [hitch] line in the log for every frame that takes too long."; break;
     case MR_PERF: d = "Shows the frame rate and frame times on screen."; break;
     case MR_RS: d = "The resolution the game renders at: higher is sharper but slower."; break;
     case MR_ANISO: d = "Keeps textures sharp at steep angles; costs little."; break;
@@ -572,6 +868,8 @@ static void ld_menu_row_info(int id, char* val, size_t nval, int* grey, const ch
         d = "Real-time shadows. Off: the scene looks brighter and flatter."; break;
     default: break;
     }
+    /* the consoles: env.txt sets this row's switch at every start, so a change here does not outlive the session */
+    if (r->pinned && !*grey) { d = "env.txt sets this at every start: a change here lasts until the game restarts."; w = 1; }
     snprintf(why, nwhy, "%s", ML(d));
     *warn = w;
 }
@@ -590,7 +888,17 @@ static void ld_menu_apply(int id)
     case MR_CAP:   cellGcm_set_flip_pace(atof(v));                                   /* 0: no limit */
                    /* the counter's target: the limit; no limit = 60 (never 0: SPD; no OVR line for a limit that is not there) */
                    s_ld_perf_native = atof(v) > 0 ? atof(v) : 60.0; break;
-    case MR_PERF:  if (atoi(v)) { s_ld_perf_on = 1; s_ld_perf_draw = 1; } else s_ld_perf_draw = 0; break;
+    case MR_PERF:  if (atoi(v)) { s_ld_perf_on = 1; s_ld_perf_draw = 1; }
+                   else { s_ld_perf_draw = 0; if (s_ld_perf_log == 0) s_ld_perf_on = 0; }   /* no log either: not measured */
+                   break;
+    case MR_UPSCALER: s_menu.ups_req = r->cur; s_menu.ups_why[0] = 0; break;           /* at this frame's end */
+#if LD_MENU_CONSOLE
+    case MR_PROF:  if (ld_menu_prof_ok()) ps4_hot_profiler_set_enabled(atoi(v) != 0); break;
+#endif
+    case MR_PERFLOG: s_ld_perf_log = atoi(v) != 0;                                     /* [perf] / [fps] lines */
+                   s_ld_perf_on = s_ld_perf_log || s_ld_perf_draw; break;
+    case MR_HITCH: if (atoi(v) > 0 && g_ld_hitch_ms <= 0) s_ld_hitch_reprime = 1;      /* [hitch] lines: 0 off */
+                   g_ld_hitch_ms = atoi(v); break;
     case MR_ANISO: (void)ld_aniso_override();                                         /* read once before it is set */
                    s_ld_aniso_v = atoi(v) < 2 ? 0 : atoi(v);
                    s_reuse.valid = 0;       /* the level is part of the sampler key: the next draws ask for new states */
@@ -603,6 +911,7 @@ static void ld_menu_save(void);
 /* dir: -1 / +1 = the entry before / after; to >= 0: that entry. 1 when the row changed. */
 static int ld_menu_change(int id, int dir, int to)
 {
+    if (id < 0) return 0;   /* About: no option */
     ld_menu_row* r = &s_menu.row[id];
     char val[96], why[320]; int grey, warn = 0; const char* tag;
     ld_menu_row_info(id, val, sizeof val, &grey, &tag, why, sizeof why, &warn);
@@ -629,29 +938,137 @@ static int ld_menu_change(int id, int dir, int to)
 }
 
 /* ---- saving -------------------------------------------------------------------------------------------------------- */
+/* The settings file's key / value pairs: the launcher's JSON ({"format": 1, "settings": {"key": "value", ...}}) or,
+ * for a name ending in .ini (the consoles'), "key=value" lines ('#' / ';' comments). cb for each pair. */
+typedef void (*ld_menu_kv_fn)(void* ctx, const char* key, const char* val);
+static const char* ld_menu_kv_tok(const char* p, char* out, size_t cap)   /* a JSON string or a bare word */
+{
+    size_t n = 0;
+    if (*p == '"') {
+        for (p++; *p && *p != '"'; p++) {
+            if (*p == '\\' && p[1]) p++;
+            if (n + 1 < cap) out[n++] = *p;
+        }
+        if (*p == '"') p++;
+    } else
+        for (; *p && !strchr(",}: \t\r\n", *p); p++) if (n + 1 < cap) out[n++] = *p;
+    out[n] = 0;
+    return p;
+}
+static void ld_menu_kv_parse(const char* s, ld_menu_kv_fn cb, void* ctx)
+{
+    char k[32], v[64];
+    if (!strncmp(s, "\xEF\xBB\xBF", 3)) s += 3;   /* a byte-order mark (Notepad) */
+    s += strspn(s, " \t\r\n");
+    if (*s == '{') {
+        const char* p = strstr(s, "\"settings\"");
+        p = p ? strchr(p + 10, '{') : NULL;
+        for (p = p ? p + 1 : NULL; p; ) {
+            p += strspn(p, " \t\r\n,");
+            if (*p != '"') break;   /* the object's end */
+            p = ld_menu_kv_tok(p, k, sizeof k);
+            p += strspn(p, " \t\r\n");
+            if (*p != ':') break;
+            p++;
+            p += strspn(p, " \t\r\n");
+            p = ld_menu_kv_tok(p, v, sizeof v);
+            if (k[0]) cb(ctx, k, v);
+        }
+        return;
+    }
+    for (const char* line = s; *line; ) {
+        const size_t len = strcspn(line, "\r\n");
+        char b[160];
+        snprintf(b, sizeof b, "%.*s", (int)(len < sizeof b ? len : sizeof b - 1), line);
+        line += len;
+        line += strspn(line, "\r\n");
+        char* t = b + strspn(b, " \t");
+        char* eq = strchr(t, '=');
+        if (!eq || *t == '#' || *t == ';' || *t == '[') continue;
+        char* ke = eq;
+        while (ke > t && (ke[-1] == ' ' || ke[-1] == '\t')) ke--;
+        *ke = 0;
+        char* val = eq + 1;
+        val += strspn(val, " \t");
+        size_t vl = strlen(val);
+        while (vl && (val[vl - 1] == ' ' || val[vl - 1] == '\t')) val[--vl] = 0;
+        if (t[0] && strlen(t) < sizeof k && vl < sizeof v) cb(ctx, t, val);
+    }
+}
+/* A file's text (at most 64 KiB), NULL when there is none. */
+static char* ld_menu_read_w(const wchar_t* wpath)
+{
+    FILE* f = _wfopen(wpath, L"rb");
+    if (!f) return NULL;
+    char* b = (char*)malloc(65537);
+    const size_t n = b ? fread(b, 1, 65536, f) : 0;
+    fclose(f);
+    if (b) b[n] = 0;
+    return b;
+}
+typedef struct { int n; char k[48][32]; char v[48][64]; } ld_menu_kvs;
+static void ld_menu_kvs_put(void* ctx, const char* key, const char* val)
+{
+    ld_menu_kvs* s = (ld_menu_kvs*)ctx;
+    for (const char* c = key; *c; c++)   /* a key the file may hold: letters, digits, '_', '-', '.' */
+        if (!(isalnum((unsigned char)*c) || *c == '_' || *c == '-' || *c == '.')) return;
+    for (const char* c = val; *c; c++) if (*c == '"' || *c == '\\' || (unsigned char)*c < 32) return;
+    for (int i = 0; i < s->n; i++) if (!strcmp(s->k[i], key)) { snprintf(s->v[i], sizeof s->v[i], "%s", val); return; }
+    if (s->n >= 48) return;
+    snprintf(s->k[s->n], sizeof s->k[0], "%s", key);
+    snprintf(s->v[s->n], sizeof s->v[0], "%s", val);
+    s->n++;
+}
+static int ld_menu_is_ini(const char* path)
+{
+    const size_t n = strlen(path);
+    return n >= 4 && !_stricmp(path + n - 4, ".ini");
+}
+/* The changed rows into the file, over what it holds already: the choices of earlier sessions (the consoles' file is
+ * the only place they are kept) and keys this build does not show stay. On the PC the launcher takes the file in and
+ * deletes it before a game starts, so there it holds this session's changes, as before. */
 static void ld_menu_save(void)
 {
     if (!s_menu.unsaved) return;
     s_menu.unsaved = 0;
-    if (!s_menu.wfile[0]) { fprintf(stderr, "[menu] changes not saved: PS3_INGAME_SETTINGS is not set (start the game from the launcher)\n"); return; }
+    if (!s_menu.wfile[0]) {
+        fprintf(stderr, LD_MENU_CONSOLE ? "[menu] changes not saved: PS3_INGAME_SETTINGS is empty (env.txt)\n"
+                                        : "[menu] changes not saved: PS3_INGAME_SETTINGS is not set (start the game from the launcher)\n");
+        return;
+    }
+    static ld_menu_kvs kv;
+    memset(&kv, 0, sizeof kv);
+    { char* old = ld_menu_read_w(s_menu.wfile);
+      if (old) { ld_menu_kv_parse(old, ld_menu_kvs_put, &kv); free(old); } }
+    const int had = kv.n;
+    int n = 0;
+    for (int i = 0; i < MR_N; i++) {
+        const ld_menu_row* r = &s_menu.row[i];
+        if (!r->key || !r->changed || r->cur < 0) continue;
+        ld_menu_kvs_put(&kv, r->key, r->ch[r->cur].val);
+        n++;
+    }
     /* wide-character paths: a folder name outside the PC's own alphabet works too */
     wchar_t tmp[MAX_PATH + 8]; _snwprintf(tmp, MAX_PATH + 7, L"%ls.tmp", s_menu.wfile); tmp[MAX_PATH + 7] = 0;
     const int was = s_menu.save_state;
     FILE* f = _wfopen(tmp, L"wb");
     if (!f) { s_menu.save_state = -1; if (was != -1) s_menu.dirty = 1; fprintf(stderr, "[menu] could not write %s.tmp\n", s_menu.file); return; }
-    fprintf(f, "{\"format\": 1, \"settings\": {");
-    int n = 0;
-    for (int i = 0; i < MR_N; i++) {
-        const ld_menu_row* r = &s_menu.row[i];
-        if (!r->changed || r->cur < 0) continue;
-        fprintf(f, "%s\"%s\": \"%s\"", n++ ? ", " : "", r->key, r->ch[r->cur].val);
+    if (ld_menu_is_ini(s_menu.file)) {
+        fprintf(f, "# God of War: Ascension: the in-game menu's settings (L1+L2+L3+R1+R2+R3, or SELECT held).\n"
+                   "# Rewritten at every change in the menu and read at the next start; a line for the same switch\n"
+                   "# in env.txt wins over this file.\n");
+        for (int i = 0; i < kv.n; i++) fprintf(f, "%s=%s\n", kv.k[i], kv.v[i]);
+    } else {
+        fprintf(f, "{\"format\": 1, \"settings\": {");
+        for (int i = 0; i < kv.n; i++) fprintf(f, "%s\"%s\": \"%s\"", i ? ", " : "", kv.k[i], kv.v[i]);
+        fprintf(f, "}}\n");
     }
-    fprintf(f, "}}\n");
     const int ok = !ferror(f);
     fclose(f);
     if (ok && MoveFileExW(tmp, s_menu.wfile, MOVEFILE_REPLACE_EXISTING)) {
         s_menu.save_state = 1;
-        fprintf(stderr, "[menu] %d setting(s) saved for the launcher: %s\n", n, s_menu.file);
+        fprintf(stderr, "[menu] %d setting(s) saved (%d changed in this session, %d kept from the file): %s\n", kv.n, n, had,
+                s_menu.file);
     } else {
         s_menu.save_state = -1;
         fprintf(stderr, "[menu] could not save %s (error %lu)\n", s_menu.file, (unsigned long)GetLastError());
@@ -659,6 +1076,78 @@ static void ld_menu_save(void)
     }
     if (was != s_menu.save_state) s_menu.dirty = 1;
 }
+
+#if !defined(_WIN32)
+/* ---- the settings file at boot (the consoles) ---------------------------------------------------------------------
+ * ld_menu_settings_boot(path, fps_unlocked): the platform layer's call after env.txt and before its own defaults
+ * (ascension/ps4/gowa_ps4.cpp gowa_early). Each key the menu writes becomes its switch, set only when nothing set it
+ * already: env.txt wins over the file, the file over every default that follows. A value the row does not offer is
+ * not used. LD_MENU_PINNED lists the keys whose switch env.txt sets, so the panel can say that a change there lasts
+ * only until the game restarts. fps_unlocked: the Unlock FPS patch will be on; without it a saved limit is not used
+ * (the game's clock steps 1/30 s a frame: 60 would run it twice as fast). Returns the switches set. */
+static const struct { const char* key; const char* env; const ld_menu_choice* ch; int n; } k_menu_env[] = {
+    { "smaa", "LD_SMAA", k_menu_onoff, 2 },           { "sharpen", "LD_SHARPEN", k_menu_sharp, 5 },
+    { "vibrance", "LD_VIBRANCE", k_menu_vib, 5 },     { "vsync", "PS3_VSYNC", k_menu_onoff, 2 },
+    { "fps_cap", "PS3_FPS_LIMIT", k_menu_cap_c, 5 },  { "perf_overlay", "LD_PERF_OVERLAY", k_menu_onoff, 2 },
+    { "render_scale", "PS3_RENDER_SCALE", k_menu_rs_c, 3 }, { "aniso", "PS3_ANISO", k_menu_aniso, 5 },
+    { "no_shadows", "PS3_NO_SHADOWS", k_menu_onoff, 2 },
+    { "fsr", "LD_FSR", k_menu_fsr, 2 },              /* v00.93: the PS5's FSR 3 anti-aliasing ("0" / "aa") */
+    { "upscaler", "LD_UPSCALER", NULL, 0 },           /* its values: k_menu_upscalers */
+    { "profiler", "GOWA_PROFILER", k_menu_onoff, 2 }, { "perf_log", "LD_PERF_LOG", k_menu_onoff, 2 },
+    { "hitch_log", "LD_HITCH_MS", k_menu_hitch, 2 },
+};
+#define LD_MENU_ENV_N ((int)(sizeof k_menu_env / sizeof k_menu_env[0]))
+typedef struct { int pinned[LD_MENU_ENV_N]; int fps_ok, set; char used[512], kept[512], bad[256]; } ld_menu_boot_ctx;
+static void ld_menu_boot_cat(char* dst, size_t cap, const char* fmt, const char* a, const char* b, const char* c)
+{
+    const size_t l = strlen(dst);
+    if (l + 2 < cap) snprintf(dst + l, cap - l, fmt, l ? ", " : "", a, b, c);
+}
+static void ld_menu_boot_kv(void* ctx, const char* key, const char* val)
+{
+    ld_menu_boot_ctx* c = (ld_menu_boot_ctx*)ctx;
+    int e = 0;
+    while (e < LD_MENU_ENV_N && strcmp(k_menu_env[e].key, key)) e++;
+    if (e == LD_MENU_ENV_N) { ld_menu_boot_cat(c->bad, sizeof c->bad, "%s%s=%s%s", key, val, ""); return; }
+    int ok = 0;
+    if (k_menu_env[e].ch) { for (int i = 0; i < k_menu_env[e].n; i++) if (!strcmp(k_menu_env[e].ch[i].val, val)) ok = 1; }
+    else ok = ld_menu_ups_find(val) >= 0;
+    if (!ok || (!strcmp(key, "fps_cap") && !c->fps_ok)) { ld_menu_boot_cat(c->bad, sizeof c->bad, "%s%s=%s%s", key, val, ""); return; }
+    const char* env = k_menu_env[e].env;
+    if (c->pinned[e]) { ld_menu_boot_cat(c->kept, sizeof c->kept, "%s%s (env.txt %s=%s)", key, env, getenv(env)); return; }
+    setenv(env, val, 1);
+    if (!strcmp(key, "fps_cap") && !getenv("LD_PERF_OVERLAY_FPS"))   /* the FPS counter's target, as the launcher sets it */
+        setenv("LD_PERF_OVERLAY_FPS", atoi(val) > 0 ? val : "60", 1);
+    ld_menu_boot_cat(c->used, sizeof c->used, "%s%s=%s -> %s", key, val, env);
+    c->set++;
+}
+int ld_menu_settings_boot(const char* path, int fps_unlocked)
+{
+    static ld_menu_boot_ctx c;
+    memset(&c, 0, sizeof c);
+    c.fps_ok = fps_unlocked;
+    char pinned[384] = "";
+    for (int e = 0; e < LD_MENU_ENV_N; e++)
+        if ((c.pinned[e] = getenv(k_menu_env[e].env) != NULL)) {
+            const size_t l = strlen(pinned);
+            snprintf(pinned + l, sizeof pinned - l, "%s%s", l ? "," : "", k_menu_env[e].key);
+        }
+    setenv("LD_MENU_PINNED", pinned, 1);
+    if (!path || !path[0]) { fprintf(stderr, "[menu] no settings file (PS3_INGAME_SETTINGS is empty): the menu's choices are not kept\n"); return 0; }
+    FILE* f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "[menu] settings file %s: none yet (the menu writes it at its first change)\n", path); return 0; }
+    char* b = (char*)malloc(65537);
+    const size_t n = b ? fread(b, 1, 65536, f) : 0;
+    fclose(f);
+    if (!b) return 0;
+    b[n] = 0;
+    ld_menu_kv_parse(b, ld_menu_boot_kv, &c);
+    free(b);
+    fprintf(stderr, "[menu] settings file %s: %d switch(es) set%s%s%s%s%s%s\n", path, c.set, c.used[0] ? ": " : "", c.used,
+            c.kept[0] ? "; env.txt wins for " : "", c.kept, c.bad[0] ? "; not used: " : "", c.bad);
+    return c.set;
+}
+#endif
 
 /* ---- ovl4: the panel's look ---------------------------------------------------------------------------------------- */
 /* A console-style settings screen: the categories on the left (L1 / R1, Q / E), the chosen category's options on the
@@ -673,22 +1162,43 @@ static void ld_menu_save(void)
  * The picture is made on a worker thread from a snapshot of what it shows (ld_menu_view): opening the panel or changing a
  * value never stalls a frame; a frame only copies a finished picture into a texture. */
 enum { MKIND_PICK, MKIND_SLIDER, MKIND_TOGGLE };
-#define LD_MENU_NCAT 4
-static const struct { const char* name; unsigned short icon; int rows[3]; int n; } k_menu_cat[LD_MENU_NCAT] = {
-    { "Display",    0xE7F4, { MR_RS, MR_VSYNC, MR_SHADOW }, 3 },          /* Segoe MDL2 Assets: TVMonitor */
-    { "Upscaling",  0xE740, { MR_FSR, MR_SMAA, 0 }, 2 },          /* FullScreen */
-    { "Frame rate", 0xEC4A, { MR_CAP, MR_PERF, 0 }, 2 },          /* SpeedHigh */
-    { "Image",      0xE790, { MR_SHARP, MR_VIB, MR_ANISO }, 3 },  /* Color */
+enum { MC_DISPLAY, MC_UPSCALE, MC_FPS, MC_IMAGE, MC_DIAG, MC_ABOUT, MC_N };
+#define LD_MENU_MAXCAT MC_N
+static const struct { const char* name; unsigned short icon; int rows[3]; int n; } k_menu_cat_all[MC_N] = {
+    { "Display",     0xE7F4, { MR_RS, MR_VSYNC, MR_SHADOW }, 3 },        /* Segoe MDL2 Assets: TVMonitor */
+    { "Upscaling",   0xE740, { MR_FSR, MR_UPSCALER, MR_SMAA }, 3 },      /* FullScreen; FSR 3.1 (PC) or the upscaler */
+    { "Frame rate",  0xEC4A, { MR_CAP, MR_PERF, 0 }, 2 },                /* SpeedHigh */
+    { "Image",       0xE790, { MR_SHARP, MR_VIB, MR_ANISO }, 3 },        /* Color */
+    { "Diagnostics", 0xE9D9, { MR_PROF, MR_PERFLOG, MR_HITCH }, 3 },     /* Diagnostic; the consoles */
+    { "About",       0xE946, { 0 }, 0 },                                 /* Info; v00.90: no options, who made it */
 };
+/* The categories this build shows (ld_menu_cats_make, at the menu's start): the rows it has no use for left out
+ * (ld_menu_row_shown), and a category left empty. id: MC_*. */
+static struct { const char* name; unsigned short icon; int id; int rows[3]; int n; } k_menu_cat[LD_MENU_MAXCAT];
+static int s_menu_ncat;
+static void ld_menu_cats_make(void)
+{
+    s_menu_ncat = 0;
+    for (int c = 0; c < MC_N; c++) {
+        int n = 0;
+        for (int i = 0; i < k_menu_cat_all[c].n; i++)
+            if (ld_menu_row_shown(k_menu_cat_all[c].rows[i])) k_menu_cat[s_menu_ncat].rows[n++] = k_menu_cat_all[c].rows[i];
+        if (!n && c != MC_ABOUT) continue;
+        k_menu_cat[s_menu_ncat].name = k_menu_cat_all[c].name; k_menu_cat[s_menu_ncat].icon = k_menu_cat_all[c].icon;
+        k_menu_cat[s_menu_ncat].id = c; k_menu_cat[s_menu_ncat].n = n;
+        s_menu_ncat++;
+    }
+}
 static int ld_menu_cat_of(int id)
 {
-    for (int c = 0; c < LD_MENU_NCAT; c++)
+    for (int c = 0; c < s_menu_ncat; c++)
         for (int i = 0; i < k_menu_cat[c].n; i++) if (k_menu_cat[c].rows[i] == id) return c;
     return 0;
 }
 static int ld_menu_kind(int id)
 {
-    return id == MR_SMAA || id == MR_VSYNC || id == MR_PERF || id == MR_SHADOW ? MKIND_TOGGLE : id == MR_SHARP || id == MR_VIB ? MKIND_SLIDER : MKIND_PICK;
+    return id == MR_SMAA || id == MR_VSYNC || id == MR_PERF || id == MR_SHADOW || id == MR_PROF || id == MR_PERFLOG || id == MR_HITCH
+         ? MKIND_TOGGLE : id == MR_SHARP || id == MR_VIB ? MKIND_SLIDER : MKIND_PICK;
 }
 
 typedef struct {
@@ -700,16 +1210,25 @@ typedef struct {
     unsigned seq; u32 bw, bh;
     char title[48], pill[48]; int paused;
     char save[128]; int save_bad;
-    char cat[LD_MENU_NCAT][48]; int cat_sel;
+    char cat[LD_MENU_MAXCAT][48]; int cat_sel, ncat;
     ld_menu_vrow row[3]; int nrow, row_sel;
     char desc[320]; int desc_warn;
     char card_title[48], card_k[3][64], card_v[3][64]; int ncard;   /* "Active now": what runs at this moment */
-    char open_hint[96];                 /* how to open the panel (under the categories) */
+    char open_hint[160];                /* how to open the panel (under the categories; up to three lines) */
+    int about, nabout; char about_k[4][48], about_v[4][96];   /* v00.90: the About page */
     int dump;                           /* tests (LD_MENU_DUMP + script "dump"): > 0 = also write the picture at other sizes */
     char h_move[40], h_adj[40], h_chg[40], h_cat[40], h_close[40];
 } ld_menu_view;
 
 static int s_menu_dump_req, s_menu_dump_n;   /* tests: LD_MENU_SCRIPT "dump" */
+/* What reaches the screen: on the PS5 the swap chain enlarges the back buffers to the display's size. */
+static void ld_menu_output_size(u32 bw, u32 bh, u32* ow, u32* oh)
+{
+    *ow = bw; *oh = bh;
+#if defined(__PROSPERO__)
+    if (s_ps5up.disp_w && s_ps5up.disp_h) { *ow = s_ps5up.disp_w; *oh = s_ps5up.disp_h; }
+#endif
+}
 /* What the panel shows now (the frame's thread; the worker only draws it). */
 static void ld_menu_view_make(ld_menu_view* v, u32 bw, u32 bh)
 {
@@ -722,9 +1241,11 @@ static void ld_menu_view_make(ld_menu_view* v, u32 bw, u32 bh)
     snprintf(v->title, sizeof v->title, "%s", ML("SETTINGS"));
     snprintf(v->pill, sizeof v->pill, "%s", ML(paused == 1 ? "GAME PAUSED" : "GAME RUNNING"));
     v->save_bad = !s_menu.wfile[0] || s_menu.save_state < 0;
-    snprintf(v->save, sizeof v->save, "%s", ML(!s_menu.wfile[0] ? "NOT saved: start the game from the launcher"
+    snprintf(v->save, sizeof v->save, "%s", ML(!s_menu.wfile[0] ? (LD_MENU_CONSOLE ? "NOT saved: no settings file (PS3_INGAME_SETTINGS)"
+                                                                                   : "NOT saved: start the game from the launcher")
                                                : s_menu.save_state < 0 ? "The settings file could not be written" : "Saved at once"));
-    for (int c = 0; c < LD_MENU_NCAT; c++) snprintf(v->cat[c], sizeof v->cat[c], "%s", ML(k_menu_cat[c].name));
+    for (int c = 0; c < s_menu_ncat; c++) snprintf(v->cat[c], sizeof v->cat[c], "%s", ML(k_menu_cat[c].name));
+    v->ncat = s_menu_ncat;
     v->cat_sel = s_menu.cat;
     const int live = ld_menu_fsr_live();
     for (int i = 0; i < k_menu_cat[s_menu.cat].n; i++) {
@@ -739,7 +1260,7 @@ static void ld_menu_view_make(ld_menu_view* v, u32 bw, u32 bh)
         o->kind = ld_menu_kind(id);
         if (o->kind == MKIND_TOGGLE)
             o->on = id == MR_VSYNC && live == 2 ? 1 : id == MR_SMAA && live == 1 ? 0 : id == MR_SHADOW ? r->cur == 0   /* on = shadows drawn (no_shadows "0") */
-                  : r->cur >= 0 && atoi(r->ch[r->cur].val) != 0;
+                  : r->cur >= 0 ? atoi(r->ch[r->cur].val) != 0 : atoi(r->custom) != 0;   /* a custom LD_HITCH_MS: on */
         if (o->kind == MKIND_SLIDER) {
             const int x = r->cur >= 0 ? atoi(r->ch[r->cur].val) : atoi(r->custom);
             o->frac = x <= 0 ? 0.0f : x >= 100 ? 1.0f : (float)x / 100.0f;
@@ -747,28 +1268,60 @@ static void ld_menu_view_make(ld_menu_view* v, u32 bw, u32 bh)
         }
         if (id == s_menu.sel) { v->row_sel = i; snprintf(v->desc, sizeof v->desc, "%s", why); v->desc_warn = warn; }
     }
+    if (k_menu_cat[s_menu.cat].id == MC_ABOUT) {   /* v00.90: who made the port */
+        char ver[16];
+        v->about = 1;
+#define LD_ABOUT(k, ...) do { snprintf(v->about_k[v->nabout], sizeof v->about_k[0], "%s", k); \
+                              snprintf(v->about_v[v->nabout], sizeof v->about_v[0], __VA_ARGS__); v->nabout++; } while (0)
+        LD_ABOUT(ML(LD_PORT_NAME " by"), "%s", LD_PORT_AUTHOR);
+        if (ld_app_version(ver, sizeof ver)) LD_ABOUT(ML("Version"), "%s", ver);
+        LD_ABOUT(ML("Console"), "%s", LD_PORT_CONSOLE);
+        LD_ABOUT(ML("Based on"), "%s", "Ascension Recomp by BilalReloaded");
+#undef LD_ABOUT
+        snprintf(v->desc, sizeof v->desc, "%s", ML("Thanks for playing!"));
+    }
     /* the "Active now" card under a category with two options: what the game runs with at this moment */
     { const int fl = ld_menu_fsr_live();
       snprintf(v->card_title, sizeof v->card_title, "%s", ML("Active now"));
 #define LD_CARD(k, ...) do { snprintf(v->card_k[v->ncard], sizeof v->card_k[0], "%s", k); \
                              snprintf(v->card_v[v->ncard], sizeof v->card_v[0], __VA_ARGS__); v->ncard++; } while (0)
       const char* fg = !s_fsr3.on ? ML("Not started") : s_fsr3.user_off ? ML("Off") : s_menu.open && !ld_fgui_usable() ? ML("Resting") : ML("On");
-      if (k_menu_cat[s_menu.cat].n < 3) switch (s_menu.cat) {
-      case 0: LD_CARD(ML("Output"), "%u x %u", bw, bh);
+      (void)fl;
+      if (k_menu_cat[s_menu.cat].n < 3) switch (k_menu_cat[s_menu.cat].id) {
+      case MC_DISPLAY: { u32 ow, oh; ld_menu_output_size(bw, bh, &ow, &oh); LD_CARD(ML("Output"), "%u x %u", ow, oh); }
               LD_CARD(ML("Rendering"), "%u x %u", g.width * g_ld_rs, g.height * g_ld_rs);
               break;
-      case 1: LD_CARD("AMD FSR 3.1", "%s", ML(k_menu_fsr[fl].text));
+      case MC_UPSCALE:
+#if LD_MENU_CONSOLE   /* the upscaler: what is drawn, what is shown, the option running */
+              LD_CARD(ML("Rendering"), "%u x %u", g.width * g_ld_rs, g.height * g_ld_rs);
+              { u32 ow, oh; ld_menu_output_size(bw, bh, &ow, &oh); LD_CARD(ML("Output"), "%u x %u", ow, oh); }
+              { const int u = ld_menu_ups_running(); const char* ug = ld_upscaler_get();
+                LD_CARD(ML("Upscaler"), "%s", u >= 0 ? ML(k_menu_upscalers[u].text) : ug ? ug : "?"); }
+#else
+              LD_CARD("AMD FSR 3.1", "%s", ML(k_menu_fsr[fl].text));
               LD_CARD(ML("Motion blur"), "%s", ML(ascension_patch_on("Disable Motion Blur") > 0 ? "Off" : "On"));
-              LD_CARD(ML("Frame generation"), "%s", fg); break;
-      case 2: { const double pace = cellGcm_flip_pace_fps();
+              LD_CARD(ML("Frame generation"), "%s", fg);
+#endif
+              break;
+      case MC_FPS: { const double pace = cellGcm_flip_pace_fps();
                 if (pace > 0) LD_CARD(ML("Frame rate limit"), "%.4g FPS", pace); else LD_CARD(ML("Frame rate limit"), "%s", ML("No limit")); }
               LD_CARD("VSync", "%s", ML(g_ld_vsync ? "On" : "Off"));
-              LD_CARD(ML("Frame generation"), "%s", fg); break;
+              if (!LD_MENU_CONSOLE) LD_CARD(ML("Frame generation"), "%s", fg);   /* AMD FSR 3.1: the PC */
+              break;
       default: break;
       }
 #undef LD_CARD
     }
-    snprintf(v->open_hint, sizeof v->open_hint, ML("%s or hold SELECT: this panel"), s_menu.vk_name);
+    { int cms = 0;   /* how to open it: F1 is the PC's, the chord's when it is on (LD_MENU_COMBO) */
+      const int chord = cellPad_menu_combo(&cms);
+#if LD_MENU_CONSOLE
+      snprintf(v->open_hint, sizeof v->open_hint, "%s", ML(chord ? "Hold SELECT (touch pad) or L1+L2+L3+R1+R2+R3: this panel"
+                                                                 : "Hold SELECT (touch pad): this panel"));
+#else
+      snprintf(v->open_hint, sizeof v->open_hint, ML(chord ? "%s, hold SELECT, or L1+L2+L3+R1+R2+R3: this panel"
+                                                           : "%s or hold SELECT: this panel"), s_menu.vk_name);
+#endif
+    }
     snprintf(v->h_move, sizeof v->h_move, "%s", ML("Move"));
     snprintf(v->h_adj, sizeof v->h_adj, "%s", ML("Adjust"));
     snprintf(v->h_chg, sizeof v->h_chg, "%s", ML("Change"));
@@ -813,11 +1366,21 @@ static void mc_rrect_ex(ld_mc* m, float x0, float y0, float x1, float y1, float 
     if (ix1 > m->w) ix1 = m->w;
     if (iy1 > m->h) iy1 = m->h;
     const float span = x1 - x0 > 0.0f ? x1 - x0 : 1.0f;
+    /* a pixel this far inside every edge is covered (a fill: coverage exactly 1) or untouched (an outline) */
+    const float in_m = r + (line > 0.0f ? line : 0.0f) + 1.5f;
+    const float in_x0 = x0 + in_m, in_x1 = x1 - in_m, in_y0 = y0 + in_m, in_y1 = y1 - in_m;
     for (int y = iy0; y < iy1; y++) {
         const float py = (float)y + 0.5f;
         if (py < cy0 || py >= cy1) continue;
+        const int inner_row = py >= in_y0 && py <= in_y1;
         for (int x = ix0; x < ix1; x++) {
-            const float px = (float)x + 0.5f, d = mc_rr(px, py, x0, y0, x1, y1, r);
+            const float px = (float)x + 0.5f;
+            if (inner_row && px >= in_x0 && px <= in_x1) {
+                if (line > 0.0f) { const int j = (int)floorf(in_x1 - 0.5f); if (j > x) x = j; continue; }   /* on to the right edge */
+                mc_put(m, x, y, rgb, a1 >= 0.0f ? a + (a1 - a) * mc_c01((px - x0) / span) : a);
+                continue;
+            }
+            const float d = mc_rr(px, py, x0, y0, x1, y1, r);
             float cov = mc_c01(0.5f - d);
             if (line > 0.0f) cov -= mc_c01(0.5f - d - line);
             if (cov <= 0.0f) continue;
@@ -843,13 +1406,19 @@ static void mc_shadow(ld_mc* m, float x0, float y0, float x1, float y1, float r,
     GdiFlush();
     const int ix0 = (int)(x0 - spread) < 0 ? 0 : (int)(x0 - spread), iy0 = (int)(y0 - spread) < 0 ? 0 : (int)(y0 - spread);
     const int ix1 = (int)(x1 + spread) + 1 > m->w ? m->w : (int)(x1 + spread) + 1, iy1 = (int)(y1 + spread) + 1 > m->h ? m->h : (int)(y1 + spread) + 1;
-    for (int y = iy0; y < iy1; y++)
+    const float in_x0 = x0 + r + 0.5f, in_x1 = x1 - r - 0.5f, in_y0 = y0 + r + 0.5f, in_y1 = y1 - r - 0.5f;
+    for (int y = iy0; y < iy1; y++) {
+        const float py = (float)y + 0.5f;
+        const int inner_row = py >= in_y0 && py <= in_y1;
         for (int x = ix0; x < ix1; x++) {
-            const float d = mc_rr((float)x + 0.5f, (float)y + 0.5f, x0, y0, x1, y1, r);
+            if (inner_row && (float)x + 0.5f >= in_x0 && (float)x + 0.5f <= in_x1) {   /* inside: no shadow */
+                const int j = (int)floorf(in_x1 - 0.5f); if (j > x) x = j; continue; }
+            const float d = mc_rr((float)x + 0.5f, py, x0, y0, x1, y1, r);
             if (d <= 0.0f || d >= spread) continue;
             const float t = 1.0f - d / spread;
             mc_put(m, x, y, 0x000000u, a * t * t);
         }
+    }
 }
 static void mc_line(ld_mc* m, float ax, float ay, float bx, float by, float hw, unsigned rgb, float a)   /* a round-capped stroke */
 {
@@ -870,7 +1439,7 @@ static void mc_line(ld_mc* m, float ax, float ay, float bx, float by, float hw, 
 }
 
 /* -- text (GDI on the same DIB: it blends with what the shapes left there) -- */
-static int s_menu_cut_logs;
+static unsigned s_menu_cut_logs;
 static float mc_text(HDC dc, HFONT f, float x, float ymid, unsigned rgb, const char* utf8, int align, float maxw, int draw)
 {   /* align 0 left, 1 right (x = right edge), 2 centred; maxw > 0: cut with an ellipsis (and a log line) when wider.
      * Returns the width. ymid: where the middle of a capital letter sits. */
@@ -927,11 +1496,11 @@ static void mc_fonts(HDC dc, double k)
     s_mf.hint = mc_font(13.5 * k, FW_NORMAL, L"Segoe UI");
     s_mf.icon = mc_font(19.0 * k, FW_NORMAL, L"Segoe MDL2 Assets");
     { wchar_t face[64] = L""; HGDIOBJ o = SelectObject(dc, s_mf.icon); GetTextFaceW(dc, 64, face);
-      WORD gi[LD_MENU_NCAT]; wchar_t ic[LD_MENU_NCAT];
-      for (int c = 0; c < LD_MENU_NCAT; c++) ic[c] = (wchar_t)k_menu_cat[c].icon;
+      WORD gi[LD_MENU_MAXCAT]; wchar_t ic[LD_MENU_MAXCAT];
+      for (int c = 0; c < s_menu_ncat; c++) ic[c] = (wchar_t)k_menu_cat[c].icon;
       s_mf.icon_ok = !_wcsicmp(face, L"Segoe MDL2 Assets") &&
-                     GetGlyphIndicesW(dc, ic, LD_MENU_NCAT, gi, GGI_MARK_NONEXISTING_GLYPHS) == LD_MENU_NCAT;
-      for (int c = 0; s_mf.icon_ok && c < LD_MENU_NCAT; c++) if (gi[c] == 0xFFFF) s_mf.icon_ok = 0;
+                     GetGlyphIndicesW(dc, ic, s_menu_ncat, gi, GGI_MARK_NONEXISTING_GLYPHS) == (DWORD)s_menu_ncat;
+      for (int c = 0; s_mf.icon_ok && c < s_menu_ncat; c++) if (gi[c] == 0xFFFF) s_mf.icon_ok = 0;
       SelectObject(dc, o); }
 }
 
@@ -998,6 +1567,15 @@ static float mc_hints(mc_hc* h, const ld_menu_view* v, float x)
 {
     const float g = HU(4), gl = HU(7), gg = HU(24);
     const float x0 = x;
+#if LD_MENU_CONSOLE   /* the console's own pad only: no keyboard keys, no Xbox letters */
+    x += mch_dpad(h, x, 0) + gl; x += mch_label(h, x, v->h_move) + gg;
+    x += mch_dpad(h, x, 1) + gl; x += mch_label(h, x, v->h_adj) + gg;
+    x += mch_pad(h, x, 'x') + gl; x += mch_label(h, x, v->h_chg) + gg;
+    x += mch_cap(h, x, "L1", 1) + g; x += mch_cap(h, x, "R1", 1) + gl; x += mch_label(h, x, v->h_cat) + gg;
+    x += mch_pad(h, x, 'o') + gl; x += mch_label(h, x, v->h_close);
+    (void)mch_xbox;
+    return x - x0;
+#endif
     x += mch_dpad(h, x, 0) + g; x += mch_cap(h, x, "\xE2\x86\x91\xE2\x86\x93", 0) + gl; x += mch_label(h, x, v->h_move) + gg;
     x += mch_dpad(h, x, 1) + g; x += mch_cap(h, x, "\xE2\x86\x90\xE2\x86\x92", 0) + gl; x += mch_label(h, x, v->h_adj) + gg;
     x += mch_pad(h, x, 'x') + g; x += mch_xbox(h, x, "A", 0x6CC24Au) + g; x += mch_cap(h, x, "Enter", 0) + gl; x += mch_label(h, x, v->h_chg) + gg;
@@ -1007,7 +1585,32 @@ static float mc_hints(mc_hc* h, const ld_menu_view* v, float x)
     return x - x0;
 }
 #undef HU
+/* utf8 over up to three lines of at most maxw, broken at spaces (the last line takes the rest, cut to fit); the last
+ * line's middle at ylast, lh between lines. */
+static void mc_text_wrap(HDC dc, HFONT f, float x, float ylast, float lh, unsigned rgb, const char* utf8, float maxw)
+{
+    char line[3][160];
+    int nl = 0;
+    for (const char* p = utf8; *p && nl < 3; ) {
+        size_t take = strlen(p);
+        if (nl < 2 && mc_text(dc, f, 0.0f, 0.0f, 0u, p, 0, 0.0f, 0) > maxw) {   /* the most words that fit */
+            size_t fit = 0;
+            for (const char* sp = strchr(p, ' '); sp; sp = strchr(sp + 1, ' ')) {
+                char t[160];
+                snprintf(t, sizeof t, "%.*s", (int)(sp - p), p);
+                if (fit && mc_text(dc, f, 0.0f, 0.0f, 0u, t, 0, 0.0f, 0) > maxw) break;
+                fit = (size_t)(sp - p);
+            }
+            if (fit) take = fit;
+        }
+        snprintf(line[nl++], sizeof line[0], "%.*s", (int)take, p);
+        p += take;
+        while (*p == ' ') p++;
+    }
+    for (int i = 0; i < nl; i++) mc_text(dc, f, x, ylast - (float)(nl - 1 - i) * lh, rgb, line[i], 0, maxw, 1);
+}
 
+static double s_mp_ms[3];   /* the last picture: shapes and text, upload buffer (make + map), copy into it */
 /* The picture of view v, premultiplied RGBA in a new upload buffer (row pitch *pitch). The worker thread. */
 static int ld_menu_paint(const ld_menu_view* v, ID3D12Resource** up_out, u32* w_out, u32* h_out, u32* pitch_out, const char* dump)
 {
@@ -1015,6 +1618,7 @@ static int ld_menu_paint(const ld_menu_view* v, ID3D12Resource** up_out, u32* w_
     double k = (double)v->bh / 720.0;
     if ((PW0 + 2.0 * M0) * k > (double)v->bw - 8.0) k = ((double)v->bw - 8.0) / (PW0 + 2.0 * M0);   /* a narrow window */
     if (k < 0.5) k = 0.5;
+    const unsigned long long tp0 = fsr3_now_us();
 #define U(x) ((float)((x) * k))
     const int W = (int)ceil((PW0 + 2.0 * M0) * k), H = (int)ceil((PH0 + 2.0 * M0) * k);
     if (!s_menu.font_added) {   /* the launcher's heading font (Cinzel), private to this process */
@@ -1032,7 +1636,6 @@ static int ld_menu_paint(const ld_menu_view* v, ID3D12Resource** up_out, u32* w_
     u8* alpha = (u8*)calloc((size_t)W * (size_t)H, 1);
     if (!bmp || !bits || !alpha) { if (bmp) DeleteObject(bmp); free(alpha); DeleteDC(dc); return 0; }
     HGDIOBJ old_bmp = SelectObject(dc, bmp);
-    memset(bits, 0, (size_t)W * (size_t)H * 4u);
     SetBkMode(dc, TRANSPARENT);
     mc_fonts(dc, k);
     ld_mc mm = { (u8*)bits, alpha, W, H }; ld_mc* m = &mm;
@@ -1041,12 +1644,29 @@ static int ld_menu_paint(const ld_menu_view* v, ID3D12Resource** up_out, u32* w_
                    c_red = 0xA4161Au, c_red2 = 0xC8282Eu, c_line = 0x3A2E2Au;
     const float X = U(M0), Y = U(M0), PW = U(PW0), PH = U(PH0), R = U(14);
 
-    /* the panel: shadow, translucent body, a warm wash behind the title, a thin bronze edge */
-    mc_shadow(m, X, Y, X + PW, Y + PH, R, U(M0), 0.55f);
-    mc_rrect(m, X, Y, X + PW, Y + PH, R, 0x110D0Cu, 0.90f);
-    mc_rrect_ex(m, X, Y, X + PW, Y + PH, R, 0x4A1014u, 0.55f, 0.0f, 0.0f, Y, Y + U(66));
-    mc_rrect_ex(m, X, Y + PH - U(48), X + PW, Y + PH, R, 0x070505u, 0.60f, -1.0f, 0.0f, Y + PH - U(48), 1e9f);   /* hint bar */
-    mc_ring(m, X, Y, X + PW, Y + PH, R, 0x7A5C38u, 0.60f, U(1.2));
+    /* the panel: shadow, translucent body, a warm wash behind the title, a thin bronze edge. The same in every picture
+     * of one size: drawn once, then copied (LD_MENU_BASE_CACHE=0: drawn every time). One picture is painted at a time
+     * (the worker, or the frame when there is no worker). */
+    { static u8 *base_px, *base_a; static int base_w, base_h, base_on = -1; static double base_k;
+      if (base_on < 0) { const char* e = getenv("LD_MENU_BASE_CACHE"); base_on = !(e && e[0] == '0'); }
+      const size_t npx = (size_t)W * (size_t)H;
+      if (base_on && base_px && base_w == W && base_h == H && base_k == k) {
+          memcpy(bits, base_px, npx * 4u); memcpy(alpha, base_a, npx);
+      } else {
+          memset(bits, 0, npx * 4u);
+          mc_shadow(m, X, Y, X + PW, Y + PH, R, U(M0), 0.55f);
+          mc_rrect(m, X, Y, X + PW, Y + PH, R, 0x110D0Cu, 0.90f);
+          mc_rrect_ex(m, X, Y, X + PW, Y + PH, R, 0x4A1014u, 0.55f, 0.0f, 0.0f, Y, Y + U(66));
+          mc_rrect_ex(m, X, Y + PH - U(48), X + PW, Y + PH, R, 0x070505u, 0.60f, -1.0f, 0.0f, Y + PH - U(48), 1e9f);   /* hint bar */
+          mc_ring(m, X, Y, X + PW, Y + PH, R, 0x7A5C38u, 0.60f, U(1.2));
+          GdiFlush();
+          if (base_on) {
+              free(base_px); free(base_a);
+              base_px = (u8*)malloc(npx * 4u); base_a = (u8*)malloc(npx);
+              if (base_px && base_a) { memcpy(base_px, bits, npx * 4u); memcpy(base_a, alpha, npx); base_w = W; base_h = H; base_k = k; }
+              else { free(base_px); free(base_a); base_px = base_a = NULL; }
+          }
+      } }
 
     /* header: title, the game's state, saving */
     mc_text(dc, s_mf.title, X + U(30), Y + U(34), c_gold, v->title, 0, U(440), 1);
@@ -1062,8 +1682,10 @@ static int ld_menu_paint(const ld_menu_view* v, ID3D12Resource** up_out, u32* w_
 
     /* left: the categories */
     mc_rrect(m, X + U(12), Y + U(78), X + U(236), Y + PH - U(60), U(10), 0x080606u, 0.55f);
-    for (int c = 0; c < LD_MENU_NCAT; c++) {
-        const float x0 = X + U(20), x1 = X + U(228), y0 = Y + U(90) + (float)c * U(52), y1 = y0 + U(44), ym = (y0 + y1) * 0.5f;
+    const double cpitch = v->ncat > 5 ? 43.0 : v->ncat > 4 ? 46.0 : 52.0,   /* five (the consoles) fit closer, six */
+                 ch = v->ncat > 5 ? 37.0 : v->ncat > 4 ? 40.0 : 44.0;          /* (v00.90: About) closer still */
+    for (int c = 0; c < v->ncat; c++) {
+        const float x0 = X + U(20), x1 = X + U(228), y0 = Y + U(90) + (float)c * U(cpitch), y1 = y0 + U(ch), ym = (y0 + y1) * 0.5f;
         const int sel = c == v->cat_sel;
         if (sel) {
             mc_rrect_ex(m, x0, y0, x1, y1, U(8), c_red, 0.98f, 0.78f, 0.0f, -1e9f, 1e9f);
@@ -1079,7 +1701,7 @@ static int ld_menu_paint(const ld_menu_view* v, ID3D12Resource** up_out, u32* w_
         mc_text(dc, s_mf.cat, tx, ym, sel ? 0xFFFFFFu : c_dim, v->cat[c], 0, x1 - tx - U(8), 1);
     }
 
-    mc_text(dc, s_mf.hint, X + U(26), Y + PH - U(80), 0x8A817Au, v->open_hint, 0, U(200), 1);
+    mc_text_wrap(dc, s_mf.hint, X + U(26), Y + PH - U(74), U(17), 0x8A817Au, v->open_hint, U(200));   /* up to 3 lines */
 
     /* right: the chosen category's options */
     const float rx0 = X + U(256), rx1 = X + PW - U(28);
@@ -1141,8 +1763,21 @@ static int ld_menu_paint(const ld_menu_view* v, ID3D12Resource** up_out, u32* w_
             mc_text(dc, s_mf.val, (cx0 + cx1) * 0.5f, ym, vc, o->val, 2, U(262 - 52), 1);
         }
     }
+    /* v00.90: the About page, a card of four lines */
+    if (v->about) {
+        const float y0 = Y + U(136), y1 = y0 + U(34) + (float)v->nabout * U(36);
+        mc_rrect(m, rx0, y0, rx1, y1, U(8), 0x0A0707u, 0.55f);
+        mc_ring(m, rx0, y0, rx1, y1, U(8), 0x4A3A30u, 0.80f, U(1.0));
+        mc_text(dc, s_mf.tag, rx0 + U(18), y0 + U(18), c_gold, "GOD OF WAR: ASCENSION", 0, rx1 - rx0 - U(36), 1);
+        for (int i = 0; i < v->nabout; i++) {
+            const float ym = y0 + U(50) + (float)i * U(36);
+            if (i) mc_rrect(m, rx0 + U(18), ym - U(18), rx1 - U(18), ym - U(17), 0.0f, 0x3A2E2Au, 1.0f);
+            mc_text(dc, s_mf.hint, rx0 + U(18), ym, 0x9C8F84u, v->about_k[i], 0, U(170), 1);
+            mc_text(dc, i ? s_mf.val : s_mf.ctitle, rx0 + U(200), ym, i ? c_text : c_gold, v->about_v[i], 0, rx1 - rx0 - U(218), 1);
+        }
+    }
     /* the "Active now" card (categories with two options) */
-    if (v->ncard && v->nrow < 3) {
+    if (v->ncard && v->nrow < 3 && !v->about) {
         const float y0 = Y + U(136) + (float)v->nrow * U(62) + U(4), y1 = y0 + U(72);
         mc_rrect(m, rx0, y0, rx1, y1, U(8), 0x0A0707u, 0.55f);
         mc_ring(m, rx0, y0, rx1, y1, U(8), 0x4A3A30u, 0.80f, U(1.0));
@@ -1170,6 +1805,8 @@ static int ld_menu_paint(const ld_menu_view* v, ID3D12Resource** up_out, u32* w_
       mc_hints(&hc, v, X + (PW - (w < room ? w : room)) * 0.5f); }
     GdiFlush();
 #undef U
+    const unsigned long long tp1 = fsr3_now_us();
+    unsigned long long tp2 = tp1, tp3 = tp1;
     /* premultiplied RGBA into a new upload buffer */
     int ok = 0;
     const u32 pitch = ((u32)W * 4u + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u);
@@ -1184,16 +1821,18 @@ static int ld_menu_paint(const ld_menu_view* v, ID3D12Resource** up_out, u32* w_
     if (g.dev && SUCCEEDED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &bd,
             D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void**)&up))) {
         if (SUCCEEDED(up->lpVtbl->Map(up, 0, &none, (void**)&map))) {
+            tp2 = fsr3_now_us();
             for (int y = 0; y < H; y++) {
-                u8* o = map + (size_t)y * pitch;
+                u32* o = (u32*)(map + (size_t)y * pitch);
                 const u8* p = (const u8*)bits + (size_t)y * (size_t)W * 4u;
                 const u8* a = alpha + (size_t)y * (size_t)W;
-                for (int x = 0; x < W; x++, o += 4, p += 4) {
+                for (int x = 0; x < W; x++, p += 4) {
                     const u32 al = a[x];
-                    o[0] = (u8)((p[2] * al + 127u) / 255u); o[1] = (u8)((p[1] * al + 127u) / 255u);
-                    o[2] = (u8)((p[0] * al + 127u) / 255u); o[3] = (u8)al;
+                    o[x] = !al ? 0u : ((p[2] * al + 127u) / 255u) | ((p[1] * al + 127u) / 255u) << 8
+                                    | ((p[0] * al + 127u) / 255u) << 16 | al << 24;   /* R G B A in memory order */
                 }
             }
+            tp3 = fsr3_now_us();
             if (dump) {   /* tests: premultiplied colour + alpha, as plain files */
                 char pa[MAX_PATH * 2];
                 snprintf(pa, sizeof pa, "%s.ppm", dump);
@@ -1222,6 +1861,7 @@ static int ld_menu_paint(const ld_menu_view* v, ID3D12Resource** up_out, u32* w_
     SelectObject(dc, old_bmp);
     DeleteObject(bmp); DeleteDC(dc); free(alpha);
     *up_out = up; *w_out = (u32)W; *h_out = (u32)H; *pitch_out = pitch;
+    s_mp_ms[0] = (double)(tp1 - tp0) / 1000.0; s_mp_ms[1] = (double)(tp2 - tp1) / 1000.0; s_mp_ms[2] = (double)(tp3 - tp2) / 1000.0;
     return ok;
 }
 
@@ -1229,7 +1869,7 @@ static int ld_menu_paint(const ld_menu_view* v, ID3D12Resource** up_out, u32* w_
 static struct {
     HANDLE th, ev; CRITICAL_SECTION cs; int st;   /* st: 0 not started, 1 running, -1 no thread (pictures made inline) */
     ld_menu_view want; int want_set;
-    ID3D12Resource* done; u32 w, h, pitch, bw, bh; unsigned seq; double ms; int fails;
+    ID3D12Resource* done; u32 w, h, pitch, bw, bh; unsigned seq; double ms, part[3]; int fails;
 } s_mw;
 static void ld_menu_make(const ld_menu_view* v)
 {
@@ -1237,6 +1877,7 @@ static void ld_menu_make(const ld_menu_view* v)
     ID3D12Resource* up = NULL; u32 w = 0, h = 0, pitch = 0;
     const int ok = ld_menu_paint(v, &up, &w, &h, &pitch, NULL);
     const double ms = (double)(fsr3_now_us() - t0) / 1000.0;
+    double part[3]; memcpy(part, s_mp_ms, sizeof part);
     { const char* d = v->dump ? getenv("LD_MENU_DUMP") : NULL;   /* tests: the same view at other output sizes */
       const char* sz = getenv("LD_MENU_DUMP_SIZES");
       if (!sz || !sz[0]) sz = "1920x1080,2560x1440,3840x2160";
@@ -1244,7 +1885,7 @@ static void ld_menu_make(const ld_menu_view* v)
           unsigned dw = 0, dh = 0;
           if (sscanf(q, "%ux%u", &dw, &dh) == 2 && dw >= 320 && dh >= 180 && dw <= 8192 && dh <= 8192) {
               ld_menu_view t = *v; t.bw = dw; t.bh = dh;
-              char path[MAX_PATH * 2]; snprintf(path, sizeof path, "%s\\menu_%02d_%ux%u", d, v->dump, dw, dh);
+              char path[MAX_PATH * 2]; snprintf(path, sizeof path, "%s" LD_MENU_SEP "menu_%02d_%ux%u", d, v->dump, dw, dh);
               ID3D12Resource* u2 = NULL; u32 w2, h2, p2;
               const unsigned long long t1 = fsr3_now_us();
               const int ok2 = ld_menu_paint(&t, &u2, &w2, &h2, &p2, path);
@@ -1260,11 +1901,13 @@ static void ld_menu_make(const ld_menu_view* v)
     s_mw.done = ok ? up : NULL;
     if (!ok) { if (up) up->lpVtbl->Release(up); s_mw.fails++; }
     s_mw.w = w; s_mw.h = h; s_mw.pitch = pitch; s_mw.bw = v->bw; s_mw.bh = v->bh; s_mw.seq = v->seq; s_mw.ms = ms;
+    memcpy(s_mw.part, part, sizeof part);
     if (s_mw.st > 0) LeaveCriticalSection(&s_mw.cs);
 }
 static DWORD WINAPI ld_menu_worker(LPVOID arg)
 {
     (void)arg;
+    ps3_host_thread_name("menu picture");   /* the PS5 places it by name (ps5_kit.c: logical 7 and 9, never an SPU worker's own) */
     static ld_menu_view v;
     for (;;) {
         WaitForSingleObject(s_mw.ev, INFINITE);
@@ -1301,9 +1944,10 @@ static void ld_menu_request(u32 bw, u32 bh)
 static void ld_menu_take(void)
 {
     if (s_mw.st == 0) return;
-    ID3D12Resource* up; u32 w, h, pitch, bw, bh; double ms;
+    ID3D12Resource* up; u32 w, h, pitch, bw, bh; double ms, part[3];
     if (s_mw.st > 0) EnterCriticalSection(&s_mw.cs);
     up = s_mw.done; s_mw.done = NULL; w = s_mw.w; h = s_mw.h; pitch = s_mw.pitch; bw = s_mw.bw; bh = s_mw.bh; ms = s_mw.ms;
+    memcpy(part, s_mw.part, sizeof part);
     if (s_mw.st > 0) LeaveCriticalSection(&s_mw.cs);
     if (!up) return;
     D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -1328,8 +1972,9 @@ static void ld_menu_take(void)
     srv_write(SRV_MENU, tex);
     s_menu.w = w; s_menu.h = h; s_menu.tex_bw = bw; s_menu.tex_bh = bh;
     static unsigned logs;
-    if (logs++ < 6) fprintf(stderr, "[menu] panel picture %ux%u for %ux%u made in %.1f ms %s\n", w, h, bw, bh, ms,
-                            s_mw.st > 0 ? "on the worker thread" : "in the frame");
+    if (logs++ < 6) fprintf(stderr, "[menu] panel picture %ux%u for %ux%u made in %.1f ms %s (shapes and text %.1f, "
+                            "upload buffer %.1f, copy into it %.1f)\n", w, h, bw, bh, ms,
+                            s_mw.st > 0 ? "on the worker thread" : "in the frame", part[0], part[1], part[2]);
 }
 
 /* ---- ovl3: the overlay's own layer under frame generation --------------------------------------------------------- */
@@ -1480,11 +2125,13 @@ static int ld_menu_focused(void)
     return host && fg == host;
 }
 enum { MN_UP = 1, MN_DOWN = 2, MN_LEFT = 4, MN_RIGHT = 8, MN_OK = 16, MN_BACK = 32, MN_ESC = 64, MN_KEY = 128, MN_SELECT = 256,
-       MN_L1 = 512, MN_R1 = 1024 };
+       MN_L1 = 512, MN_R1 = 1024, MN_CHORD = 2048, MN_CHORDX = 4096 };
 static unsigned ld_menu_nav(void)
 {
     unsigned n = 0;
-    if (s_menu.n_ev) return 0;   /* a test script drives the panel: the pad and the keys are not looked at */
+    /* a test script drives the panel: the pad and the keys are not looked at (until its last event: a script left in
+     * env.txt must not leave a panel the pad opened without a way to close it) */
+    if (s_menu.n_ev && s_menu.i_ev < s_menu.n_ev) return 0;
     unsigned b; int lx, ly;
     cellPad_menu_read(&b, &lx, &ly);
     if ((b & 0x0010u) || ly < 64) n |= MN_UP;       /* CELL_PAD_CTRL_UP / the left stick */
@@ -1496,6 +2143,8 @@ static unsigned ld_menu_nav(void)
     if (b == 0x0001u) n |= MN_SELECT;               /* SELECT alone */
     if (b & 0x0400u) n |= MN_L1;                    /* L1 / R1: the category */
     if (b & 0x0800u) n |= MN_R1;
+    if ((b & 0x0F06u) == 0x0F06u) n |= MN_CHORD;    /* L1+L2+L3+R1+R2+R3: closes it (cellPad_menu_combo) */
+    if (b & 0x0306u) n |= MN_CHORDX;                /* L2 / R2 / L3 / R3 held: a chord on its way, L1 / R1 do not page */
     if (ld_menu_focused()) {
         if (GetAsyncKeyState(VK_UP) & 0x8000) n |= MN_UP;
         if (GetAsyncKeyState(VK_DOWN) & 0x8000) n |= MN_DOWN;
@@ -1513,10 +2162,14 @@ static void ld_menu_open(const char* how)
 {
     if (s_menu.open) return;
     s_menu.open = 1; s_menu.dirty = 1; s_menu.opened++;
+    if (s_ld_front_end)   /* v00.90: opened on the game's front end (the About line's "Hold the touch pad: About") */
+        for (int c = 0; c < s_menu_ncat; c++)
+            if (k_menu_cat[c].id == MC_ABOUT) { s_menu.cat = c; s_menu.sel = -1; break; }
     s_menu.anim_us = 0; s_menu.close_us = 0; s_menu.fade_now = 0.0f;   /* the fade starts with the first picture */
     cellPad_menu_block(1);
     g_rsx_menu_owns_esc = 1;
     s_menu.nav_prev = ~0u; s_menu.rep_bit = 0; s_menu.sel_armed = 0; s_menu.sel_since = 0;   /* nothing held counts until let go */
+    s_menu.chord_armed = 0; s_menu.chord_since = 0;
     s_menu.open_ms = GetTickCount64();
     long long wr, ps; long bk;
     cellPad_menu_counters(&s_menu.c_neutral0, &s_menu.c_input0, &wr, &ps, &s_menu.c_passed_in0, &bk);
@@ -1558,6 +2211,10 @@ static void ld_menu_close(const char* how)
                   pr - s_menu.pause_reads0);
       fprintf(stderr, "[menu] SELECT so far: %lld hold(s) opened the panel (%lld with a pause press for the game), %lld tap(s) handed on, "
               "%lld pad read(s) with SELECT held back\n", d, c, b, a); }
+    { long long sr, pr, tp, op; cellPad_menu_combo_counters(&sr, &pr, &tp, &op);
+      if (op || sr || pr)
+          fprintf(stderr, "[menu] L1+L2+L3+R1+R2+R3 so far: %lld time(s) it opened the panel; %lld pad read(s) with the six "
+                  "taken out, %lld with a stick click held back, %lld held-back press(es) handed on short\n", op, sr, pr, tp); }
     if (s_fsr3.on)
         fprintf(stderr, "[menu] frame generation while the panel was open: %llu frames with generation, %llu without\n",
                 s_fsr3.tot_gen - s_menu.gen0, s_fsr3.tot_off - s_menu.off0);
@@ -1585,6 +2242,7 @@ static void ld_menu_reports(void)
 static void ld_menu_step(int d)   /* the option above / below in the category shown */
 {
     const int c = s_menu.cat, n = k_menu_cat[c].n;
+    if (!n) return;   /* About: nothing to pick */
     int i = 0;
     while (i < n && k_menu_cat[c].rows[i] != s_menu.sel) i++;
     i = i >= n ? 0 : (i + d + n) % n;
@@ -1592,8 +2250,8 @@ static void ld_menu_step(int d)   /* the option above / below in the category sh
 }
 static void ld_menu_cat_step(int d)   /* the category before / after (L1 / R1); its first option */
 {
-    s_menu.cat = (s_menu.cat + d + LD_MENU_NCAT) % LD_MENU_NCAT;
-    s_menu.sel = k_menu_cat[s_menu.cat].rows[0]; s_menu.dirty = 1;
+    s_menu.cat = (s_menu.cat + d + s_menu_ncat) % s_menu_ncat;
+    s_menu.sel = k_menu_cat[s_menu.cat].n ? k_menu_cat[s_menu.cat].rows[0] : -1; s_menu.dirty = 1;   /* -1: About */
 }
 static void ld_menu_select(int id) { s_menu.sel = id; s_menu.cat = ld_menu_cat_of(id); s_menu.dirty = 1; }
 
@@ -1616,18 +2274,19 @@ static void ld_menu_script(void)
         else if (!strcmp(a, "l1")) ld_menu_cat_step(-1);
         else if (!strcmp(a, "dump")) { s_menu_dump_req = 1; s_menu.dirty = 1; }
         else if (!strcmp(a, "r1")) ld_menu_cat_step(1);
-        else if (!strncmp(a, "cat:", 4)) { s_menu.cat = abs(atoi(a + 4)) % LD_MENU_NCAT; s_menu.sel = k_menu_cat[s_menu.cat].rows[0]; s_menu.dirty = 1; }
+        else if (!strncmp(a, "cat:", 4)) { s_menu.cat = abs(atoi(a + 4)) % s_menu_ncat; s_menu.sel = k_menu_cat[s_menu.cat].n ? k_menu_cat[s_menu.cat].rows[0] : -1; s_menu.dirty = 1; }
         else if (!strncmp(a, "lang:", 5)) ld_menu_set_lang(a + 5);
 #if defined(NP_TROPHY_TEST) && NP_TROPHY_TEST
         else if (!strncmp(a, "trophy:", 7)) np_trophy_event_push(atoi(a + 7), 0);   /* test builds: a popup only */
 #endif
         else if (!strncmp(a, "sel:", 4)) {
-            for (int i = 0; i < MR_N; i++) if (!strcmp(s_menu.row[i].key, a + 4)) ld_menu_select(i);
+            for (int i = 0; i < MR_N; i++) if (ld_menu_row_shown(i) && !strcmp(s_menu.row[i].key, a + 4)) ld_menu_select(i);
         } else if (!strncmp(a, "set:", 4)) {
             const char* eq = strchr(a + 4, '=');
             int done = 0;
-            for (int i = 0; eq && i < MR_N; i++)
-                if (strlen(s_menu.row[i].key) == (size_t)(eq - (a + 4)) && !strncmp(s_menu.row[i].key, a + 4, (size_t)(eq - (a + 4)))) {
+            for (int i = 0; eq && i < MR_N; i++)   /* a row this build shows */
+                if (ld_menu_row_shown(i) && strlen(s_menu.row[i].key) == (size_t)(eq - (a + 4)) &&
+                    !strncmp(s_menu.row[i].key, a + 4, (size_t)(eq - (a + 4)))) {
                     const int to = ld_menu_find(&s_menu.row[i], eq + 1);
                     if (to >= 0) { ld_menu_select(i); ld_menu_change(i, 0, to); done = 1; }
                 }
@@ -1681,10 +2340,13 @@ static void ld_menu_init(void)
       _snwprintf(path, MAX_PATH + 63, L"%ls\\amd_fidelityfx_loader_dx12.dll", dir); path[MAX_PATH + 63] = 0;
       s_menu.fsr_dll = s_fsr3.dll != NULL || GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES; }
     s_menu.fsr_req = -1;
+    s_menu.ups_req = -1;
+    ld_menu_cats_make();   /* the quick menu: the categories and rows this build has */
     s_menu.cat = 0; s_menu.sel = k_menu_cat[0].rows[0];   /* ovl4: the first category's first option */
     /* the rows, each at the value the game runs with */
     char v[32];
-    ld_menu_row_set(MR_FSR, "AMD FSR 3.1", "fsr", k_menu_fsr, 3, 1, k_menu_fsr[ld_menu_fsr_live()].val, "%s");
+    ld_menu_row_set(MR_FSR, "AMD FSR 3.1", "fsr", k_menu_fsr, LD_MENU_PS5_AA ? 2 : 3, 1,   /* the PS5: Off / Anti-aliasing */
+                    LD_MENU_PS5_AA ? (s_fsr3.scale_on ? "aa" : "0") : k_menu_fsr[ld_menu_fsr_live()].val, "%s");
     ld_menu_row_set(MR_SMAA, "Edge smoothing (SMAA)", "smaa", k_menu_onoff, 2, 1, ld_smaa_enabled() ? "1" : "0", "%s");
     snprintf(v, sizeof v, "%d", ld_sharpen_strength());
     ld_menu_row_set(MR_SHARP, "Sharpening", "sharpen", k_menu_sharp, 5, 1, v, "%s%%");
@@ -1696,17 +2358,47 @@ static void ld_menu_init(void)
       const double c = s_fsr3.on && s_fsr3.fg_cap > 0 ? s_fsr3.user_cap : e ? atof(e) : 0.0;
       s_menu.cap_start = c > 0 ? c : 0.0;
       if (c > 0) snprintf(v, sizeof v, "%.4g", c); else snprintf(v, sizeof v, "0");   /* no limit: the "Unlocked" entry */
-      ld_menu_row_set(MR_CAP, "Frame rate limit", "fps_cap", k_menu_cap, 4, 1, v, "%s FPS"); }
+      if (LD_MENU_CONSOLE) ld_menu_row_set(MR_CAP, "Frame rate limit", "fps_cap", k_menu_cap_c, 5, 1, v, "%s FPS");
+      else ld_menu_row_set(MR_CAP, "Frame rate limit", "fps_cap", k_menu_cap, 4, 1, v, "%s FPS"); }
     { const char* e = getenv("LD_PERF_OVERLAY");
       ld_menu_row_set(MR_PERF, "FPS counter", "perf_overlay", k_menu_onoff, 2, 1, e && e[0] && e[0] != '0' ? "1" : "0", "%s"); }
     { const char* e = getenv("PS3_RENDER_SCALE");
       if (e && e[0]) snprintf(v, sizeof v, "%d", atoi(e)); else snprintf(v, sizeof v, "%u", g_ld_rs * 100u);
-      ld_menu_row_set(MR_RS, "Internal resolution", "render_scale", k_menu_rs, 5, 0, v, "%s%%"); }
+      if (LD_MENU_CONSOLE) {   /* whole times only: what the renderer draws at (a percentage is rounded up) */
+          snprintf(v, sizeof v, "%u", g_ld_rs * 100u);
+          ld_menu_row_set(MR_RS, "Internal resolution", "render_scale", k_menu_rs_c, 3, 0, v, "%s%%");
+      } else ld_menu_row_set(MR_RS, "Internal resolution", "render_scale", k_menu_rs, 5, 0, v, "%s%%"); }
     { const char* e = getenv("LD_ANISO"); if (!e) e = getenv("PS3_ANISO");
       int a = e ? atoi(e) : 0; if (a < 2) a = 0; else if (a > 16) a = 16;
       snprintf(v, sizeof v, "%d", a);
       ld_menu_row_set(MR_ANISO, "Anisotropic filtering", "aniso", k_menu_aniso, 5, 1, v, "%sx"); }
     ld_menu_row_set(MR_SHADOW, "Dynamic shadows", "no_shadows", k_menu_shadow, 2, 1, cellPad_no_shadows() ? "1" : "0", "%s");
+    /* the quick menu's rows (the consoles; hidden elsewhere, ld_menu_row_shown) */
+    { static ld_menu_choice ups[LD_MENU_UPS_N];   /* the upscaler table's values and texts as the row's choices */
+      for (int i = 0; i < LD_MENU_UPS_N; i++) { ups[i].val = k_menu_upscalers[i].val; ups[i].text = k_menu_upscalers[i].text; }
+      const char* e = getenv("LD_UPSCALER");
+      const int i = e && e[0] ? ld_menu_ups_find(e) : 0;
+      s_menu.ups_start = s_menu.ups_live = i;
+      ld_menu_row_set(MR_UPSCALER, "Upscaler", "upscaler", ups, LD_MENU_UPS_N, 1, i >= 0 ? ups[i].val : e, "%s"); }
+    ld_menu_row_set(MR_PROF, "Profiler", "profiler", k_menu_onoff, 2, 1,
+#if LD_MENU_CONSOLE
+                    ld_menu_prof_ok() && ps4_hot_profiler_enabled() ? "1" : "0",
+#else
+                    "0",
+#endif
+                    "%s");
+    ld_perf_init();
+    ld_menu_row_set(MR_PERFLOG, "Performance log", "perf_log", k_menu_onoff, 2, 1, s_ld_perf_log == 1 || (s_ld_perf_log < 0 && s_ld_perf_on > 0) ? "1" : "0", "%s");
+    if (g_ld_hitch_ms < 0) { const char* e = getenv("LD_HITCH_MS"); g_ld_hitch_ms = e ? atoi(e) : 40; }   /* as ld_present */
+    snprintf(v, sizeof v, "%d", g_ld_hitch_ms > 0 ? g_ld_hitch_ms : 0);
+    ld_menu_row_set(MR_HITCH, "Hitch log", "hitch_log", k_menu_hitch, 2, 1, v, "%s ms");
+    /* the rows whose switch env.txt sets (ld_menu_settings_boot): a change there lasts until the game restarts */
+    { const char* p = getenv("LD_MENU_PINNED");
+      for (int i = 0; p && p[0] && i < MR_N; i++) {
+          const size_t kl = s_menu.row[i].key ? strlen(s_menu.row[i].key) : 0;
+          for (const char* q = p; kl && q && *q; q = strchr(q, ','), q = q ? q + 1 : NULL)
+              if (!strncmp(q, s_menu.row[i].key, kl) && (q[kl] == ',' || !q[kl])) s_menu.row[i].pinned = 1;
+      } }
     { const DWORD n = GetEnvironmentVariableW(L"PS3_INGAME_SETTINGS", s_menu.wfile, MAX_PATH - 8);
       if (n == 0 || n >= MAX_PATH - 8) s_menu.wfile[0] = 0;
       /* the C runtime's copy (set after the start by the game's own code), and the name as plain text in the exe:
@@ -1733,13 +2425,25 @@ static void ld_menu_init(void)
       } }
     s_menu.state = 1;
     g_pad_menu_enabled = 1;
-    fprintf(stderr, "[menu] in-game menu ready: %s or hold SELECT opens it; language %s; settings file: %s; patches: Unlock FPS %s, "
+    { int cms = 0; const int chord = cellPad_menu_combo(&cms); char pins[160] = "";
+      for (int i = 0; i < MR_N; i++)
+          if (s_menu.row[i].pinned && ld_menu_row_shown(i)) {
+              const size_t l = strlen(pins);
+              snprintf(pins + l, sizeof pins - l, "%s%s", l ? " " : "", s_menu.row[i].key);
+          }
+      fprintf(stderr, "[menu] quick menu: %s; %d categories; rows env.txt sets: %s\n",
+              chord ? "L1+L2+L3+R1+R2+R3 held opens / closes it" : "L1+L2+L3+R1+R2+R3 off (LD_MENU_COMBO=0)", s_menu_ncat,
+              pins[0] ? pins : "none");
+      if (chord) fprintf(stderr, "[menu] the chord is held %d ms\n", cms); }
+    { const char* by = !LD_MENU_CONSOLE ? s_menu.vk_name : cellPad_menu_combo(NULL) ? "L1+L2+L3+R1+R2+R3" : "";
+    fprintf(stderr, "[menu] in-game menu ready: %s%shold SELECT opens it; language %s; settings file: %s; patches: Unlock FPS %s, "
             "Disable SPU MLAA %s, Disable Motion Blur %s (%s); FSR files %s; test script: %d event(s)\n",
-            s_menu.vk_name, s_menu.lang == 1 ? "es" : s_menu.lang == 2 ? "pt" : "en",
-            s_menu.wfile[0] ? s_menu.file : "none (PS3_INGAME_SETTINGS not set: nothing is saved)",
+            by, by[0] ? " or " : "", s_menu.lang == 1 ? "es" : s_menu.lang == 2 ? "pt" : "en",
+            s_menu.wfile[0] ? s_menu.file : LD_MENU_CONSOLE ? "none (PS3_INGAME_SETTINGS is empty: nothing is saved)"
+                                                            : "none (PS3_INGAME_SETTINGS not set: nothing is saved)",
             s_menu.p_unlock ? "on" : "off", s_menu.p_mlaa ? "on" : "off", s_menu.blur_off_start ? "on" : "off",
             s_menu.can_patch ? "can be switched while playing" : "cannot be switched while playing",
-            s_menu.fsr_dll ? "found" : "not found", s_menu.n_ev);
+            s_menu.fsr_dll ? "found" : "not found", s_menu.n_ev); }
 }
 
 /* Once per presented frame. draw: 0 = the frame's work only, 1 = that and the panel, 2 = the panel only (bbi's
@@ -1756,7 +2460,7 @@ static int ld_menu_present_panel(u32 bbi, u32 dw, u32 dh, int draw)
         /* the whole cost of a menu that is closed: one key, one flag */
         const int down = (GetAsyncKeyState(s_menu.vk) & 0x8000) != 0;
         if (!down) s_menu.key_was = 0;
-        if (!down && !g_pad_menu_hold_req) return 0;
+        if (!down && !g_pad_menu_hold_req && !g_pad_menu_combo_req) return 0;
     }
     if (s_menu.n_ev) ld_menu_script();
     if (s_menu.report) ld_menu_reports();
@@ -1765,7 +2469,8 @@ static int ld_menu_present_panel(u32 bbi, u32 dw, u32 dh, int draw)
         const int down = (GetAsyncKeyState(s_menu.vk) & 0x8000) != 0;
         const int pressed = down && !s_menu.key_was;
         s_menu.key_was = down;
-        if (g_pad_menu_hold_req) { g_pad_menu_hold_req = 0; ld_menu_open("holding SELECT"); }
+        if (g_pad_menu_hold_req) { g_pad_menu_hold_req = 0; g_pad_menu_combo_req = 0; ld_menu_open("holding SELECT"); }
+        else if (g_pad_menu_combo_req) { g_pad_menu_combo_req = 0; ld_menu_open("L1+L2+L3+R1+R2+R3"); }
         else if (pressed && ld_menu_focused()) ld_menu_open(s_menu.vk_name);
         if (!s_menu.open) {   /* ovl4: the fade out after closing */
             if (!ld_menu_fading()) { s_menu.close_us = 0; return 0; }
@@ -1774,12 +2479,19 @@ static int ld_menu_present_panel(u32 bbi, u32 dw, u32 dh, int draw)
             return 1;
         }
     } else {
-        g_pad_menu_hold_req = 0;
+        g_pad_menu_hold_req = 0; g_pad_menu_combo_req = 0;
         const unsigned n = ld_menu_nav();
         const unsigned long long now = GetTickCount64();
         if (s_menu.nav_prev == ~0u) s_menu.nav_prev = n;          /* just opened: what is held does not count */
         const unsigned pressed = n & ~s_menu.nav_prev, released = s_menu.nav_prev & ~n;
         unsigned act = pressed & (MN_UP | MN_DOWN | MN_LEFT | MN_RIGHT | MN_OK | MN_L1 | MN_R1);
+        /* the chord on its way (another of its six, or L1 and R1 together): L1 / R1 do not page */
+        if ((n & MN_CHORDX) || (n & (MN_L1 | MN_R1)) == (MN_L1 | MN_R1)) act &= ~(MN_L1 | MN_R1);
+        /* L1+L2+L3+R1+R2+R3 again (once the one that opened it was let go), for the chord's time, closes it */
+        int cms = 150;
+        const int chord = cellPad_menu_combo(&cms);
+        if (!(n & MN_CHORD)) { s_menu.chord_armed = 1; s_menu.chord_since = 0; }
+        else if (s_menu.chord_armed && !s_menu.chord_since) s_menu.chord_since = now;
         if (act & MN_L1) ld_menu_cat_step(-1);
         else if (act & MN_R1) ld_menu_cat_step(1);
         /* a held direction repeats: after 0.35 s, then every 0.12 s */
@@ -1797,6 +2509,7 @@ static int ld_menu_present_panel(u32 bbi, u32 dw, u32 dh, int draw)
         else if (released & MN_ESC) ld_menu_close("Esc");          /* on release: the window never sees this Esc as its own */
         else if (pressed & MN_KEY) { s_menu.key_was = 1; ld_menu_close(s_menu.vk_name); }
         else if (s_menu.sel_since && now - s_menu.sel_since >= 500) ld_menu_close("holding SELECT");
+        else if (chord && s_menu.chord_since && now - s_menu.chord_since >= (unsigned long long)cms) ld_menu_close("L1+L2+L3+R1+R2+R3");
         s_menu.nav_prev = n;
         if (!s_menu.open) {   /* just closed: the fade out starts */
             if (s_fsr3.on && !ld_fgui_usable()) s_fsr3.menu_hold = 3;

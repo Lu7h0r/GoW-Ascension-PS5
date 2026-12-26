@@ -9,6 +9,7 @@
 #include "sysPrxForUser.h"
 #include <ps3emu/guest_call.h>
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base, vm_write32: translate + byte-swap */
+#include "../../runtime/spu/tex_swatch.h"   /* tex_swatch_wrote: a write through a host pointer (LD_TEX_SWATCH) */
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
@@ -335,6 +336,7 @@ s32 _sys_strncpy(char* dst, const char* src, u32 size)
     char* d = (char*)yz_g2h(dst); const char* s = (const char*)yz_g2h(src);
     if (!d || !s) return CELL_EFAULT;
     strncpy(d, s, size);
+    tex_swatch_wrote((uint32_t)(uintptr_t)dst, size);
     return CELL_OK;
 }
 
@@ -343,6 +345,7 @@ s32 _sys_strcat(char* dst, const char* src)
     char* d = (char*)yz_g2h(dst); const char* s = (const char*)yz_g2h(src);
     if (!d || !s) return CELL_EFAULT;
     strcat(d, s);
+    tex_swatch_wrote((uint32_t)(uintptr_t)dst, strlen(d) + 1u);
     return CELL_OK;
 }
 
@@ -358,14 +361,14 @@ s32 _sys_strcmp(const char* s1, const char* s2)
 char* _sys_strcpy(char* dst, const char* src)
 {
     char* d = (char*)yz_g2h(dst); const char* s = (const char*)yz_g2h(src);
-    if (d && s) strcpy(d, s);
+    if (d && s) { strcpy(d, s); tex_swatch_wrote((uint32_t)(uintptr_t)dst, strlen(d) + 1u); }
     return dst;
 }
 
 char* _sys_strncat(char* dst, const char* src, u32 size)
 {
     char* d = (char*)yz_g2h(dst); const char* s = (const char*)yz_g2h(src);
-    if (d && s) strncat(d, s, size);
+    if (d && s) { strncat(d, s, size); tex_swatch_wrote((uint32_t)(uintptr_t)dst, strlen(d) + 1u); }
     return dst;
 }
 
@@ -379,14 +382,14 @@ s32 _sys_strncmp(const char* s1, const char* s2, u32 size)
 void* _sys_memset(void* dst, s32 val, u32 size)
 {
     void* d = yz_g2h(dst);
-    if (d) memset(d, val, size);
+    if (d) { memset(d, val, size); tex_swatch_wrote((uint32_t)(uintptr_t)dst, size); }
     return dst;
 }
 
 void* _sys_memcpy(void* dst, const void* src, u32 size)
 {
     void* d = yz_g2h(dst); const void* s = yz_g2h(src);
-    if (d && s) memcpy(d, s, size);
+    if (d && s) { memcpy(d, s, size); tex_swatch_wrote((uint32_t)(uintptr_t)dst, size); }
     return dst;
 }
 
@@ -484,7 +487,7 @@ s32 sys_ppu_thread_once(u32 once_ctrl_ea, u32 init_opd)
     slot_unlock();
 
     if (first && init_opd && g_ps3_guest_caller) {
-        static int n = 0;
+        static unsigned n = 0;
         if (n++ < 8)
             printf("[sysPrxForUser] sys_ppu_thread_once: running init 0x%08X"
                    " (ctrl 0x%08X)\n", init_opd, once_ctrl_ea);

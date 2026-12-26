@@ -275,7 +275,7 @@ int64_t sys_semaphore_create(ppu_context* ctx)
     /* Identify every semaphore at birth: name + creator's guest LR. The
      * LBP movie stall was a 2369-waits/0-posts semaphore whose OWNER took
      * grep archaeology to guess -- the name would have said it instantly. */
-    { static int _n = 0;
+    { static unsigned _n = 0;
       if (_n++ < 48)
           fprintf(stderr, "[sem] create id=%u name='%.8s' init=%d max=%d id_out=0x%08X lr=0x%08X\n",
                   sem_id, s->name, initial, max_val, id_out_addr, (uint32_t)ctx->lr); }
@@ -348,7 +348,7 @@ static int64_t sys_semaphore_wait_impl(ppu_context* ctx)
      * writes, so a port can satisfy them here. Defined weakly below, so this is
      * a no-op for a port that does not need it. */
     { extern void ps3_spu_job_complete_pending(void); ps3_spu_job_complete_pending(); }
-    { static int _n = 0; if (getenv("SEMTID") && _n++ < 60000)
+    { static unsigned _n = 0; if (getenv("SEMTID") && _n++ < 60000)
         fprintf(stderr, "[WAIT tid=%llu] semaphore_wait(sem=%u timeout=%llu cia=0x%08X lr=0x%08X)\n",
                 (unsigned long long)ctx->thread_id, sem_id, (unsigned long long)timeout_us,
                 (unsigned)ctx->cia, (unsigned)ctx->lr);
@@ -363,7 +363,7 @@ static int64_t sys_semaphore_wait_impl(ppu_context* ctx)
     /* SEMCHAIN: dump the guest call-chain at the main thread's sem=7 poll (the
      * "loading done" wait) to locate its loop -- is it meant to re-post sem=3? */
     if (getenv("SEMCHAIN") && sem_id == 7 && ctx->thread_id == 0) {
-        static int _c = 0;
+        static unsigned _c = 0;
         if (_c++ < 2) { extern void ppu_log_host_chain(const char*); ppu_log_host_chain("sem7-wait-tid0"); }
     }
     if (sem_id == 0 || sem_id > SYS_SEMAPHORE_MAX) {
@@ -512,7 +512,7 @@ int64_t sys_semaphore_post(ppu_context* ctx)
     /* SEMCHAIN: dump the guest call-chain at every sem=3 post (the sema the main
      * loading thread starves on) -- reveals which thread/loop produces it. */
     if (getenv("SEMCHAIN") && sem_id == 3) {
-        static int _c = 0;
+        static unsigned _c = 0;
         if (_c++ < 3) { extern void ppu_log_host_chain(const char*);
             fprintf(stderr, "[SEMCHAIN] sem=3 post by tid=%llu\n", (unsigned long long)ctx->thread_id);
             ppu_log_host_chain("sem3-post"); }

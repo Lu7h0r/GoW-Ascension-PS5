@@ -48,6 +48,9 @@ void np_trophy_event_push(int id, unsigned long long unix_time);
 int  np_trophy_event_take(np_trophy_event* out);       /* 1 = one taken */
 /* A hook for a later "trophy unlocked" sound (none today): called on every push, from the game's thread. */
 extern void (*g_np_trophy_sound_hook)(int id, char grade);
+/* The whole set's state, after the saved trophies are read and after each new one, from the game's thread with the trophy lock held
+ * (v01.03: the PS5's own trophy list, ps5/kit/ps5_trophies.c). Must copy and return. unix_time 0 = not earned. */
+extern void (*g_np_trophy_state_hook)(int count, const char* grade, const unsigned char* hidden, const unsigned long long* unix_time);
 
 #ifdef __cplusplus
 }

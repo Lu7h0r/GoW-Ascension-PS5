@@ -274,8 +274,8 @@ VMX_INL float vmx_minf(float x, float y) {
 }
 VMX_FBIN(vmx_vaddfp_ref, vmx_f(x) + vmx_f(y), 1)
 VMX_FBIN(vmx_vsubfp_ref, vmx_f(x) - vmx_f(y), 1)
-VMX_FBIN(vmx_vmaxfp, vmx_maxf(vmx_f(x), vmx_f(y)), 0)
-VMX_FBIN(vmx_vminfp, vmx_minf(vmx_f(x), vmx_f(y)), 0)
+VMX_FBIN(vmx_vmaxfp_ref, vmx_maxf(vmx_f(x), vmx_f(y)), 0)
+VMX_FBIN(vmx_vminfp_ref, vmx_minf(vmx_f(x), vmx_f(y)), 0)
 
 VMX_INL void vmx_vmaddfp_ref(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
     for (int i = 0; i < 4; i++) {
@@ -294,12 +294,8 @@ VMX_INL void vmx_vnmsubfp_ref(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX_A
  * million vectors of random and special values -- zeros, denormals, infinities,
  * NaNs -- with NJ on and off). The loop's byte-at-a-time loads and stores were
  * most of its cost: ~4% of God of War: Ascension's main thread. PPU_VMX_SCALAR:
- * the loop everywhere.
- * Without FMA (the PS4's Jaguar, PS4 v00.22) the lanes are fused all the same:
- * vmx__fma4_odd below, the product exact in double, the sum rounded to odd, then
- * to float (round-to-odd at 53 >= 2 * 24 + 2 bits makes the second rounding the
- * correct one); checked against the FMA instruction by ppu_vmx_fma_test.c. */
-#if defined(__SSE4_1__) && !defined(PPU_VMX_SCALAR)
+ * the loop everywhere. */
+#if defined(__FMA__) && defined(__SSE4_1__) && !defined(PPU_VMX_SCALAR)
 #include <immintrin.h>
 VMX_INL __m128i vmx__bswap4(__m128i v)
 { return _mm_shuffle_epi8(v, _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12)); }
@@ -313,55 +309,20 @@ VMX_INL __m128i vmx__flush4(__m128i x, uint32_t vscr)
 /* Any NaN result is the default QNaN, as vmx_fix. */
 VMX_INL __m128i vmx__fix4(__m128i r)
 {
-    const __m128i nan = _mm_cmpgt_epi32(_mm_and_si128(r, _mm_set1_epi32(0x7FFFFFFF)), _mm_set1_epi32(0x7F800000));
-    return _mm_blendv_epi8(r, _mm_set1_epi32(0x7FC00000), nan);
+    const __m128 f = _mm_castsi128_ps(r);
+    return _mm_blendv_epi8(r, _mm_set1_epi32(0x7FC00000), _mm_castps_si128(_mm_cmpunord_ps(f, f)));
 }
 VMX_INL __m128 vmx__load4(const void* p, uint32_t vscr)
 { return _mm_castsi128_ps(vmx__flush4(vmx__bswap4(_mm_loadu_si128((const __m128i*)p)), vscr)); }
 VMX_INL void vmx__store4(void* p, __m128 r, uint32_t vscr)
 { _mm_storeu_si128((__m128i*)p, vmx__bswap4(vmx__flush4(vmx__fix4(_mm_castps_si128(r)), vscr))); }
-#if defined(__FMA__)
-VMX_INL __m128 vmx__madd4(__m128 a, __m128 c, __m128 b) { return _mm_fmadd_ps(a, c, b); }
-VMX_INL __m128 vmx__msub4(__m128 a, __m128 c, __m128 b) { return _mm_fmsub_ps(a, c, b); }
-#else
-/* a * c + b, fused, in the MXCSR's round-to-nearest (the PPU threads' mode), two lanes a half: p = a * c is exact
- * in double; s = p + b rounded to nearest and e its exact error (Knuth's two-sum); where e != 0 and s is even, s
- * moves one unit towards the exact sum (to the odd neighbour: round to odd); the conversion to float rounds once
- * more, correctly. Inf/NaN sums (s not finite) are left as the double sum gives them: the same Inf, any NaN
- * (vmx__fix4 makes every NaN the default one). */
-VMX_INL __m128d vmx__fma2_odd(__m128d a, __m128d c, __m128d b)
-{
-    const __m128d p = _mm_mul_pd(a, c), s = _mm_add_pd(p, b);
-    const __m128d bb = _mm_sub_pd(s, p);
-    const __m128d e = _mm_add_pd(_mm_sub_pd(p, _mm_sub_pd(s, bb)), _mm_sub_pd(b, bb));
-    const __m128i si = _mm_castpd_si128(s);
-    const __m128i inexact = _mm_castpd_si128(_mm_cmpneq_pd(e, _mm_setzero_pd()));
-    const __m128i even = _mm_cmpeq_epi64(_mm_and_si128(si, _mm_set1_epi64x(1)), _mm_setzero_si128());
-    const __m128i finite = _mm_castpd_si128(_mm_cmplt_pd(_mm_andnot_pd(_mm_set1_pd(-0.0), s), _mm_set1_pd(__builtin_inf())));
-    /* +1 where e has the sign of s (away from zero), -1 where not */
-    const __m128i away = _mm_srli_epi64(_mm_xor_si128(_mm_castpd_si128(e), si), 63);
-    const __m128i step = _mm_sub_epi64(_mm_set1_epi64x(1), _mm_slli_epi64(away, 1));
-    const __m128i m = _mm_and_si128(_mm_and_si128(inexact, even), finite);
-    return _mm_castsi128_pd(_mm_add_epi64(si, _mm_and_si128(step, m)));
-}
-VMX_INL __m128 vmx__fma4(__m128 a, __m128 c, __m128 b)
-{
-    const __m128d lo = vmx__fma2_odd(_mm_cvtps_pd(a), _mm_cvtps_pd(c), _mm_cvtps_pd(b));
-    const __m128d hi = vmx__fma2_odd(_mm_cvtps_pd(_mm_movehl_ps(a, a)), _mm_cvtps_pd(_mm_movehl_ps(c, c)),
-                                     _mm_cvtps_pd(_mm_movehl_ps(b, b)));
-    return _mm_movelh_ps(_mm_cvtpd_ps(lo), _mm_cvtpd_ps(hi));
-}
-VMX_INL __m128 vmx__madd4(__m128 a, __m128 c, __m128 b) { return vmx__fma4(a, c, b); }
-VMX_INL __m128 vmx__msub4(__m128 a, __m128 c, __m128 b)
-{ return vmx__fma4(a, c, _mm_xor_ps(b, _mm_castsi128_ps(_mm_set1_epi32((int)0x80000000u)))); }
-#endif
 VMX_INL void vmx_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr)
 {   /* a * c + b */
-    vmx__store4(d_, vmx__madd4(vmx__load4(a_, vscr), vmx__load4(c_, vscr), vmx__load4(b_, vscr)), vscr);
+    vmx__store4(d_, _mm_fmadd_ps(vmx__load4(a_, vscr), vmx__load4(c_, vscr), vmx__load4(b_, vscr)), vscr);
 }
 VMX_INL void vmx_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr)
 {   /* -(a * c - b), as -fmaf(x, z, -y) */
-    vmx__store4(d_, _mm_xor_ps(vmx__msub4(vmx__load4(a_, vscr), vmx__load4(c_, vscr), vmx__load4(b_, vscr)),
+    vmx__store4(d_, _mm_xor_ps(_mm_fmsub_ps(vmx__load4(a_, vscr), vmx__load4(c_, vscr), vmx__load4(b_, vscr)),
                                _mm_castsi128_ps(_mm_set1_epi32((int)0x80000000u))), vscr);
 }
 #else
@@ -379,16 +340,16 @@ VMX_FUN(vmx_vrsqrtefp_ref, 1.0f / sqrtf(f), 1, 2)
 VMX_FUN(vmx_vexptefp, exp2f(f), 0, 1)
 VMX_FUN(vmx_vlogefp, log2f(f), 0, 1)
 VMX_FUN(vmx_vrfin, nearbyintf(f), 0, 2)      /* host default rounding: to nearest even */
-VMX_FUN(vmx_vrfiz, truncf(f), 0, 2)
-VMX_FUN(vmx_vrfip, ceilf(f), 1, 2)
-VMX_FUN(vmx_vrfim, floorf(f), 1, 2)
+VMX_FUN(vmx_vrfiz_ref, truncf(f), 0, 2)
+VMX_FUN(vmx_vrfip_ref, ceilf(f), 1, 2)
+VMX_FUN(vmx_vrfim_ref, floorf(f), 1, 2)
 
 /* int <-> float with a 2^uimm scale */
 VMX_INL void vmx_vcfux(VMX_D, VMX_B, unsigned uimm) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16];
     for (int i = 0; i < 4; i++) vmx_sw(r, i, vmx_u(ldexpf((float)vmx_w(b, i), -(int)uimm))); VMX_OUT; }
 VMX_INL void vmx_vcfsx_ref(VMX_D, VMX_B, unsigned uimm) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16];
     for (int i = 0; i < 4; i++) vmx_sw(r, i, vmx_u(ldexpf((float)(int32_t)vmx_w(b, i), -(int)uimm))); VMX_OUT; }
-VMX_INL void vmx_vctsxs(VMX_D, VMX_B, unsigned uimm, uint32_t* vscr) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16];
+VMX_INL void vmx_vctsxs_ref(VMX_D, VMX_B, unsigned uimm, uint32_t* vscr) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16];
     for (int i = 0; i < 4; i++) { float f = vmx_f(vmx_w(b, i)) * ldexpf(1.0f, (int)uimm); int32_t v;
         if (f != f) v = 0;
         else if (f < -2147483648.0f) { v = INT32_MIN; *vscr |= VMX_SAT; }
@@ -437,7 +398,7 @@ VMX_INL uint32_t vmx_vcmpbfp(VMX_D, VMX_A, VMX_B) { VMX_ARGS_PREP; int inb = 1;
  * a NaN as in C. Checked bit for bit against the loops (the _ref forms) on
  * random and special values with NJ on and off. vaddfp alone was ~1.5% of God
  * of War: Ascension's main thread as a byte loop. PPU_VMX_SCALAR: the loops. */
-#if defined(__SSE4_1__) && !defined(PPU_VMX_SCALAR)   /* PS4 v00.22: no FMA needed here (was __FMA__ too) */
+#if defined(__FMA__) && defined(__SSE4_1__) && !defined(PPU_VMX_SCALAR)
 VMX_INL __m128i vmx__ld4(const void* p) { return vmx__bswap4(_mm_loadu_si128((const __m128i*)p)); }
 VMX_INL void vmx__st4(void* p, __m128i v) { _mm_storeu_si128((__m128i*)p, vmx__bswap4(v)); }
 VMX_INL __m128i vmx__isnan4(__m128i v)
@@ -451,10 +412,24 @@ VMX_INL __m128i vmx__vnan2_4(__m128i r, __m128i a, __m128i b)
 #define VMX_FBIN4(name, op) \
 VMX_INL void name(VMX_D, VMX_A, VMX_B, uint32_t vscr) { \
     const __m128i x = vmx__flush4(vmx__ld4(a_), vscr), y = vmx__flush4(vmx__ld4(b_), vscr); \
-    const __m128i z = _mm_castps_si128(op(_mm_castsi128_ps(x), _mm_castsi128_ps(y))); \
-    vmx__st4(d_, vmx__flush4(vmx__vnan2_4(z, x, y), vscr)); }
+    const __m128 f = op(_mm_castsi128_ps(x), _mm_castsi128_ps(y)); \
+    __m128i z = _mm_castps_si128(f); \
+    /* v00.95: the NaN rules only where the result has one (a NaN operand always gives one) */ \
+    if (__builtin_expect(_mm_movemask_ps(_mm_cmpunord_ps(f, f)), 0)) z = vmx__vnan2_4(z, x, y); \
+    vmx__st4(d_, vmx__flush4(z, vscr)); }
 VMX_FBIN4(vmx_vaddfp, _mm_add_ps)
 VMX_FBIN4(vmx_vsubfp, _mm_sub_ps)
+/* v00.95, as vmx_maxf / vmx_minf: maxps and minps give the second operand when both are zeros or one is a NaN, so both
+ * orders are asked: two zeros and-ed (max: -0 only from two) or or-ed (min). No input flush, as the loops. */
+#define VMX_FMM4(name, op, join) \
+VMX_INL void name(VMX_D, VMX_A, VMX_B, uint32_t vscr) { \
+    const __m128i x = vmx__ld4(a_), y = vmx__ld4(b_); const __m128 fx = _mm_castsi128_ps(x), fy = _mm_castsi128_ps(y); \
+    __m128i z = _mm_castps_si128(join(op(fx, fy), op(fy, fx))); \
+    if (__builtin_expect(_mm_movemask_ps(_mm_cmpunord_ps(fx, fy)), 0)) \
+        z = _mm_blendv_epi8(z, vmx__vnan2_4(z, x, y), _mm_castps_si128(_mm_cmpunord_ps(fx, fy))); \
+    vmx__st4(d_, vmx__flush4(z, vscr)); }
+VMX_FMM4(vmx_vmaxfp, _mm_max_ps, _mm_and_ps)
+VMX_FMM4(vmx_vminfp, _mm_min_ps, _mm_or_ps)
 VMX_INL __m128 vmx__rcp4(__m128 f) { return _mm_div_ps(_mm_set1_ps(1.0f), f); }
 VMX_INL __m128 vmx__rsqrt4(__m128 f) { return _mm_div_ps(_mm_set1_ps(1.0f), _mm_sqrt_ps(f)); }
 #define VMX_FUN4(name, op) \
@@ -463,6 +438,23 @@ VMX_INL void name(VMX_D, VMX_B, uint32_t vscr) { \
     vmx__st4(d_, vmx__flush4(vmx__vnan1_4(_mm_castps_si128(op(_mm_castsi128_ps(y))), y), vscr)); }
 VMX_FUN4(vmx_vrefp, vmx__rcp4)
 VMX_FUN4(vmx_vrsqrtefp, vmx__rsqrt4)
+VMX_FUN4(vmx_vrfip, _mm_ceil_ps)
+VMX_FUN4(vmx_vrfim, _mm_floor_ps)
+VMX_INL __m128 vmx__trunc4(__m128 f) { return _mm_round_ps(f, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC); }
+VMX_INL void vmx_vrfiz(VMX_D, VMX_B, uint32_t vscr)
+{   /* no input flush in the loop */
+    const __m128i y = vmx__ld4(b_);
+    vmx__st4(d_, vmx__flush4(vmx__vnan1_4(_mm_castps_si128(vmx__trunc4(_mm_castsi128_ps(y))), y), vscr));
+}
+/* cvttps gives 0x80000000 out of range: right below -2^31, all ones xor-ed in at 2^31 and up, a NaN masked to 0. */
+VMX_INL void vmx_vctsxs(VMX_D, VMX_B, unsigned uimm, uint32_t* vscr)
+{
+    const __m128 f = _mm_mul_ps(_mm_castsi128_ps(vmx__ld4(b_)), _mm_castsi128_ps(_mm_set1_epi32((int)((127u + uimm) << 23))));
+    const __m128 hi = _mm_cmpge_ps(f, _mm_set1_ps(2147483648.0f)), lo = _mm_cmplt_ps(f, _mm_set1_ps(-2147483648.0f));
+    const __m128i v = _mm_xor_si128(_mm_cvttps_epi32(f), _mm_castps_si128(hi));
+    vmx__st4(d_, _mm_and_si128(v, _mm_castps_si128(_mm_cmpord_ps(f, f))));
+    if (__builtin_expect(_mm_movemask_ps(_mm_or_ps(hi, lo)), 0)) *vscr |= VMX_SAT;
+}
 /* uimm is the instruction's 5-bit field, so 2^-uimm is a normal float and the
  * multiply is exact, as ldexpf is. */
 VMX_INL void vmx_vcfsx(VMX_D, VMX_B, unsigned uimm)
@@ -492,6 +484,12 @@ VMX_INL uint32_t vmx_vcmpequw(VMX_D, VMX_A, VMX_B)
 VMX_INL void vmx_vaddfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) { vmx_vaddfp_ref(d_, a_, b_, vscr); }
 VMX_INL void vmx_vsubfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) { vmx_vsubfp_ref(d_, a_, b_, vscr); }
 VMX_INL void vmx_vrefp(VMX_D, VMX_B, uint32_t vscr) { vmx_vrefp_ref(d_, b_, vscr); }
+VMX_INL void vmx_vmaxfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) { vmx_vmaxfp_ref(d_, a_, b_, vscr); }
+VMX_INL void vmx_vminfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) { vmx_vminfp_ref(d_, a_, b_, vscr); }
+VMX_INL void vmx_vrfip(VMX_D, VMX_B, uint32_t vscr) { vmx_vrfip_ref(d_, b_, vscr); }
+VMX_INL void vmx_vrfim(VMX_D, VMX_B, uint32_t vscr) { vmx_vrfim_ref(d_, b_, vscr); }
+VMX_INL void vmx_vrfiz(VMX_D, VMX_B, uint32_t vscr) { vmx_vrfiz_ref(d_, b_, vscr); }
+VMX_INL void vmx_vctsxs(VMX_D, VMX_B, unsigned uimm, uint32_t* vscr) { vmx_vctsxs_ref(d_, b_, uimm, vscr); }
 VMX_INL void vmx_vrsqrtefp(VMX_D, VMX_B, uint32_t vscr) { vmx_vrsqrtefp_ref(d_, b_, vscr); }
 VMX_INL void vmx_vcfsx(VMX_D, VMX_B, unsigned uimm) { vmx_vcfsx_ref(d_, b_, uimm); }
 VMX_INL uint32_t vmx_vcmpeqfp(VMX_D, VMX_A, VMX_B) { return vmx_vcmpeqfp_ref(d_, a_, b_); }

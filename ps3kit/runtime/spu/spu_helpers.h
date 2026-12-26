@@ -507,7 +507,7 @@ static inline u128 spu_selb(u128 a, u128 b, u128 c) { return spu_selb_ref(a, b, 
  * as the byte loop). SPU byte P lives at host byte SPU_W(P), i.e. the bytes
  * of each 32-bit word reversed, so swap into SPU order, select, swap back. */
 /* always_inline (v00.26): out of line, clang passed the three vectors in six general registers and back (21 such
- * copies in the PS5 build: 1.35% of all samples at the user's save, besides the callers' spills) */
+ * copies in the PS5 build: 1.35% of all samples at the test save, besides the callers' spills) */
 static inline __attribute__((always_inline)) u128 spu_shufb(u128 a, u128 b, u128 c) {
     /* The selector byte for host byte h is c's host byte h (both are SPU byte
      * h^3), and the SPU byte k it names is host byte k^3 of a or b: so index the
@@ -1189,10 +1189,49 @@ SPU__XS_INLINE int spu__xs_finite4(__m128 r) {
  * went out to them and back at the merge on every op (vmovq, vpextrq, vmovq, punpcklqdq:
  * ~5 instructions and two domain crossings a float op, 192 such moves in one hot job
  * function); the callers merge the two results as __m128i. */
+/* The exact path in one piece, for the SPU's float mode with AVX2 and FMA3: every single is a double (the SPU's exponent
+ * 255 is an ordinary number there), the operation is done once in double and cut to 24 bits. The mode rounds toward zero, so
+ * trunc24(trunc53(v)) = trunc24(v): the SPU's result, for all operands and all lanes, no lane by itself. What
+ * spu__xs_f*_exact did in halves, with every lane out of the host's range again in spu__xs_f*_fix, a scalar loop with
+ * two writes of MXCSR: lanes that hold no number, or 1/0, are common in the game's jobs (RenJob11 had 9% of its time in
+ * there, the animation 3%). SPU_XF_WIDE=0 (compiler define) is the old way. tests/test_spu_float_wide.c checks it against
+ * the scalar references. */
+#ifndef SPU_XF_WIDE
+#define SPU_XF_WIDE 1
+#endif
+#if SPU_XF_WIDE && defined(SPU_ASSUME_SPU_FP) && defined(__AVX2__) && defined(__FMA__)
+#define SPU__XW 1
+/* singles of the SPU to doubles: exact; exponent 0 is a zero */
+SPU__XS_INLINE __m256d spu__xw_ld(__m128i v) {
+    const __m256i q = _mm256_cvtepi32_epi64(v), m = _mm256_and_si256(q, _mm256_set1_epi64x(0x7FFFFFFF));
+    const __m256i d = _mm256_add_epi64(_mm256_slli_epi64(m, 29), _mm256_set1_epi64x(896ll << 52));
+    return _mm256_castsi256_pd(_mm256_or_si256(_mm256_and_si256(d, _mm256_cmpgt_epi64(m, _mm256_set1_epi64x(0x7FFFFF))),
+                                               _mm256_and_si256(q, _mm256_set1_epi64x((long long)0x8000000000000000ull))));
+}
+/* and back, truncated: below 2^-126 it is +0, from 2^129 on the largest number */
+SPU__XS_INLINE __m128i spu__xw_st(__m256d r) {
+    const __m256i u = _mm256_castpd_si256(r), m = _mm256_and_si256(u, _mm256_set1_epi64x(0x7FFFFFFFFFFFFFFFll));
+    const __m256i top = _mm256_cmpgt_epi64(m, _mm256_set1_epi64x((1152ll << 52) - 1));
+    __m256i w = _mm256_srli_epi64(_mm256_sub_epi64(m, _mm256_set1_epi64x(896ll << 52)), 29);
+    w = _mm256_blendv_epi8(w, _mm256_set1_epi64x(0x7FFFFFFF), top);
+    w = _mm256_or_si256(w, _mm256_and_si256(_mm256_srli_epi64(u, 32), _mm256_set1_epi64x(0x80000000ll)));
+    w = _mm256_and_si256(w, _mm256_cmpgt_epi64(m, _mm256_set1_epi64x((897ll << 52) - 1)));
+    return _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(w, _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6)));
+}
+SPU__XS_INLINE __m128i spu__xw_fa(__m128i a, __m128i b) { return spu__xw_st(_mm256_add_pd(spu__xw_ld(a), spu__xw_ld(b))); }
+SPU__XS_INLINE __m128i spu__xw_fm(__m128i a, __m128i b) { return spu__xw_st(_mm256_mul_pd(spu__xw_ld(a), spu__xw_ld(b))); }
+SPU__XS_SLOW __m128i spu__xw_fma(__m128i a, __m128i b, __m128i c) { return spu__xw_st(_mm256_fmadd_pd(spu__xw_ld(a), spu__xw_ld(b), spu__xw_ld(c))); }
+#endif
 SPU__XS_SLOW __m128i spu__xs_fa_std(__m128i a, __m128i b, uint32_t negb) {
+#ifdef SPU__XW
+    return spu__xw_fa(a, _mm_xor_si128(b, _mm_set1_epi32((int)negb)));
+#endif
     return spu__xs_ld(spu__xs_fa_exact(spu__xs_st(a), spu__xs_st(b), negb));
 }
 SPU__XS_SLOW __m128i spu__xs_fm_std(__m128i a, __m128i b) {
+#ifdef SPU__XW
+    return spu__xw_fm(a, b);
+#endif
     return spu__xs_ld(spu__xs_fm_exact(spu__xs_st(a), spu__xs_st(b)));
 }
 /* the sign cleared where the result is zero (the SPU never produces -0) */
@@ -1337,6 +1376,11 @@ SPU__XS_INLINE u128 spu__xs_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t 
         const __m128i x = _mm_xor_si128(spu__xs_ld(a), _mm_set1_epi32((int)negp)), y = spu__xs_ld(b);
         const __m128i z = _mm_xor_si128(spu__xs_ld(c), _mm_set1_epi32((int)negc));
         const __m128 r = _mm_fmadd_ps(_mm_castsi128_ps(x), _mm_castsi128_ps(y), _mm_castsi128_ps(z));
+#ifdef SPU__XW
+        __m128i v = _mm_castps_si128(spu__xs_pos0f(r));
+        if (__builtin_expect(!spu__xs_finite4(r), 0)) v = spu__xw_fma(x, y, z);
+        return spu__xs_st(v);
+#endif
         if (spu__xs_finite4(r)) return spu__xs_st(_mm_castps_si128(spu__xs_pos0f(r)));
         return spu__xs_fma_exact2(a, b, c, negp, negc, 1);
     }

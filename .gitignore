@@ -1,12 +1,17 @@
-# Your disc, your decrypted EBOOT.ELF and everything made from them.
+# Nothing made from the game's own files belongs in this repository.
+# Your disc, your decrypted EBOOT.ELF and everything made from them:
+/game/
 /work/
-# Build trees.
+/shaders/
+/sce_sys/local/
+# Build output, logs, screenshots.
+/out/
+/logs/
 build/
 __pycache__/
 *.pyc
-# The PS4 build: your disc, its shaders and art, logs, packages.
-/ps4/game/
-/ps4/shaders/
-/ps4/logs/
-/ps4/sce_sys/local/
-/out/
+*.elf
+*.pkg
+*.prx
+*.profraw
+*.profdata

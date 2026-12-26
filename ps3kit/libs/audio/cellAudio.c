@@ -470,6 +470,9 @@ static int             s_out_started;
 static int32_t         s_ps4_port = -1;
 #endif
 static u64             s_underruns;
+static _Atomic u64     s_drops;        /* blocks the mixer made with the ring full: thrown away (AUDIO_PACED=0) */
+static pthread_mutex_t s_pace_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  s_pace_cond = PTHREAD_COND_INITIALIZER;   /* the output thread took a block */
 
 static void* audio_out_main(void* arg)
 {
@@ -493,6 +496,9 @@ static void* audio_out_main(void* arg)
                 block[i * 2 + 1] = s_ring[at * 2 + 1];
             }
             atomic_store_explicit(&s_ring_tail, tail + CELL_AUDIO_BLOCK_SAMPLES, memory_order_release);
+            pthread_mutex_lock(&s_pace_lock);   /* AUDIO_PACED: room for the mixer's next block */
+            pthread_cond_signal(&s_pace_cond);
+            pthread_mutex_unlock(&s_pace_lock);
         } else {
             memset(block, 0, sizeof block);
             s_underruns++;
@@ -553,7 +559,10 @@ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
 {
     u64 head = atomic_load_explicit(&s_ring_head, memory_order_relaxed);
     const u64 tail = atomic_load_explicit(&s_ring_tail, memory_order_acquire);
-    if (head - tail + num_samples > AUDIO_RING_FRAMES) return;   /* full: the mixer asked without room */
+    if (head - tail + num_samples > AUDIO_RING_FRAMES) {   /* full: the mixer asked without room */
+        atomic_fetch_add_explicit(&s_drops, 1, memory_order_relaxed);
+        return;
+    }
     for (u32 i = 0; i < num_samples; i++) {
         const u32 at = (u32)((head + i) % AUDIO_RING_FRAMES);
         s_ring[at * 2] = stereo_samples[i * 2];
@@ -575,6 +584,26 @@ static void audio_backend_wait(void) { usleep(1000); }
 static u32 audio_backend_queued_samples(void)
 {
     return (u32)(atomic_load(&s_ring_head) - atomic_load(&s_ring_tail));
+}
+
+/* AUDIO_PACED (default 1; 0: the old fixed sleeps): the mixer makes its next block only while the ring holds
+ * fewer than four (21 ms, audio_backend_room), woken when the output thread hands a block to the port, so it
+ * runs at the port's clock. The old loop slept 2 or 5 ms after each 5.33 ms block whatever the ring held: it
+ * ran ahead of the port until the ring was full and then threw blocks away (a skip in the sound each time),
+ * or fell behind and the port played silence. Returns 0 when there is no output thread to pace on. */
+static int audio_backend_pace(void)
+{
+    if (!s_out_started) return 0;
+    pthread_mutex_lock(&s_pace_lock);
+    while (s_mix_thread_running && audio_backend_room() == 0) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 20000000L;   /* at most 20 ms: the flag is seen even if no block is taken */
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_nsec -= 1000000000L; ts.tv_sec++; }
+        pthread_cond_timedwait(&s_pace_cond, &s_pace_lock, &ts);
+    }
+    pthread_mutex_unlock(&s_pace_lock);
+    return 1;
 }
 
 #endif /* AUDIO_BACKEND_PS4 || AUDIO_BACKEND_NULL */
@@ -1503,18 +1532,64 @@ static void* audio_mix_thread_func(void* arg)
     { extern void ps3_host_thread_name(const char*); ps3_host_thread_name("cellAudio mix"); }
     (void)arg;
     printf("[cellAudio] Mixing thread started\n");
+#if AUDIO_BACKEND_PS4 || AUDIO_BACKEND_NULL
+    const char* pe = getenv("AUDIO_PACED");
+    const int paced = !(pe && *pe == '0');
+    const char* se = getenv("AUDIO_STATS");
+    const int stats = !(se && *se == '0');
+#if AUDIO_BACKEND_PS4
+    /* AUDIO_MIX_PRIO (default 450; 0: as created, 700 like the game's threads): the mixer above the game's
+     * threads, below the output thread (400). It sleeps between blocks; at 700 with FIFO turns a wake that
+     * landed on a busy SPU worker's processor waited until that worker blocked. */
+    { const char* e = getenv("AUDIO_MIX_PRIO");
+      const int pr = e && *e ? atoi(e) : 450;
+      if (pr >= 256 && pr <= 767) ps4_kit_set_thread_priority(pr);
+      printf("[cellAudio] mixer: %s (AUDIO_PACED), priority %d (AUDIO_MIX_PRIO), stats every 30 s %s (AUDIO_STATS)\n",
+             paced ? "paced by the output thread, 4 blocks ahead" : "fixed sleeps (old)", pr >= 256 && pr <= 767 ? pr : 0,
+             stats ? "on" : "off"); }
+#endif
+    struct timespec st0; clock_gettime(CLOCK_MONOTONIC, &st0);
+    u64 mixed = 0, mixed0 = 0, drops0 = 0, under0 = 0;
+    u32 fill_min = ~0u, fill_max = 0;
+#endif
 
     while (s_mix_thread_running) {
+#if AUDIO_BACKEND_PS4 || AUDIO_BACKEND_NULL
+        const int was_paced = paced && audio_backend_pace();
+        if (!s_mix_thread_running) break;
+        { const u32 q = audio_backend_queued_samples() / CELL_AUDIO_BLOCK_SAMPLES;
+          if (q < fill_min) fill_min = q;
+          if (q > fill_max) fill_max = q; }
+#else
+        const int was_paced = 0;
+#endif
         audio_mix_one_block();
         audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
         audio_notify_event_queues();
 
-        u32 queued = audio_backend_queued_samples();
-        if (queued > CELL_AUDIO_BLOCK_SAMPLES * 4) {
-            usleep(5000);
-        } else {
-            usleep(2000);
+        if (!was_paced) {
+            u32 queued = audio_backend_queued_samples();
+            if (queued > CELL_AUDIO_BLOCK_SAMPLES * 4) {
+                usleep(5000);
+            } else {
+                usleep(2000);
+            }
         }
+#if AUDIO_BACKEND_PS4 || AUDIO_BACKEND_NULL
+        mixed++;
+        if (stats && (mixed & 63) == 0) {
+            struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+            const double s = (double)(now.tv_sec - st0.tv_sec) + (double)(now.tv_nsec - st0.tv_nsec) / 1e9;
+            if (s >= 30.0) {
+                const u64 d = atomic_load_explicit(&s_drops, memory_order_relaxed), u = s_underruns;
+                printf("[cellAudio] per %.0f s: mixed %llu blocks (%.1f a second; the port takes 187.5), thrown away "
+                       "with the ring full %llu, silence played for want of a block %llu; ring held %u..%u blocks\n",
+                       s, (unsigned long long)(mixed - mixed0), (double)(mixed - mixed0) / s,
+                       (unsigned long long)(d - drops0), (unsigned long long)(u - under0), fill_min, fill_max);
+                st0 = now; mixed0 = mixed; drops0 = d; under0 = u; fill_min = ~0u; fill_max = 0;
+            }
+        }
+#endif
     }
 
     printf("[cellAudio] Mixing thread stopped\n");

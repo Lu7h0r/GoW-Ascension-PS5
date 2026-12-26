@@ -442,6 +442,22 @@ typedef struct spu_context {
     uint64_t      frag_mask[2];
     const uint8_t* frag_mask_ls;
     uint32_t      frag_mask_size;
+    /* v00.68 (SPU_HALT_CTX_PAD, spu_channels.c): this context's own halt landing pad -- a copy of the jump buffer
+     * of the spu_run_with_halt frame running it, the host thread that frame is on, and the context it was made
+     * for (a context copied with memcpy does not inherit it). spu_halt uses it only when the thread's landing pad
+     * is not armed: the spear freeze, where a standalone task's EXIT halt found it unarmed and came back to the
+     * task. NULL while no run of this context is live. Last in the struct: no other field moves. */
+    void*         halt_pad;
+    uintptr_t     halt_pad_thread;
+    const void*   halt_pad_owner;
+    /* v00.70 (SPU_TLS_CHECK, spu_channels.c): what this run's host thread had for its emulated thread-locals when
+     * the run began -- the emutls array (pthread_getspecific of emutls's key), the address of the halt pad's armed
+     * flag, the thread id -- checked at the run's syscalls and halts (v00.69: by its EXIT a task's thread read
+     * every thread-local fresh). tls_reported: this run has said so once. */
+    void*         tls_array;
+    void*         tls_armed_obj;
+    uint32_t      tls_tid;
+    uint32_t      tls_reported;
 } spu_context;
 
 /* Reserved LS addresses (inside the kernel area, below the 0xA00 policy-module
@@ -685,7 +701,7 @@ static __attribute__((noinline, cold)) void spu_ls_write_probe_smc(spu_context* 
         const char* l = getenv("SPU_SMC_LO"); lo = l ? (uint32_t)strtoul(l,0,0) : 0xA00;
         const char* h = getenv("SPU_SMC_HI"); hi = h ? (uint32_t)strtoul(h,0,0) : 0x3700; }
       if (s >= 0 && (uint32_t)ctx->image_id == img && lsa >= lo && lsa < hi) {
-          static int _n = 0;
+          static unsigned _n = 0;
           if (_n++ < 48)
               fprintf(stderr, "[spu-SMC] img=%d WROTE CODE @0x%05X (pc=0x%05X) = %02X%02X%02X%02X\n",
                       ctx->image_id, lsa, (uint32_t)ctx->pc & SPU_LS_MASK,

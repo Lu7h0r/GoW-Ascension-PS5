@@ -1401,8 +1401,10 @@ DWORD   GetEnvironmentVariableW(const wchar_t* name, wchar_t* buffer, DWORD size
 
 /* ---------------------------------------------------------------------------
  * GDI text into 32-bit bitmaps (the live renderer's menu, credit and toast
- * text). No fonts here yet: CreateCompatibleDC fails, and every caller takes
- * its no-text path. The types and values are Windows' so they compile as is.
+ * text): win32_gdi_posix.inc, stb_truetype with built-in faces (Lato subsets
+ * named "GoWA Menu Sans") for every face asked for, and the TrueType files
+ * AddFontResourceExW loads. The types and values are Windows' so the callers
+ * compile as they are.
  * -----------------------------------------------------------------------*/
 typedef void* HDC;
 typedef void* HFONT;

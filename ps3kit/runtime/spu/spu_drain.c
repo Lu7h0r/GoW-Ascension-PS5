@@ -81,6 +81,10 @@ void* volatile    g_pm_flow_ctx = 0;
 
 #include <stdlib.h>
 #include <stdio.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 /* Sync-model ring-drain: the wwsjob PM's job ring drains only when jobs mark
  * their record's "done" bit (0x8000 in the record's first halfword @LS 0xDF0).
@@ -215,7 +219,7 @@ static uint32_t s_et_ring[64]; static uint32_t s_et_ri;
  * report it and halt. Shared by the full step check and the inline one. */
 static void spu_job_end_at_ls0(spu_context* ctx)
 {
-    static int _n = 0;
+    static unsigned _n = 0;
     if (_n++ < 8)
         fprintf(stderr, "[spurs-job] img=%d branched to LS 0 -- job complete\n",
                 ctx->image_id);
@@ -280,7 +284,7 @@ void spu_task_launch_check(spu_context* ctx, void* fn)
       if (s_t >= 0 && ctx->image_id == s_t) {
           if (s_from >= 0 && !s_armed &&
               ((uint32_t)ctx->pc & SPU_LS_MASK) == (uint32_t)s_from) s_armed = 1;
-          static int n = 0;
+          static unsigned n = 0;
           if ((s_from < 0 || s_armed) && n++ < 40) {
               fprintf(stderr, "[step] pc=0x%05X r1=0x%05X r2=0x%08X r3=0x%08X r4=0x%08X\n",
                       (uint32_t)ctx->pc & SPU_LS_MASK, ctx->gpr[1]._u32[0],
@@ -314,7 +318,7 @@ void spu_task_launch_check(spu_context* ctx, void* fn)
         r[2] = (uint8_t)(w >> 8);  r[3] = (uint8_t)w;
         marked++;
     }
-    static int _n = 0;
+    static unsigned _n = 0;
     if (marked && _n++ < 12)
         fprintf(stderr, "[pm-jobdrain] ring-full spin: marked %d pending records done\n", marked);
 }
@@ -493,7 +497,7 @@ int spu_irq_regs_maybe_restore(spu_context* ctx)
                     ctx->irq_frame = f->prev;      /* returned to its loop the ordinary way */
                 if (f && ctx->host_depth > f->depth) {
                     { static int s_it = -1; if (s_it < 0) s_it = getenv("SPU_IRQTRACE") ? 1 : 0;
-                      static int _n = 0;
+                      static unsigned _n = 0;
                       if (s_it && _n++ < 200)
                           fprintf(stderr, "[irq] IRET at depth %u unwinds to taking frame depth %u (srr0=0x%05X)\n",
                                   ctx->host_depth, f->depth, ctx->pc & SPU_LS_MASK); }
@@ -504,7 +508,7 @@ int spu_irq_regs_maybe_restore(spu_context* ctx)
                      * keeps no frame: the driver's own restart re-enters at
                      * srr0 with the host stack empty, which is that frame. */
                     { static int s_it = -1; if (s_it < 0) s_it = getenv("SPU_IRQTRACE") ? 1 : 0;
-                      static int _n = 0;
+                      static unsigned _n = 0;
                       if (s_it && _n++ < 200)
                           fprintf(stderr, "[irq] IRET at depth %u unwinds to the driver (srr0=0x%05X)\n",
                                   ctx->host_depth, ctx->pc & SPU_LS_MASK); }
@@ -589,7 +593,7 @@ void (*spu_take_interrupt(spu_context* ctx,
     } else if (op9 == 0x064) {       /* br i16 (relative to LS 0) */
         target = (((w >> 7) & 0xFFFF) << 2) & SPU_LS_MASK;
     } else {
-        static int _w = 0;
+        static unsigned _w = 0;
         if (_w++ < 4)
             fprintf(stderr, "[spu-int] pending (st=0x%X mask=0x%X) but LS0 word "
                     "0x%08X is no branch -- not taken\n",
@@ -605,12 +609,12 @@ void (*spu_take_interrupt(spu_context* ctx,
       spu_evlog(ctx, "INT-take srr0/target", ctx->srr0 & SPU_LS_MASK, target & SPU_LS_MASK); }
     spu_irq_regs_save(ctx);          /* hardware contract: handler preserves regs */
     { static int s_it = -1; if (s_it < 0) s_it = getenv("SPU_IRQTRACE") ? 1 : 0;
-      if (s_it) { static int _n = 0; if (_n++ < 200)
+      if (s_it) { static unsigned _n = 0; if (_n++ < 200)
         fprintf(stderr, "[irq] TAKE srr0=0x%05X depth=%d r13=%08X r15=%08X\n",
                 ctx->srr0 & SPU_LS_MASK, ctx->host_depth,
                 ctx->gpr[13]._u32[0], ctx->gpr[15]._u32[0]); } }
     ctx->pc = target & SPU_LS_MASK;
-    { static int _n = 0;
+    { static unsigned _n = 0;
       if (_n++ < 16) {
           /* WWS Load->Run diagnosis: the job-manager interrupt handler advances
            * g_WwsJob_loadJobState kReadCommands(1)->kExecuteCommands(2) only if
@@ -815,7 +819,35 @@ static __attribute__((noinline, cold)) void spu_drain_livelock_note(spu_context*
     extern unsigned long long ps3_ms_now(void);
     const uint32_t ret = return_pc & SPU_LS_MASK;
     if (pc != t_pc || ret != t_ret) { t_pc = pc; t_ret = ret; t_n = 1; t_ms = ps3_ms_now(); return; }
-    if (++t_n != 1000000u) return;
+    ++t_n;
+    /* v00.67 (the spear freeze): a standalone SPURS task whose EXIT came back to its link (0xC1E0 in God of War:
+     * Ascension's image 3) runs the next function, which ends `bi $r0` with r0 still that link: resumed here
+     * forever while the PPU waits in cellSpursJoinTask2 and the heap grows by gigabytes. After 100,000 resumes in
+     * a row at the link of this thread's last EXIT, end the task as EXIT does. SPU_EXIT_LIVELOCK_HALT=0: off.
+     * v00.68: the EXIT came back because spu_halt found this thread's landing pad unarmed and returned -- and so did
+     * this guard's own spu_halt (16 lines, then silence: it fired every 100,000 resumes). spu_halt now lands in the
+     * context's own run in that case (SPU_HALT_CTX_PAD, spu_channels.c), so the EXIT ends the task itself and this
+     * stays a backstop. */
+    if (t_n == 100000u && !ctx->policy_mode) {
+        static int s_eg = -1;
+        if (s_eg < 0) { const char* e = getenv("SPU_EXIT_LIVELOCK_HALT"); s_eg = !(e && e[0] == '0'); }
+        extern uint32_t spu_task_exit_link(void);
+        const uint32_t xl = spu_task_exit_link();
+        if (s_eg && (xl & 0x80000000u) && (xl & SPU_LS_MASK) == (pc & SPU_LS_MASK)) {
+            static unsigned _n = 0;
+            if (_n++ < 16) {
+                fprintf(stderr, "[spu] task EXIT came back: pc 0x%05X (its EXIT's link) resumed 100000 times in a row "
+                                "(return_pc 0x%05X img=%d depth=%u): ending the task as EXIT does\n", pc, ret,
+                        ctx->image_id, (unsigned)ctx->host_depth);
+                fflush(stderr);
+            }
+            t_n = 0; t_pc = ~0u;
+            ctx->status = SPU_STATUS_STOPPED_BY_STOP;
+            { extern void spu_halt(spu_context*); spu_halt(ctx); }
+            return;
+        }
+    }
+    if (t_n != 1000000u) return;
     if (s_on < 0) { const char* e = getenv("SPU_DRAIN_LIVELOCK"); s_on = !(e && e[0] == '0'); }
     if (!s_on || ps3_ms_now() - t_ms > 10000ull || __atomic_exchange_n(&s_said, 1, __ATOMIC_ACQ_REL)) return;
     const uint8_t* q = ctx->ls + (pc & 0x3FFFCu);
@@ -829,6 +861,58 @@ static __attribute__((noinline, cold)) void spu_drain_livelock_note(spu_context*
             ctx->gpr[0]._u32[0], ctx->gpr[1]._u32[0], ctx->gpr[2]._u32[0], ctx->gpr[3]._u32[0],
             ctx->gpr[4]._u32[0], ctx->gpr[5]._u32[0]);
     fflush(stderr);
+    {   /* SPU_LIVELOCK_DUMP=<dir> (v00.64/65, diagnostic, off by default; the spear freeze). First the log gets the
+         * taskset state words (0x2700-0x277F) and 128 bytes from pc-64; then <dir>/spu_livelock_<pc>.txt (pc, state,
+         * the 128 registers) and <dir>/spu_livelock_<pc>.ls (the whole local store), written with open/write (v00.64's
+         * stdio dump stopped after 17 KB) -- once a run. */
+#if !defined(_WIN32)
+        const char* d = getenv("SPU_LIVELOCK_DUMP");
+        if (d && *d) {
+            const uint8_t* L = ctx->ls;
+            char line[1400];
+            int n = snprintf(line, sizeof line, "[spu] drain LIVELOCK state 2700:");
+            for (uint32_t o = 0x2700; o < 0x2780; o += 4)
+                n += snprintf(line + n, sizeof line - (size_t)n, " %02X%02X%02X%02X", L[o], L[o + 1], L[o + 2], L[o + 3]);
+            n += snprintf(line + n, sizeof line - (size_t)n, "; code from %05X:", (pc - 64) & 0x3FFFCu);
+            for (uint32_t k = 0; k < 128; k += 4) {
+                const uint32_t o = (pc - 64 + k) & 0x3FFFCu;
+                n += snprintf(line + n, sizeof line - (size_t)n, " %02X%02X%02X%02X", L[o], L[o + 1], L[o + 2], L[o + 3]);
+            }
+            fprintf(stderr, "%s\n", line);
+            fflush(stderr);
+            char path[512];
+            snprintf(path, sizeof path, "%s/spu_livelock_%05X.txt", d, pc);
+            int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+            if (fd >= 0) {
+                char buf[160];
+                int m = snprintf(buf, sizeof buf, "pc %05X return_pc %05X img %d ovl %d depth %u int_enable %d events %X "
+                                 "mask %X srr0 %05X status %X\n", pc, ret, ctx->image_id, (int)ctx->resident_ovl,
+                                 (unsigned)ctx->host_depth, (int)ctx->int_enable, ctx->event_status, ctx->event_mask,
+                                 ctx->srr0 & SPU_LS_MASK, ctx->status);
+                if (m > 0) { ssize_t w = write(fd, buf, (size_t)m); (void)w; }
+                for (int i = 0; i < 128; i++) {
+                    m = snprintf(buf, sizeof buf, "r%d %08X %08X %08X %08X\n", i, ctx->gpr[i]._u32[0], ctx->gpr[i]._u32[1],
+                                 ctx->gpr[i]._u32[2], ctx->gpr[i]._u32[3]);
+                    if (m > 0) { ssize_t w = write(fd, buf, (size_t)m); (void)w; }
+                }
+                close(fd);
+            }
+            snprintf(path, sizeof path, "%s/spu_livelock_%05X.ls", d, pc);
+            fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+            if (fd >= 0) {
+                size_t done = 0;
+                while (done < SPU_LS_SIZE) {
+                    const ssize_t w = write(fd, L + done, SPU_LS_SIZE - done);
+                    if (w <= 0) break;
+                    done += (size_t)w;
+                }
+                close(fd);
+            }
+            fprintf(stderr, "[spu] drain LIVELOCK: local store and registers in %s/spu_livelock_%05X.*\n", d, pc);
+            fflush(stderr);
+        }
+#endif
+    }
 }
 
 static void spu_drain_loop(spu_context* ctx, uint32_t return_pc, int anyret)

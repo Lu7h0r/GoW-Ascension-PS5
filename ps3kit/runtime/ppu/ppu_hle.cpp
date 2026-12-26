@@ -18,6 +18,8 @@
  */
 #define PPU_NO_INLINE_LOADS   /* declares its own out-of-line vm_read* below */
 #define PPU_NO_INLINE_STORES  /* ...and the stores */
+#include "ps3emu/ps3_trace.h"
+extern "C" unsigned long long ps3_qpc_us(void);
 #include "ppu_recomp.h"   /* ppu_context */
 #include "ps3emu/nid.h"   /* ps3_nid_table, ps3_nid_entry */
 #include "ps3emu/milestone.h" /* ps3_msf -- boot milestone log */
@@ -34,10 +36,18 @@ static ps3_nid_entry  g_hle_storage[HLE_NID_CAP];
 static ps3_nid_table  g_hle_nids;
 static int            g_hle_inited = 0;
 
+/* Where an import was found (v00.95): both tables are searched from the front, ~83 entries of the first on average and
+ * ~300 of the second, at every one of the ~65,000 calls a second God of War: Ascension makes. One slot a NID hash:
+ * nid << 32 | what hle_find returns; a slot another import took is searched for again. Registering empties it. */
+#define HLE_AT_NID 0x40000000u
+static uint64_t g_hle_at[1024];
+static void hle_at_clear(void) { for (uint64_t& v : g_hle_at) __atomic_store_n(&v, 0ull, __ATOMIC_RELAXED); }
+
 extern "C" void ps3_hle_register(uint32_t nid, const char* name, void* handler)
 {
     if (!g_hle_inited) { ps3_nid_table_init(&g_hle_nids, g_hle_storage, HLE_NID_CAP); g_hle_inited = 1; }
     ps3_nid_table_add(&g_hle_nids, nid, name, handler);
+    hle_at_clear();
 }
 
 extern "C" uint32_t ps3_hle_count(void) { return g_hle_inited ? g_hle_nids.count : 0; }
@@ -56,7 +66,23 @@ extern "C" void ps3_hle_register_ctx(uint32_t nid, const char* name, hle_ctx_fn 
         g_ctx[g_ctx_count].nid = nid; g_ctx[g_ctx_count].fn = fn;
         g_ctx[g_ctx_count].name = name ? name : "?";   /* named in the milestone log */
         g_ctx_count++;
+        hle_at_clear();
     }
+}
+
+/* 0: nobody has it; below HLE_AT_NID: g_ctx's index + 1 (these come first); else HLE_AT_NID | g_hle_storage's index */
+static inline uint32_t hle_find(uint32_t nid)
+{
+    uint64_t* s = &g_hle_at[(nid * 2654435761u) >> 22];
+    const uint64_t v = __atomic_load_n(s, __ATOMIC_RELAXED);
+    if ((uint32_t)(v >> 32) == nid && (uint32_t)v) return (uint32_t)v;
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < g_ctx_count && !at; i++)
+        if (g_ctx[i].nid == nid) at = i + 1u;
+    if (!at && g_hle_inited)
+        if (ps3_nid_entry* e = ps3_nid_table_find(&g_hle_nids, nid)) at = HLE_AT_NID | (uint32_t)(e - g_hle_storage);
+    if (at) __atomic_store_n(s, (uint64_t)nid << 32 | at, __ATOMIC_RELAXED);
+    return at;
 }
 
 /* Is this NID implemented here? Lets a host boot harness that owns its own
@@ -188,6 +214,9 @@ extern "C" void ppu_prof_stamp(void* ctx, unsigned lr);
 extern "C" uint32_t ppu_prof_resolve_host(void* ra);
 extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
 {
+    struct _Tr { uint32_t n; unsigned long long t0;   /* ps3_trace.h */
+        ~_Tr() { if (t0) { const unsigned long long t1 = ps3_qpc_us(); if (t1 - t0 >= 20) ps3_tr_span(PS3_TR_HLE, 0, n, t0, t1); } }
+    } _tr{ nid, __builtin_expect(g_ps3_tr_on, 0) && ctx && ctx->thread_id == g_ps3_tr_main_tid ? ps3_qpc_us() : 0ull };
     /* HLE_BT_EVERY=<n>: dump the calling thread's guest stack every nth HLE
      * call it makes. WAITBT_EVERY only samples threads that are blocking on an
      * event queue, which misses a thread that stops looping while it is BUSY --
@@ -300,7 +329,7 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
       if (s_ha < 0) { const char* e = getenv("PS3_HLE_ARGS");
                       s_ha = e ? (long)strtoul(e, 0, 16) : 0; }
       if (s_ha && nid == (uint32_t)s_ha) {
-        static int _n = 0;
+        static unsigned _n = 0;
         if (_n++ < 6)
           fprintf(stderr, "[hle-args] nid=0x%08X r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X "
                           "r7=0x%08X r8=0x%08X r9=0x%08X r10=0x%08X lr=0x%08X\n",
@@ -380,7 +409,7 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
                         if (nid == 0x5EF96465u) {
                             const char* ce = getenv("YDKJ_CRI_EVFLAG");
                             uint32_t crif = ce ? (uint32_t)strtoul(ce, 0, 16) : 0x006B4600u;
-                            static int _cd=0; if(getenv("SPURS_TRACE") && _cd++<4) fprintf(stderr,
+                            static unsigned _cd=0; if(getenv("SPURS_TRACE") && _cd++<4) fprintf(stderr,
                                 "[EVFLAG] 0x5EF96465 r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X\n",
                                 (uint32_t)ctx->gpr[3],(uint32_t)ctx->gpr[4],(uint32_t)ctx->gpr[5],(uint32_t)ctx->gpr[6]);
                             /* the eventFlag EA can be r3/r4/r5 depending on the (public vs _internal)
@@ -392,7 +421,7 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
                                 break;   /* keep opd (libsre); do NOT force HLE */
                             }
                         }
-                        static int _n = 0;
+                        static unsigned _n = 0;
                         if (_n++ < 8)
                             fprintf(stderr, "[FORCE-HLE] nid=0x%08X: bypassing libsre, using HLE\n", nid);
                         opd = 0;   /* fall through to the HLE handler below */
@@ -475,7 +504,7 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
                 if (getenv("YDKJ_GUESTINIT_CRI") && _ts!=0x40131000u) { /* skip audio */ }
                 else if (vm_base[desc+0xC]!=0xFF) {
                     uint32_t iopd = prx_resolve_export(0x22AAB31Du);
-                    static int _g=0; if(_g++<6) fprintf(stderr,"[GUESTINIT] pre-init descriptor 0x%08X via 0x22AAB31D (opd=0x%08X) before create-task\n", desc, iopd);
+                    static unsigned _g=0; if(_g++<6) fprintf(stderr,"[GUESTINIT] pre-init descriptor 0x%08X via 0x22AAB31D (opd=0x%08X) before create-task\n", desc, iopd);
                     if (iopd) { ppu_guest_call(iopd, desc, 1, 8, 0x398, 0, 0, 0, 0);
                         if(_g<=6) fprintf(stderr,"[GUESTINIT] after pre-init: descriptor 0x%08X +0xC=0x%02X\n", desc, vm_base[desc+0xC]); }
                 }
@@ -550,7 +579,7 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
                         extern uint32_t g_ydkj_real_spurs_ea, g_ydkj_real_taskset_ea;
                         uint32_t iopd = prx_resolve_export(0x5EF96465u);
                         uint32_t want = (_ed && _ed[0] == (char)49) ? 1u : 3u;
-                        static int _ei = 0;
+                        static unsigned _ei = 0;
                         if (iopd) {
                             if (_ei++ < 6) {
                                 fprintf(stderr, "[EVFLAG] eager _cellSpursEventFlagInitialize"
@@ -569,7 +598,7 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
                     }
                     if (_ed && dir != 1 && dir != 3) {
                         vm_base[ef + 0xE] = (uint8_t)((_ed[0] == (char)49) ? 1 : 3);
-                        static int _es = 0;
+                        static unsigned _es = 0;
                         if (_es++ < 4) {
                             fprintf(stderr, "[EVFLAG] stamped +0E=%u on 0x%08X\n",
                                     vm_base[ef+0xE], ef);
@@ -614,7 +643,7 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
                * descriptor. Scoped to the cri taskset (0x40131000). */
               if (nid==0x87630976u && _cap_ts==0x40131000u && (uint32_t)ctx->gpr[3]==0x8041090Fu
                   && getenv("YDKJ_CRI_CREATE_OK")) {
-                  ctx->gpr[3]=0; static int _co=0;
+                  ctx->gpr[3]=0; static unsigned _co=0;
                   if(_co++<2) fprintf(stderr,"[CRI_CREATE_OK] forced cri create return 0 (descriptor pristine) so ELF-init can run\n");
               }
               extern uint64_t vm_read64(uint64_t a);
@@ -643,8 +672,8 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
         }
     }
 
-    for (uint32_t i = 0; i < g_ctx_count; i++)
-        if (g_ctx[i].nid == nid) {
+    const uint32_t hat = hle_find(nid), i = hat - 1u;
+        if (hat && hat < HLE_AT_NID) {
             ps3_msf("hle:%s", g_ctx[i].name);
             /* Record the name here too. This loop dispatches every
              * ps3_hle_register_ctx handler -- which is the whole sysPrxForUser
@@ -675,7 +704,7 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
             return;
         }
 
-    ps3_nid_entry* e = g_hle_inited ? ps3_nid_table_find(&g_hle_nids, nid) : nullptr;
+    ps3_nid_entry* e = (hat & HLE_AT_NID) ? &g_hle_storage[hat & ~HLE_AT_NID] : nullptr;
     if (!e || !e->handler) {
         /* Recorded before the diagnostic paths below, several of which return
          * early. An import moving between resolved and unresolved is exactly the

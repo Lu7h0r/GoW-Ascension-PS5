@@ -51,6 +51,10 @@ void spu_lockline_lock_ea(uint32_t ea);
 void spu_lockline_unlock_ea(uint32_t ea);
 void spu_lockline_lock_range(uint32_t ea, uint32_t n);
 void spu_lockline_unlock_range(uint32_t ea, uint32_t n);
+/* For the sites that took every stripe although they change bytes of [ea, ea+n) only: that range's
+ * stripes, or every one as before with SPU_LL_ONELINE=0. */
+void spu_lockline_lock_only(uint32_t ea, uint32_t n);
+void spu_lockline_unlock_only(uint32_t ea, uint32_t n);
 /* GETLLAR: what reserving ea for ctx needs (spu_coh_reserve + the line read);
  * returns what is held, for spu_coh_unlock_tok. */
 uint64_t spu_coh_getllar_lock(spu_context* ctx, uint32_t ea);
@@ -58,6 +62,18 @@ void     spu_coh_unlock_tok(uint64_t held);
 /* SPU_WrEventAck: event_status &= ~v without losing a concurrent LR. */
 void spu_coh_event_ack(spu_context* ctx, uint32_t v);
 int  spu_ll_striped(void);      /* 1: stripes now */
+/* SPU_LL_SEQ (spu_coherency.c, at g_spu_ll_seq): reservations by the line's version, resv_valid = version << 2 | 2,
+ * and a GETLLAR that takes no lock. g_spu_ll_seq: 1 on, 0 off (every reservation resv_valid = 1, through the
+ * registry), -1 not read yet (spu_ll_seq_init). getllar / putllc: 1 done, 0 take the old path. settle: a lost one
+ * becomes resv_valid 0 and the pending event; mask_change before a WrEventMask; own_putlluc before a PUTLLUC's
+ * notify. All but the switch are the context's own thread's. */
+extern volatile int g_spu_ll_seq;
+int  spu_ll_seq_init(void);
+int  spu_coh_getllar_seq(spu_context* ctx, uint32_t ea, const uint8_t* mem, uint8_t* ls);
+int  spu_coh_putllc_seq(spu_context* ctx, uint32_t ea, uint8_t* mem, const uint8_t* ls);
+void spu_coh_settle(spu_context* ctx);
+void spu_coh_own_putlluc(spu_context* ctx, uint32_t ea);
+void spu_coh_mask_change(spu_context* ctx, uint32_t mask);
 void spu_ll_set_mode(int on);   /* SPU_LL_AB: switch (rsx_live_draw.c) */
 /* SPU_LL_STATS=1 (spu_coherency.c): the caller names the line it locks for
  * (and a site code) so the stats can tell same-line from other-line waits. */

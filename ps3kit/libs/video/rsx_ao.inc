@@ -195,7 +195,7 @@ static int ld_ao_camera(const rsx_dsp_viewport* vp)
     s_ao.cam[1] = (float)(1.0 / nf[1] - 1.0 / nf[0]);
     s_ao.cam[2] = (float)(fl / rl);   /* tan of half the horizontal field of view */
     s_ao.cam[3] = (float)(fl / ul);
-    { static int logs; if (logs++ < 3) fprintf(stderr, "[ao] scene camera: near %.4g far %.4g, tan half fov %.3f x %.3f%c",
+    { static unsigned logs; if (logs++ < 3) fprintf(stderr, "[ao] scene camera: near %.4g far %.4g, tan half fov %.3f x %.3f%c",
                                                nf[0], nf[1], s_ao.cam[2], s_ao.cam[3], 10); }
     return 1;
 }
@@ -247,7 +247,7 @@ static void ld_ao_apply(void)
     ld_pp_draw(ap, t2, va, rtv_handle(LD_SWAP_BUFFERS + target), 0, 0, W, H);
     ld_pp_barrier(z->snapshot, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, zs);
     s_ao.passes++;
-    { static int logs; if (logs++ < 2) fprintf(stderr, "[ao] applied to 0x%X (%ux%u, occlusion %ux%u) at frame %u%c",
+    { static unsigned logs; if (logs++ < 2) fprintf(stderr, "[ao] applied to 0x%X (%ux%u, occlusion %ux%u) at frame %u%c",
                                                s->offset, W, H, hw, hh, g_ld_frames, 10); }
 }
 

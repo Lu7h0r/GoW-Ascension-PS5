@@ -50,6 +50,7 @@
 #include "sysNet.h"
 #include "../../runtime/ppu/ppu_context.h"
 #include "../../runtime/ppu/ppu_memory.h"
+#include "../../runtime/spu/tex_swatch.h"   /* tex_swatch_wrote: a write through a host pointer (LD_TEX_SWATCH) */
 #include "../../include/ps3emu/nid.h"
 #include "np_psnr.h"   /* np_psnr_p2p_port, NAT traversal on the P2P socket */
 #include "mpnet.h"
@@ -690,7 +691,7 @@ int32_t sys_net_bnet_sendto(int32_t s, const void* buf, uint32_t len, int32_t fl
     if (!to) return sys_net_bnet_send(s, buf, len, flags);   /* connected socket */
     if (read_sockaddr(EA(to), &a)) return fail(SYS_NET_EINVAL);
     if (mpnet_on() && !mpnet_ip_allowed(a.sin_addr.s_addr)) {
-        static int said;
+        static unsigned said;
         char ipb[16];
         if (said++ < 20) mpnet_log("blocked sendto(%d) %u bytes to %s:%u", s, len, ip_str(&a.sin_addr, ipb), ntohs(a.sin_port));
         return (int32_t)len;   /* dropped, as the offline model does */
@@ -722,6 +723,7 @@ int32_t sys_net_bnet_recv(int32_t s, void* buf, uint32_t len, int32_t flags)
     if (!valid_socket(s)) return fail(SYS_NET_EBADF);
     if (would_block(s, flags, POLLIN)) return fail(SYS_NET_EWOULDBLOCK);
     int n = recv(s_sockets[s].host_fd, GUEST_PTR(EA(buf), char*), (int)len, host_recv_flags(flags));
+    if (n > 0) tex_swatch_wrote(EA(buf), (uint32_t)n);
     if (net_trace() && n != HOST_SOCKET_ERROR) trace("recv", s, n, NULL);
     return n == HOST_SOCKET_ERROR ? host_fail() : n;
 }
@@ -765,12 +767,14 @@ int32_t sys_net_bnet_recvfrom(int32_t s, void* buf, uint32_t len, int32_t flags,
         if (s_sockets[s].rd_shut) return 0;
         if (n == HOST_SOCKET_ERROR) return host_fail();
         }
+        if (n > 0) tex_swatch_wrote(EA(buf), (uint32_t)n);
         if (s_sockets[s].p2p && n > 0) {
             uint32_t un = (uint32_t)n;
             uint16_t port = ntohs(a.sin_port);
             if (np_psnr_p2p_filter(GUEST_PTR(EA(buf), char*), &un, (uint8_t*)&a.sin_addr, &port))
                 continue;                     /* psnr's own packet */
             n = (int)un;                      /* possibly a peer's, unwrapped */
+            if (n > 0) tex_swatch_wrote(EA(buf), (uint32_t)n);
             a.sin_port = htons(port);
         }
         break;

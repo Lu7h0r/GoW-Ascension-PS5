@@ -60,6 +60,7 @@ volatile int g_ld_eg_ready = 1;
 volatile int g_ld_eg_diag;
 volatile int g_ld_eg_bin_want;
 volatile int g_ld_eg_bin_ready = 1;
+volatile int g_ld_eg_nt_want, g_ld_eg_nt_ready;   /* (edge-gpu3: GOWA_EDGE_GPU_NT, not used here) */
 int (*volatile g_ld_eg_lookup)(const unsigned char* v0, void* out, unsigned cap);
 void rsx_eg_report(char* out, size_t size) { if (size) out[0] = 0; }
 

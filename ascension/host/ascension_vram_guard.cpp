@@ -184,14 +184,14 @@ int ppu_vram_shrink_check(ppu_context* ctx)
  * descriptor; r3 = the descriptor, r4 = the texture). The check above runs only
  * when the picker tries to cut the block again, which can be long after the
  * entry lost 0x8000 or never; every descriptor written in between described the
- * full size over the low mips. That is the user's purple burst (2026-11-02, the
+ * full size over the low mips. That is the purple burst seen in play (2026-11-02, the
  * Grapple hall): big see-through quads of striped pieces of the textures behind
  * the block in VRAM, with a repair logged seconds later. Here the entry gets the
  * same flags first, so this descriptor comes out at the low size as after a cut,
  * and the texture streams back in the normal way. Descriptors written before the
  * flags went wrong were written with the right ones. The same goes for a low
  * block whose entry kept 0x8000 but has 0x2000 (top mips present): flags 0xAC00
- * over a 0xAAB0 block of 0xAAAB0, the user's save, 6 min of play (user49), put
+ * over a 0xAAB0 block of 0xAAAB0, the test save, 6 min of play (user49), put
  * right by the cut-time repair above. Both look like another block's flags
  * copied in (the moves copy all eight bits, func_00370D7C). PPU_VRAM_DESC=0:
  * only reported here (the cut-time repair stays). */
@@ -269,7 +269,7 @@ static int vram_check_blocks(const char* where)
         const uint32_t off = vm_read32(b + 0x8), size = vm_read32(b + 0xC);
         const uint32_t idx = vm_read16(b + 0x6);
         if (size >= lim || off >= lim || (uint64_t)off + size > lim || idx != i) {
-            static int n = 0;
+            static unsigned n = 0;
             if (n++ < 4)
                 fprintf(stderr, "[vram-check] %s: slot %u block 0x%08X off 0x%08X size 0x%08X idx %u (count %u)\n",
                         where, i, b, off, size, idx, count);
@@ -393,7 +393,7 @@ void ppu_vram_leave(ppu_context* ctx, uint32_t fn)
                     vm_read32(0x00997578u), vm_read32(0x00999898u), ps3_qpc_us());
         }
         if (n > 32u) {
-            static int k = 0;
+            static unsigned k = 0;
             if (k++ < 4) {
                 fprintf(stderr, "[vram-plan] OVERFLOW: plan list count 0x%08X, queued count 0x%08X\n", n, vm_read32(0x0096E710u));
                 ppu_dump_guest_stack(ctx, "vram-plan");
@@ -647,4 +647,30 @@ extern "C" void ppu_game_log(ppu_context* ctx)
  * lift. The PS4 build (ps4/gowa_ps4.cpp) yields and sleeps there, as its PPU thread shares a few cores with the SPU
  * work; a PC has the cores, and spins as the game does. */
 extern "C" void ppu_spin_backoff(int site) { (void)site; }
+extern "C" void ppu_spin_done(int site) { (void)site; }
 #endif
+
+// GOWA_START_SHORTCUT=<0..125> (tests only, v01.02; unset: nothing happens): New Game starts at one of the title's own
+// developer shortcuts (chapter n = n - 1; the list: DESIGN.md v01.02). Called at the entry of func_001105F8 with its object:
+// +4 game mode, +8 shortcut, both -1 when none is chosen. Once a run. The title autosaves there: use a copied save folder.
+extern "C" volatile int g_ld_game_started;   // rsx_live_draw.c: the title menu's About line ends here
+void gowa_start_shortcut(unsigned obj)
+{
+    if (!g_ld_game_started) {
+        g_ld_game_started = 1;
+        fprintf(stderr, "[about] start request, kind %u\n", vm_read32(obj + 0xCu) >> 29);
+    }
+    static int want = -2, calls;
+    if (want == -2) { const char* e = getenv("GOWA_START_SHORTCUT"); want = e && *e ? atoi(e) : -1; if (want > 125) want = -1; }
+    if (want < 0) return;
+    if (calls++ < 8)
+        fprintf(stderr, "[start-shortcut] request object 0x%08X: +0 %d, mode %d, shortcut %d, kind %u\n", obj,
+                (int)vm_read32(obj), (int)vm_read32(obj + 4u), (int)vm_read32(obj + 8u), vm_read32(obj + 0xCu) >> 29);
+    static bool done;
+    if (done || (int)vm_read32(obj + 8u) != -1) return;
+    if ((vm_read32(obj + 0xCu) >> 29) != 1u) return;   // New Game's kind of request; a loaded save's is 0
+    done = true;
+    vm_write32(obj + 4u, 0u);
+    vm_write32(obj + 8u, (uint32_t)want);
+    fprintf(stderr, "[start-shortcut] starting shortcut %d (chapter %d when below 30)\n", want, want + 1);
+}

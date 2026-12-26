@@ -248,4 +248,88 @@ static inline void egl_bin_s(const float N[4], const float T[3], float S[3])
         S[0] = n0; S[1] = n1; S[2] = n2;
     }
 }
+
+/* ---- edge-gpu3 (GOWA_EDGE_GPU_NT, host/spu/edge_gpu_light.c): the normal/tangent transform on the GPU too ----
+ * For a rigid lit job the GPU pass will light with EGL_FLAG_BIN, the stage driver's calls of 0xF538 on the normal and
+ * the tangent (in place, by the normal matrix it built at r1 + 0x20: the object matrix's rows over their squared
+ * lengths, w 0, and a fourth row (0, 0, 0, +-1)) and of 0xBBC8 normalizing them (only when the rows' scale is not 1)
+ * are skipped. The output piece then packs the untransformed normal (slot 4, I16N) and id 27 carries the untransformed
+ * tangent (exact). The record gets EGL_FLAG_NT and, after its lights (at EGL_REC_BYTES(n0 + n1 + n2)), the egl_nt
+ * block: 0xF538's four rotated diagonals as its prologue makes them from that matrix,
+ *     out[i] = v[i] A[i] + v[i+1] B[i] + v[i+2] C[i] + v[i+3] D[i]   (indexes mod 4; fm, then fma, fma, fma)
+ * and which of the two 0xBBC8 calls the driver made (L = z^2 + (y^2 + x^2), xyz times the frsqest/fi estimate of
+ * 1/sqrt(L), no Newton step, w as it is). The pass takes the normal at its I16N bucket's middle (egl_bin_mid, as the
+ * binormal pass does), transforms both, normalizes as the driver would have, makes S from them (egl_bin_s), lights,
+ * and writes slots 4 and 5 as the output piece would have packed the transformed vectors and the renderer read them
+ * (I16N x4: s16 / 32767; X11Y11Z10: x / 1023, y / 1023, z / 511, w 1). */
+#define EGL_FLAG_NT 0x40000000u
+#define EGL_NT_NORM_N 1u                /* 0xBBC8 normalized the normal (the call at 0x5A64) */
+#define EGL_NT_NORM_T 2u                /* ...the tangent (0x5A74) */
+typedef struct egl_nt {
+    float d[4][4];                      /* A B C D, host floats */
+    uint32_t norm, pad_[3];
+} egl_nt;
+#define EGL_NT_BYTES 80u
+
+/* 0xF538 by the diagonals, the pass's order (plain float) */
+static inline void egl_nt_xf(const egl_nt* t, const float v[4], float o[4])
+{
+    for (int i = 0; i < 4; i++) {
+        float m = v[i] * t->d[0][i];
+        m = v[(i + 1) & 3] * t->d[1][i] + m;
+        m = v[(i + 2) & 3] * t->d[2][i] + m;
+        m = v[(i + 3) & 3] * t->d[3][i] + m;
+        o[i] = m;
+    }
+}
+/* 0xBBC8 on one vector (plain float): xyz by the estimate of 1/sqrt(z^2 + (y^2 + x^2)) */
+static inline void egl_nt_norm(float v[4])
+{
+    const float L = v[2] * v[2] + (v[1] * v[1] + v[0] * v[0]);
+    const float s = egl_rsqrt_est(L);
+    v[0] *= s; v[1] *= s; v[2] *= s;
+}
+/* the output piece's I16N of x as the pass makes it (round to nearest), and the renderer's reading of it */
+static inline float egl_nt_i16n_read(float x)
+{
+    const float e = x * 32767.5f - 0.5f;
+    float t = e * 65536.0f;
+    if (!(t > -2147483648.0f)) t = -2147483648.0f;   /* (NaN too: the shader's clamp gives the low end) */
+    if (t > 2147483520.0f) t = 2147483520.0f;
+    return (float)((int32_t)t >> 16) / 32767.0f;
+}
+/* ...its X11Y11Z10 field (k 0, 1: x, y; 2: z) and the renderer's reading of it */
+static inline float egl_nt_cmp_read(float x, int k)
+{
+    const float e = k == 2 ? x * 0.9990234375f - 0.0009765625f : x * 0.99951171875f - 0.00048828125f;
+    float t = e * 2147483648.0f;
+    if (!(t > -2147483648.0f)) t = -2147483648.0f;
+    if (t > 2147483520.0f) t = 2147483520.0f;
+    return k == 2 ? (float)((int32_t)t >> 22) / 511.0f : (float)((int32_t)t >> 21) / 1023.0f;
+}
+/* one vertex: Nw the normal as the renderer read slot 4, T the tangent in id 27 (untransformed, exact); out S, slot 4
+ * (o4) and slot 5's xyz (o5) as the pass writes them */
+static inline void egl_nt_vertex(const egl_nt* t, const float Nw[4], const float T[3], float S[3], float o4[4], float o5[3])
+{
+    float Ni[4], Ti[4] = { T[0], T[1], T[2], 0.0f }, N[4], Tn[4];
+    for (int k = 0; k < 4; k++) Ni[k] = egl_bin_mid(Nw[k]);
+    egl_nt_xf(t, Ni, N);
+    egl_nt_xf(t, Ti, Tn);
+    if (t->norm & EGL_NT_NORM_N) egl_nt_norm(N);
+    if (t->norm & EGL_NT_NORM_T) egl_nt_norm(Tn);
+    egl_bin_s(N, Tn, S);
+    for (int k = 0; k < 4; k++) o4[k] = egl_nt_i16n_read(N[k]);
+    for (int k = 0; k < 3; k++) o5[k] = egl_nt_cmp_read(Tn[k], k);
+}
+/* the output piece's X11Y11Z10 field of x in the SPU's float mode (cflts(RZ(x s + b) 2^31): the product is exact in
+ * double, the sum's RZ by hand) and the renderer's reading of it: what the vertex shader read before */
+static inline float egl_nt_cmp_spu(float x, int k)
+{
+    const double e = k == 2 ? (double)x * 0.9990234375 - 0.0009765625 : (double)x * 0.99951171875 - 0.00048828125;
+    float f = (float)e;
+    if ((double)f != e && fabs((double)f) > fabs(e)) f = nextafterf(f, 0.0f);
+    const double t = (double)f * 2147483648.0;
+    const int32_t s = t >= 2147483648.0 ? INT32_MAX : t < -2147483648.0 ? INT32_MIN : (int32_t)t;
+    return k == 2 ? (float)(s >> 22) / 511.0f : (float)(s >> 21) / 1023.0f;
+}
 #endif

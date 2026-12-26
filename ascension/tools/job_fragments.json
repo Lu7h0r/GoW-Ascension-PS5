@@ -307,5 +307,70 @@
   "entries": [
    "0x6aebd0"
   ]
+ },
+ {
+  "ea": "0x71d320",
+  "span": "0x670",
+  "seen": false
+ },
+ {
+  "ea": "0x71e0f0",
+  "span": "0x6e0",
+  "seen": false
+ },
+ {
+  "ea": "0x7206b0",
+  "span": "0x590",
+  "seen": true
+ },
+ {
+  "ea": "0x724380",
+  "span": "0x480",
+  "seen": true
+ },
+ {
+  "ea": "0x724800",
+  "span": "0x4b0",
+  "seen": false
+ },
+ {
+  "ea": "0x726ad0",
+  "span": "0x2c0",
+  "seen": true
+ },
+ {
+  "ea": "0x726d90",
+  "span": "0x2b0",
+  "seen": false
+ },
+ {
+  "ea": "0x727040",
+  "span": "0x360",
+  "seen": true
+ },
+ {
+  "ea": "0x728d30",
+  "span": "0x1c0",
+  "seen": true
+ },
+ {
+  "ea": "0x728ef0",
+  "span": "0x1c0",
+  "seen": true
+ },
+ {
+  "ea": "0x7290b0",
+  "span": "0x1c0",
+  "seen": true
+ },
+ {
+  "ea": "0x729270",
+  "span": "0x1c0",
+  "seen": true
+ },
+ {
+  "ea": "0x729430",
+  "span": "0x1b0",
+  "seen": false
  }
 ]

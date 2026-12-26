@@ -18,19 +18,17 @@ Every line this adds ends in /* EDGE_NATIVE */. Kinds:
                  `fim` puts right after the loop's back edge), or the loop's own label for a native that does every
                  pass but the last and leaves that one to the lifted code
   multi          the native returns 0 (the lifted code goes on) or k: reload and go to destinos[k-1]; `pos` "antes":
-                 before the label, else just after it
+                 before the label, else just after it; a destino that is an address (8 digits, no "loc_") is the
+                 lifted function there, by the loop's own kind of transfer (SPU_XFER)
   depois_rotulo  just after a label: the native moves the state on and the lifted code goes on from it (reloaded)
   entrada        at a function's entry: the native does the whole function (SPU_RET)
   entrada_segue  at a function's entry: the native does part of it and the lifted code goes on (reloaded)
+  entrada_vai    at the entry of a function that is a piece of a loop (the lifter makes a function of each address a
+                 transfer goes to): the native does the whole loop and returns k; control goes to the lifted function at
+                 destinos[k-1] as the loop's own transfer would (SPU_XFER)
 At a label (a block boundary) every SPU register is current in ctx->gpr (the lifter stores each one at its last write
 in a block), except at the head of a loop tools/spu_loop_regs.py took: there the loop's registers (its marker line's
 loads) are stored first.
-
-On a PLAIN lift (SPU_LIFT_XREGS unset: no register locals; scripts/relift-spu-wb.sh, the write-back lift of
-ASCENSION_SPU_WB) the hooks go in in a plain spelling: no reloads, the comparison points naming ctx, the `_fim` labels
-bare. ps3kit/tools/spu_regpass.py runs next and makes each hook line a sync point of its register pass (every dirty
-register stored before it, every local reloaded after it): with write-back registers ctx->gpr is NOT current at a
-label, so a hook must never be added to a lift after its register pass (this refuses a file spu_regpass.py made).
 
 --check (the check build, EDGE_NATIVE_CHECK=1; without tools/spu_loop_regs.py's loop pass) also adds the comparison
 points of GOWA_EDGE=2 for the "antes" hooks: at `destino` for a native that does the whole loop, and for one that
@@ -237,7 +235,122 @@ HOOKS = [
     # and 0x4930 (the floors, the saves) with 0x4AB0 in one, the call back to its caller without the drain step of the
     # transfer between them (it declines where that step would do more: an interrupt pending, a direct transfer); after
     # g6_noise.c's zero-argument shortcut at the same entry
-    J("NZ/4930", "edge_gowa/nz_0be5cb89a80c.h", "nz_4930", "00004930", mod=NZ, kind="entrada"),
+    J("NZ/4930", "edge_gowa/nz_cell.h", "nzc_4930", "00004930", mod=NZ, kind="entrada"),   # nz_4930, or a result NZ/63B4 has made
+    # ---- edge-gpu3: the rigid jobs' normal/tangent transform on the GPU (GOWA_EDGE_GPU_NT / lab "egpu nt";
+    # host/spu/edge_gpu_light.c, edge_gowa/gpu_nt.h): at 0xF538's and 0xBBC8's entries (placed after the natives' hooks
+    # of those functions in this list, so before them in the code), the stage driver's calls on the normal and the
+    # tangent (return addresses 0x5A18 0x5A50 0x5A68 0x5A78) skipped for a job the GPU pass will light from the tangent;
+    # 0 = the function runs (every other call). At the output stage's entry, a skipped job the pass did not take gets the
+    # calls run; at the stage driver's entry, a note left by a job with no output stage is dropped. Both return 0 ----
+    J("F538/NT", "edge_gowa/gpu_nt.h", "edge_gpu_nt_f538", "0000F538", kind="entrada"),
+    J("BBC8/NT", "edge_gowa/gpu_nt.h", "edge_gpu_nt_bbc8", "0000BBC8", kind="entrada"),
+    J("9080/NT", "edge_gowa/gpu_nt.h", "edge_gpu_nt_9080", "00009080", kind="entrada_segue"),
+    J("51D0/NT", "edge_gowa/gpu_nt.h", "edge_gpu_nt_51d0", "000051D0", kind="entrada_segue"),
+    # ---- edge5: two vertex plugins that had no native, ours. Every pass of the loop but the last (the lifted code does
+    # that one and the exit), two at a time in AVX2, stored and loaded in the lifted order, then the registers the last
+    # pass reads (tests/run_edge5.sh: the whole local store and every register as the lifted loop). GOWA_PL74E6_NAT=0 /
+    # GOWA_PL7541_NAT=0 turn them off. 0x74E6F0 (pic_0071BA70): bit-field position + two vectors + colour, 16-byte vertex
+    J("pl74E6F0/4C0", "edge_gowa/edge5_pl74e6.h", "edge5_pl74e6_4c0", "000204C0", mod="pic_0071BA70",
+      rotulo="loc_000204C0", destino="loc_000204C0"),
+    # 0x7541C0 (pic_00721540): bit-field position + colour, 16-byte vertex
+    J("pl7541C0/338", "edge_gowa/edge5_pl7541.h", "edge5_pl7541_338", "00020338", mod="pic_00721540",
+      rotulo="loc_00020338", destino="loc_00020338"),
+    # ---- v00.96: the pixel loop around that noise, 0x63B4 (edge_gowa/nz_cell.h; tests/run_nz_cell.sh): every pass of a
+    # cell but the last (the lifted code does that one and the exit), eight noise points at a time in AVX2; after
+    # g6_noise.c's cell shortcut at the same entry ----
+    J("NZ/63B4", "edge_gowa/nz_cell.h", "nz_cell_63b4", "000063B4", mod=NZ, kind="entrada_segue"),
+    # ---- v00.97: the colour table job makes the same 32^3 table every frame: a finished one is used again
+    # (edge_gowa/cg_lut.h; tests/run_cg_lut.sh) ----
+    J("CG/42F8", "edge_gowa/cg_lut.h", "cg_lut_42f8", "000042F8", mod="jobmod_875ff4359459_e3830", kind="entrada"),
+    # RenJob9's sphere test: the whole loop, eight records at a time in AVX2 (edge_gowa/rj9_cull.h; tests/run_rj_cull.sh) ----
+    J("R9/5CC8", "edge_gowa/rj9_cull.h", "rj9_cull_5cc8", "00005BF8", mod="jobmod_78608e19aeca_e7B40",
+      rotulo="loc_00005CC8", destino="loc_00005E34"),
+    # RenJob9's joints, matrix compare and light records (edge_gowa/rj9_loops.h; tests/run_rj9_loops.sh) ----
+    J("R9/A924", "edge_gowa/rj9_loops.h", "rj9_joints_a924", "0000A924", mod="jobmod_78608e19aeca_e7B40", kind="entrada_segue"),
+    J("R9/AADC", "edge_gowa/rj9_loops.h", "rj9_joints_aadc", "0000AADC", mod="jobmod_78608e19aeca_e7B40", kind="entrada_segue"),
+    J("R9/5E68", "edge_gowa/rj9_loops.h", "rj9_same_5e68", "00005E68", mod="jobmod_78608e19aeca_e7B40",
+      rotulo="loc_00005EC0", destino="loc_00005EC0"),
+    J("R9/6FE8", "edge_gowa/rj9_loops.h", "rj9_lights_6fe8", "00006FE8", mod="jobmod_78608e19aeca_e7B40",
+      rotulo="loc_000070E0", kind="depois_rotulo"),
+    # RenJob10's culling, whole functions with the calls in them: the loaders between the parts, the batch of parts, the
+    # choice of the next batch (edge_gowa/rj10_vis.h; tests/run_rj10.sh) ----
+    J("R10/8820", "edge_gowa/rj10_vis.h", "rj10_pump_8820", "00008820", mod=BF, kind="entrada"),
+    J("R10/89E0", "edge_gowa/rj10_vis.h", "rj10_parts_89e0", "000089E0", mod=BF, kind="entrada"),
+    J("R10/6160", "edge_gowa/rj10_vis.h", "rj10_next_6160", "00006160", mod=BF, kind="entrada"),
+    # RenJob11's work on a batch: the whole of 0xB660 with all it calls, and 0x8908 (its transfers' waits) for its other
+    # callers, both made by tools/spu_region.py (edge_gowa/rj11_batch.h; tests/run_rj11.sh) ----
+    J("R11/B660", "edge_gowa/rj11_batch.h", "rj11_b660", "0000B660", mod="jobmod_11086673f514_eC4E0", kind="entrada"),
+    J("R11/8908", "edge_gowa/rj11_batch.h", "rj11_8908", "00008908", mod="jobmod_11086673f514_eC4E0", kind="entrada"),
+    # RenJob12's screen tiles: the tile loop of 0x6A80, its calls with it (edge_gowa/rj12_tiles.h; tests/run_rj_cull.sh) ----
+    J("R12/6F88", "edge_gowa/rj12_tiles.h", "rj12_tiles_6f88", "00006A80", mod="jobmod_c7742cdceab6_e8F70",
+      rotulo="loc_00006F88", destino="loc_000075C8"),
+    # and the grid the tiles look into: a whole call of 0x5980 ----
+    J("R12/5980", "edge_gowa/rj12_tiles.h", "rj12_cells_5980", "00005980", mod="jobmod_c7742cdceab6_e8F70", kind="entrada"),
+    # RenJob12's culling (edge_gowa/rj12_cull.h; tests/run_rj12_cull.sh): the instances of a chunk against the view ----
+    J("R12/A074", "edge_gowa/rj12_cull.h", "rj12_items_a074", "0000A074", mod="jobmod_c7742cdceab6_e8F70", kind="entrada_vai",
+      destinos=["0000A19C"]),
+    # what 0x6A80 does before and after its tile loop (R12/6F88) ----
+    J("R12/6A80", "edge_gowa/rj12_cull.h", "rj12_tiles_6a80", "00006A80", mod="jobmod_c7742cdceab6_e8F70", kind="entrada"),
+    # a region of the view, its cells and its tiles: the first row's (a label of 0xA770) and the later rows' (0xB128) ----
+    J("R12/B128", "edge_gowa/rj12_cull.h", "rj12_region_b128", "0000A770", mod="jobmod_c7742cdceab6_e8F70", kind="multi",
+      rotulo="loc_0000B128", destinos=["loc_0000B710", "loc_0000B7D0", "0000B6A8"]),
+    J("R12/B128e", "edge_gowa/rj12_cull.h", "rj12_region_b128", "0000B128", mod="jobmod_c7742cdceab6_e8F70", kind="entrada_vai",
+      destinos=["0000B710", "0000B7D0", "0000B6A8"]),
+    # the scene's objects, each fetched and tested ----
+    J("R12/9570", "edge_gowa/rj12_cull.h", "rj12_objects_9570", "00009570", mod="jobmod_c7742cdceab6_e8F70", kind="entrada_vai",
+      destinos=["000099D8"]),
+    # ---- the two sound jobs' sample loops as whole functions, 256 bits wide (edge_gowa/snd_*.h; tests/run_snd.sh).
+    # At the end of the list: at an entry an ibl_*.h loop has too these run first, and it does what they decline.
+    # Off all at once: GOWA_EDGE_OFF=SND ----
+    J("SND/19D00", "edge_gowa/snd_31107645db58.h", "sa_19D00", "00019D00", mod=SA, kind="entrada"),
+    J("SND/1A080", "edge_gowa/snd_31107645db58.h", "sa_1A080", "0001A080", mod=SA, kind="entrada"),
+    J("SND/19280", "edge_gowa/snd_31107645db58.h", "sa_19280", "00019280", mod=SA, kind="entrada"),
+    J("SND/1A680", "edge_gowa/snd_31107645db58.h", "sa_1A680", "0001A680", mod=SA, kind="entrada"),
+    J("SND/1A500", "edge_gowa/snd_31107645db58.h", "sa_1A500", "0001A500", mod=SA, kind="entrada"),
+    J("SND/1EF80", "edge_gowa/snd_31107645db58.h", "sa_1EF80", "0001EF80", mod=SA, kind="entrada"),
+    J("SND/1F080", "edge_gowa/snd_31107645db58.h", "sa_1F080", "0001F080", mod=SA, kind="entrada"),
+    J("SND/1A200", "edge_gowa/snd_31107645db58.h", "sa_1A200", "0001A200", mod=SA, kind="entrada"),
+    J("SND/19780", "edge_gowa/snd_31107645db58.h", "sa_19780", "00019780", mod=SA, kind="entrada"),
+    J("SND/58C8", "edge_gowa/snd_31107645db58.h", "sa_58C8", "000058C8", mod=SA, kind="entrada"),
+    J("SND/4F30", "edge_gowa/snd_31107645db58.h", "sa_4F30", "00004F30", mod=SA, kind="entrada"),
+    J("SND/50D0", "edge_gowa/snd_31107645db58.h", "sa_50D0", "000050D0", mod=SA, kind="entrada"),
+    J("SND/5268", "edge_gowa/snd_31107645db58.h", "sa_5268w", "00005268", mod=SA, kind="entrada"),
+    J("SND/4A78", "edge_gowa/snd_31107645db58.h", "sa_4A78", "00004A78", mod=SA, kind="entrada"),
+    J("SND/14380", "edge_gowa/snd_3a88c1cb87a9.h", "sm_14380", "00014380", mod=SM, kind="entrada"),
+    J("SND/14D80", "edge_gowa/snd_3a88c1cb87a9.h", "sm_14D80", "00014D80", mod=SM, kind="entrada"),
+    J("SND/14700", "edge_gowa/snd_3a88c1cb87a9.h", "sm_14700", "00014700", mod=SM, kind="entrada"),
+    J("SND/1A000", "edge_gowa/snd_3a88c1cb87a9.h", "sm_1A000", "0001A000", mod=SM, kind="entrada"),
+    J("SND/1A100", "edge_gowa/snd_3a88c1cb87a9.h", "sm_1A100", "0001A100", mod=SM, kind="entrada"),
+    J("SND/14A80", "edge_gowa/snd_3a88c1cb87a9.h", "sm_14A80", "00014A80", mod=SM, kind="entrada"),
+    J("SND/13A00", "edge_gowa/snd_3a88c1cb87a9.h", "sm_13A00", "00013A00", mod=SM, kind="entrada"),
+    J("SND/13C80", "edge_gowa/snd_3a88c1cb87a9.h", "sm_13C80", "00013C80", mod=SM, kind="entrada"),
+    J("SND/12838", "edge_gowa/snd_3a88c1cb87a9.h", "sm_quads", "000115F8", mod=SM, kind="multi", rotulo="loc_00012838",
+      destinos=["loc_000128BC"]),
+    J("SND/14000", "edge_gowa/snd_3a88c1cb87a9.h", "sm_14000", "00014000", mod=SM, kind="entrada"),
+    J("SND/12E00", "edge_gowa/snd_3a88c1cb87a9.h", "sm_12E00", "00012E00", mod=SM, kind="entrada"),
+    J("SND/EE50", "edge_gowa/snd_3a88c1cb87a9.h", "sm_0EE50", "0000EE50", mod=SM, kind="entrada"),
+    # ---- RenderJobs (636f5313aac6): the job's whole work, 0xC228 with all it calls, made by tools/spu_region.py, and the
+    # clearing loop at 0x14DEC (edge_gowa/rj_main.h). Inside RJ/C228, RJ/6D90 and RJ/6CF0 have no call: they are for the
+    # lifted code, when RJ/C228 is off or declines ----
+    J("RJ/C228", "edge_gowa/rj_main.h", "rj_c228", "0000C228", mod=RJ, kind="entrada"),
+    J("RJ/14DEC", "edge_gowa/rj_main.h", "rj_14dec", "00014DEC", mod=RJ, rotulo="loc_00014DEC", destino="loc_00014DEC"),
+    # ---- GeneralJob, the animation: its command lists run by a native loop, most commands native (edge_gowa/gj_vm.h;
+    # tests/run_gj.sh) ----
+    J("GJ/D46C", "edge_gowa/gj_vm.h", "gj_vm", "0000D46C", mod="jobmod_759dedc8269b_e9DA8", kind="entrada_segue"),
+    # ---- MeshProc: the work on one mesh, whole (edge_gowa/mp_mesh.h; tests/run_gj.sh) ----
+    J("MP/4A18", "edge_gowa/mp_mesh.h", "mp_mesh", "00004A18", mod="jobmod_c182d6c5c49d_e0030", kind="entrada"),
+    # ---- the joints job: all of it but its entry (0xAE90 with all it calls), made by tools/spu_region.py, its hot loops
+    # by hand (edge_gowa/jnt_step.h; tests/run_jnt.sh) ----
+    J("G6/AE90", "edge_gowa/jnt_step.h", "jnt_ae90", "0000AE90", mod=G6, kind="entrada"),
+    # ---- RenJob9: all of it but its entry (0x8448 with all it calls), made by tools/spu_region.py (edge_gowa/rj9_job.h;
+    # tests/run_rj9_job.sh) ----
+    J("R9/8448", "edge_gowa/rj9_job.h", "rj9_job_8448", "00008448", mod="jobmod_78608e19aeca_e7B40", kind="entrada"),
+    # ---- workload 2, the scheduler policy: its sort with the comparison (0x57B0; edge_gowa/w2_sort.h; tests/run_w2_sort.sh) ----
+    J("W2/57B0", "edge_gowa/w2_sort.h", "w2_sort_57b0", "000057B0", mod="jobmod_23a470ab7f23_e2508", kind="entrada"),
+    # ---- the EDGE job itself, from its main function 0x44E0 (a nop) to its return: everything but the vertex loops
+    # and their drivers, which stay lifted with their hooks and are called; made by tools/spu_region.py
+    # (edge_gowa/edge_rgn.h; tests/run_edge_rgn.sh). Off: GOWA_EDGE_OFF=JOB ----
+    J("JOB/44E0", "edge_gowa/edge_rgn.h", "edge_rgn_44e0", "000044E4", kind="entrada"),
 ]
 
 
@@ -275,21 +388,7 @@ def loop_regs_at(lines, li):
     return []
 
 
-REGPASS_MARK = "/* SPU_REGPASS"   # ps3kit/tools/spu_regpass.py ran after the hooks: never hook such a file
-PIC_LINE = "    const uint32_t _pic = ctx->pic_delta; (void)_pic;"
-NATIVE_ENTRY_RE = re.compile(r"^    (?:if \(\w+\(ctx\)\) SPU_RET\(ctx\);|\w+\(ctx\);)$")   # spu_native_hooks.py's line
-FIM_RE = re.compile(r"^loc_[0-9A-Fa-f]+_fim:$")
-
-
-def is_plain(lines):
-    """a PLAIN lift (SPU_LIFT_XREGS unset): no register locals anywhere. The hooks then go in in their plain spelling
-    (nothing cached, so no reloads; the _fim labels bare, so the pass sees them as labels), and spu_regpass.py, run
-    next, makes every hook line a sync point: dirty registers stored before it, locals reloaded after it."""
-    return not any(l.startswith("    spu_xr ") for l in lines)
-
-
 def apply_module(lines, mod, hooks, check):
-    plain = is_plain(lines)
     cabs = []
     for _, h in hooks:
         if h["cab"] not in cabs:
@@ -303,24 +402,19 @@ def apply_module(lines, mod, hooks, check):
     for hid, h in hooks:
         fname = f"{mod}_spu_func_{h['fn']}"
         lo, hi = func_span(lines, fname)
-        if plain:
-            # the first statement: after the PIC base and spu_native_hooks.py's entry line (as after the locals)
-            dl = lo
-            while dl + 1 < hi and (lines[dl + 1] == PIC_LINE or NATIVE_ENTRY_RE.match(lines[dl + 1])):
-                dl += 1
-            reload = ""
-        else:
-            dl = decl_line(lines, lo, fname)
-            regs = [int(r) for r in re.findall(r"_r(\d+) = spu_xz\(\)", lines[dl])]
-            reload = " ".join(f"_r{r} = spu_xld(ctx, {r});" for r in regs)
+        dl = decl_line(lines, lo, fname)
+        regs = [int(r) for r in re.findall(r"_r(\d+) = spu_xz\(\)", lines[dl])]
+        reload = " ".join(f"_r{r} = spu_xld(ctx, {r});" for r in regs)
         kind = h.get("kind", "antes")
         call = f"edge_hook({hid}, {h['nat']}, ctx)"
+        if kind == "entrada_vai":
+            outs = " ".join(f"if (_k == {n + 1}) SPU_XFER(ctx, 0x{int(d, 16):X}, {mod}_spu_func_{d});" for n, d in enumerate(h["destinos"]))
+            lines.insert(dl + 1, f"    {{ const int _k = {call}; if (_k) {{ {outs} }} }} {MARK}")
+            print(f"{h['name']}: {fname}, at the entry ({kind})")
+            continue
         if kind in ("entrada", "entrada_segue"):
-            if plain and kind == "entrada_segue":
-                lines.insert(dl + 1, f"    (void){call}; {MARK}")
-            else:
-                then = "SPU_RET(ctx);" if kind == "entrada" else reload
-                lines.insert(dl + 1, f"    if ({call}) {{ {then} }} {MARK}")
+            then = "SPU_RET(ctx);" if kind == "entrada" else reload
+            lines.insert(dl + 1, f"    if ({call}) {{ {then} }} {MARK}")
             print(f"{h['name']}: {fname}, at the entry ({kind})")
             continue
         rot = h["rotulo"]
@@ -331,15 +425,13 @@ def apply_module(lines, mod, hooks, check):
             w = loop_regs_at(lines, li)
             pre = " ".join(f"spu_xst(ctx, {n}, _r{n});" for n in w) + " " if w else ""
         if kind == "antes":
-            text = (f"    if ({call}) {{ goto {h['destino']}; }} {MARK}" if plain else
-                    f"    if ({call}) {{ {reload} goto {h['destino']}; }} {MARK}")
+            text = f"    if ({call}) {{ {reload} goto {h['destino']}; }} {MARK}"
         elif kind == "multi":
-            outs = " ".join(f"if (_k == {n + 1}) goto {d};" for n, d in enumerate(h["destinos"]))
-            text = (f"    {{ const int _k = {call}; if (_k) {{ {outs} }} }} {MARK}" if plain else
-                    f"    {{ {pre}const int _k = {call}; if (_k) {{ {reload} {outs} }} }} {MARK}")
+            outs = " ".join(f"if (_k == {n + 1}) " + (f"goto {d};" if d.startswith("loc_") else f"SPU_XFER(ctx, 0x{int(d, 16):X}, {mod}_spu_func_{d});")
+                            for n, d in enumerate(h["destinos"]))
+            text = f"    {{ {pre}const int _k = {call}; if (_k) {{ {reload} {outs} }} }} {MARK}"
         elif kind == "depois_rotulo":
-            text = (f"    (void){call}; {MARK}" if plain else
-                    f"    {{ {pre}if ({call}) {{ {reload} }} }} {MARK}")
+            text = f"    {{ {pre}if ({call}) {{ {reload} }} }} {MARK}"
         else:
             sys.exit(f"edge_hooks: {h['name']}: unknown kind {kind}")
         if before:
@@ -354,18 +446,15 @@ def apply_module(lines, mod, hooks, check):
             lo, hi = func_span(lines, fname)
             back = find(lines, li + 1, hi, lambda l: f"goto {rot};" in l, f"{fname}: the back edge to {rot}")
             if h.get("fim"):
-                # plain: a bare label line (remove() knows it by FIM_RE), so the register pass sees a label there
-                lines.insert(back + 1, f"{h['fim']}_fim:" if plain else f"{h['fim']}_fim: ; {MARK}")
+                lines.insert(back + 1, f"{h['fim']}_fim: ; {MARK}")
                 lo, hi = func_span(lines, fname)
-            # the comparison points read ctx: plain, they name it, so the register pass stores before them
-            cx = "(void)ctx; " if plain else ""
             if check and h["destino"] == rot:
-                lines.insert(back + 1, f"    {cx}EDGE_POST_MISS({hid}); {MARK}")
-                lines.insert(li + 1, f"    {cx}EDGE_POST_MATCH({hid}); {MARK}")
+                lines.insert(back + 1, f"    EDGE_POST_MISS({hid}); {MARK}")
+                lines.insert(li + 1, f"    EDGE_POST_MATCH({hid}); {MARK}")
             elif check:
                 d = h["destino"]
                 di = find(lines, lo, hi, lambda l: l == f"{d}:" or l == f"{d}: ; {MARK}", f"{fname}: {d}")
-                lines.insert(di + 1, f"    {cx}EDGE_POST_AT({hid}, 1); {MARK}")
+                lines.insert(di + 1, f"    EDGE_POST_AT({hid}, 1); {MARK}")
         where = "before" if before else "after"
         print(f"{h['name']}: {fname}, {where} {rot} ({kind}){' with the loop registers stored first' if pre else ''}")
     return lines
@@ -383,11 +472,8 @@ def main():
     for mod in mods:
         path = os.path.join(root, mod, "spu_recomp.c")
         text = open(path, encoding="utf-8", newline="").read()
-        if text.startswith(REGPASS_MARK):
-            sys.exit(f"edge_hooks: {path}: spu_regpass.py already ran on this lift (its registers are not in ctx at "
-                     f"the hooks' labels); hooks go in before it: scripts/relift-spu-wb.sh")
         nl = "\r\n" if "\r\n" in text else "\n"
-        lines = [l for l in text.split(nl) if MARK not in l and not FIM_RE.match(l)]
+        lines = [l for l in text.split(nl) if MARK not in l]
         removed = text.count(MARK)
         if args[0] == "apply":
             lines = apply_module(lines, mod, [(i, h) for i, h in enumerate(HOOKS) if h["mod"] == mod],

@@ -49,6 +49,7 @@ extern int g_spu_force_ch_block;              /* spu_channels.c */
 extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
 /* For attributing an MMIO store to the guest code that made it. */
 #include "../ppu/ppu_context.h"
+#include "tex_swatch.h"   /* tex_swatch_wrote: a write through a host pointer (LD_TEX_SWATCH) */
 extern PPU_THREAD_LOCAL ppu_context* g_active_ctx;
 extern void ps3_hle_register_ctx(uint32_t nid, const char* name,
                                  void (*fn)(ppu_context*));
@@ -452,7 +453,7 @@ void spu_raw_reg_store(uint32_t ea, uint32_t val, int width)
             if (r < s->get_runs)   s->get_hi[r] += size;
             else if (r < 8)      { s->get_lo[r] = lsa; s->get_hi[r] = lsa + size; s->get_runs++; }
         }
-        else if (cmd & 0x20u) memcpy(vm_base + ea, ls, size);   /* PUT: LS -> EA */
+        else if (cmd & 0x20u) { memcpy(vm_base + ea, ls, size); tex_swatch_wrote(ea, size); }   /* PUT: LS -> EA */
         if (dbg())
             fprintf(stderr, "[spu-raw] spu%u proxy cmd=0x%02X lsa=0x%05X ea=0x%08X size=0x%X\n",
                     (unsigned)(s - s_spu), cmd, lsa, ea, size);

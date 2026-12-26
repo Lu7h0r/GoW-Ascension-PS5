@@ -1,5 +1,5 @@
 /* EDGE's vertex lighting on the GPU (v00.29, GOWA_EDGE_GPU=2; the SPU side: ascension host/spu/edge_gpu_light.c, the
- * design: the project's logs/agents/gpu-lighting-design.md). Included once into rsx_live_draw.c, after the GP_PULL code:
+ * design: the comments below). Included once into rsx_live_draw.c, after the GP_PULL code:
  * it uses g, dc, the rings and the flush's fence, and is only reached through the five calls listed at the end.
  *
  * A job whose lighting stage the SPU skipped puts its vertexes out with the binormal the stage would have read in id 27
@@ -35,14 +35,24 @@ volatile int g_ld_eg_diag;   /* GOWA_EDGE_GPU_DIAG / lab "egpu diag": [egpu-diag
 volatile int g_ld_eg_bin_want;                                                /* GOWA_EDGE_GPU_BIN asked */
 volatile int g_ld_eg_bin_ready;                                               /* the second shader is there */
 #define EG_FLAG_BIN 0x80000000u    /* EGL_FLAG_BIN in the title's gpu_light_ref.h */
+/* edge-gpu3, GOWA_EDGE_GPU_NT (the normal/tangent transform too): a record with EGL_FLAG_NT (bit 30; with EGL_FLAG_BIN)
+ * has the untransformed tangent in id 27 and, after its lights, the transform's 80-byte block; its draws' slot 4 holds
+ * the untransformed normal. The third shader (rsx_edge_light_nt_hlsl.h: the transform and the normalization, S, the
+ * lighting, and slots 4 and 5 written as the output piece would have packed the transformed vectors) is made at the
+ * first draw after the title asks; a batch with such a segment is dispatched with it (it takes the other records as
+ * the second shader does). A segment carries slot 5's place too (bits 24-27). */
+volatile int g_ld_eg_nt_want;                                                 /* GOWA_EDGE_GPU_NT asked */
+volatile int g_ld_eg_nt_ready;                                                /* the third shader is there */
+#define EG_FLAG_NT 0x40000000u     /* EGL_FLAG_NT in the title's gpu_light_ref.h */
 
 #include "rsx_edge_light_hlsl.h"       /* k_eg_hlsl */
 #include "rsx_edge_light_bin_hlsl.h"   /* k_eg_hlsl_bin (v00.36) */
+#include "rsx_edge_light_nt_hlsl.h"    /* k_eg_hlsl_nt (edge-gpu3) */
 
 #define EG_UP_HALF (8u << 20)      /* a half of the upload buffer: segments, then records */
 #define EG_SEG_AREA (1u << 20)     /* its segments: 32,768 of 32 bytes */
-#define EG_REC_MAX 3088u           /* a record: 16 bytes and 48 a light, 64 lights at most */
-#define EG_NALLOC 32u              /* command allocators for the pass's lists (free once their fence passed) */
+#define EG_REC_MAX 3168u           /* a record: 16 bytes and 48 a light, 64 lights at most; 80 more (edge-gpu3) */
+#define EG_NALLOC 160u             /* command allocators for the pass's lists (free once their fence passed) */
 #define EG_MARK_A 0x2A5Au          /* the mark's first two halves (egl_mark_make in the title's gpu_light_ref.h) */
 #define EG_MARK_B 0x1C3Du
 
@@ -72,6 +82,12 @@ static struct {
     int batch_bin;                               /* a segment of this batch has a record with EG_FLAG_BIN */
     int last_bin;                                /* the last record copied has it */
     long long bin_draws, bin_nonormal, w_bin;    /* draws whose S the pass made; such records without a slot 4 */
+    /* edge-gpu3 (GOWA_EDGE_GPU_NT) */
+    ID3D12PipelineState* pso_nt;                 /* the third shader's pipeline */
+    int nt_state;                                /* 0 not made, 1 ready, -1 refused or failed */
+    int batch_nt;                                /* a segment of this batch has a record with EG_FLAG_NT */
+    int last_nt;                                 /* the last record copied has it */
+    long long nt_draws, nt_nonormal, w_nt;       /* draws transformed by the pass; such records without a slot 4 */
 } s_eg;
 
 /* the cursors to the start of the current half (LD_ASYNC_RINGS: the pair's) */
@@ -197,6 +213,40 @@ static void ld_eg_setup_bin(void)
     fprintf(stderr, "[egpu] the binormal stage on the GPU (GOWA_EDGE_GPU_BIN): ready (the second shader)%c", 10);
 }
 
+/* edge-gpu3 (GOWA_EDGE_GPU_NT): the third shader, on the first pass's root signature, once the title asks. Until it is
+ * there the title skips no transform (g_ld_eg_nt_ready), so a failure here leaves the SPU transforming as before. */
+static void ld_eg_setup_nt(void)
+{
+    const char* why = NULL;
+    ID3DBlob* cs = NULL;
+    ID3DBlob* er = NULL;
+    if (FAILED(D3DCompile(k_eg_hlsl_nt, strlen(k_eg_hlsl_nt), "edge_gpu_light_nt", NULL, NULL, "main", "cs_5_0",
+                          D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs, &er))) {
+        fprintf(stderr, "[egpu] the transform pass's shader: %s%c", er ? (const char*)er->lpVtbl->GetBufferPointer(er) : "?", 10);
+        why = "its compute shader did not compile";
+    }
+    if (er) er->lpVtbl->Release(er);
+    if (!why) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd;
+        memset(&pd, 0, sizeof pd);
+        pd.pRootSignature = s_eg.rs;
+        pd.CS.pShaderBytecode = cs->lpVtbl->GetBufferPointer(cs);
+        pd.CS.BytecodeLength = cs->lpVtbl->GetBufferSize(cs);
+        if (FAILED(g.dev->lpVtbl->CreateComputePipelineState(g.dev, &pd, &IID_ID3D12PipelineState, (void**)&s_eg.pso_nt)))
+            why = "its compute pipeline was refused";
+    }
+    if (cs) cs->lpVtbl->Release(cs);
+    if (why) {
+        s_eg.nt_state = -1;
+        fprintf(stderr, "[egpu] the normal/tangent transform on the GPU (GOWA_EDGE_GPU_NT): off (%s); the SPU transforms as "
+                        "before%c", why, 10);
+        return;
+    }
+    s_eg.nt_state = 1;
+    g_ld_eg_nt_ready = 1;
+    fprintf(stderr, "[egpu] the normal/tangent transform on the GPU (GOWA_EDGE_GPU_NT): ready (the third shader)%c", 10);
+}
+
 /* GOWA_EDGE_GPU_DIAG: id 27's |v|^2 at the draw's first four vertexes (54 bytes apart in guest memory; 1 for the
  * binormal a skipped job leaves in every vertex); 0 when they cannot be read */
 static int ld_eg_diag_l2(float l2[4])
@@ -265,6 +315,7 @@ static void ld_eg_note_draw(const rsx_vertex_layout_plan* L, u32 stride, u64 vb_
         if (s_eg.state <= 0) return;
     }
     if (__builtin_expect(s_eg.bin_state == 0 && g_ld_eg_bin_want, 0)) ld_eg_setup_bin();   /* v00.36 */
+    if (__builtin_expect(s_eg.nt_state == 0 && g_ld_eg_nt_want, 0)) ld_eg_setup_nt();      /* edge-gpu3 */
     if (dc.raw || !L || !stride || !vb_bytes) return;
     const rsx_vertex_fetch_plan* fp = &dc.fetch_plan;
     const rsx_dsp_vertex_attr* a0 = &fp->attr[0].desc;
@@ -300,11 +351,14 @@ static void ld_eg_note_draw(const rsx_vertex_layout_plan* L, u32 stride, u64 vb_
     if (!again && s_eg.seg_at + 32u > s_eg.seg_end) { s_eg.noroom++; return; }
     u32 rec;
     int bin;                                     /* v00.36: the record has the tangent in id 27 (EG_FLAG_BIN) */
+    int nt;                                      /* edge-gpu3: ...untransformed, and the normal too (EG_FLAG_NT) */
     const int s4 = L->slot_by_attr[4];           /* (its S is made from the normal: the I16N in slot 4) */
+    const int s5 = L->slot_by_attr[5];           /* (edge-gpu3: the tangent's X11Y11Z10, written by the third shader) */
     if (s_eg.last_epoch == g_ld_ring_epoch && !memcmp(s_eg.last_key, v0, 12) && !memcmp(s_eg.last_key + 12, v0 + 36, 18)) {
         rec = s_eg.last_rec;   /* the job's other draws */
         bin = s_eg.last_bin;
-        if (bin && s4 < 0) { s_eg.noinput++; s_eg.bin_nonormal++; return; }
+        nt = s_eg.last_nt;
+        if (bin && s4 < 0) { s_eg.noinput++; s_eg.bin_nonormal++; if (nt) s_eg.nt_nonormal++; return; }
     } else {
         if (s_eg.rec_at + EG_REC_MAX > s_eg.rec_end) { s_eg.noroom++; return; }
         int (*look)(const unsigned char*, void*, unsigned) = g_ld_eg_lookup;
@@ -321,26 +375,32 @@ static void ld_eg_note_draw(const rsx_vertex_layout_plan* L, u32 stride, u64 vb_
         u32 fl;
         memcpy(&fl, s_eg.up_map + s_eg.rec_at + 12u, 4);
         bin = (fl & EG_FLAG_BIN) != 0;
+        nt = (fl & EG_FLAG_NT) != 0;
         if (bin && (s4 < 0 || s_eg.bin_state <= 0)) {   /* no normal to make S from: drawn as it is (not expected) */
             s_eg.noinput++; s_eg.bin_nonormal++;
+            if (nt) s_eg.nt_nonormal++;
             return;
         }
+        if (nt && s_eg.nt_state <= 0) { s_eg.noinput++; s_eg.nt_nonormal++; return; }   /* (the title waits for it) */
         rec = s_eg.rec_at;
         s_eg.rec_at += ((u32)n + 15u) & ~15u;
         memcpy(s_eg.last_key, v0, 12);
         memcpy(s_eg.last_key + 12, v0 + 36, 18);
         s_eg.last_rec = rec;
         s_eg.last_bin = bin;
+        s_eg.last_nt = nt;
         s_eg.last_epoch = g_ld_ring_epoch;
         s_eg.recs++; s_eg.w_recs++;
     }
     if (bin) { s_eg.batch_bin = 1; s_eg.bin_draws++; s_eg.w_bin++; }
+    if (nt) { s_eg.batch_nt = 1; s_eg.nt_draws++; s_eg.w_nt++; }
     u32 seg[8];
     seg[0] = g.vb_used;
     seg[1] = nv;
     seg[2] = stride;
     seg[3] = (u32)s0 | (u32)s7 << 4 | (s8 < 0 ? 15u : (u32)s8) << 8 | (s14 < 0 ? 15u : (u32)s14) << 12 |
-             (s15 < 0 ? 15u : (u32)s15) << 16 | (s4 < 0 ? 15u : (u32)s4) << 20;   /* (a4: v00.36's shader only) */
+             (s15 < 0 ? 15u : (u32)s15) << 16 | (s4 < 0 ? 15u : (u32)s4) << 20 |   /* (a4: v00.36's shader only) */
+             (s5 < 0 ? 15u : (u32)s5) << 24;                                        /* (a5: edge-gpu3's only) */
     seg[4] = rec;
     seg[5] = seg[6] = seg[7] = 0;
     const u32 at = again ? s_eg.seg_last : s_eg.seg_at;
@@ -375,11 +435,15 @@ static void ld_eg_report_tick(void)
                         "lost %lld)%s%c",
                 s_eg.w_draws, s_eg.w_verts, s_eg.w_recs, s_eg.w_disps, s_eg.w_marked, s_eg.noinput + s_eg.refused + s_eg.noroom,
                 s_eg.refused, s_eg.noinput, s_eg.noroom, s_eg.dropped, g_ld_eg_diag > 0 ? "; diagnostic on" : "", 10);
+    if (s_eg.w_nt || s_eg.nt_nonormal)   /* edge-gpu3 */
+        fprintf(stderr, "[egpu] per 5s: %lld of those with the normal/tangent transform on the GPU (GOWA_EDGE_GPU_NT); in "
+                        "all, such records drawn as they are for want of a normal input or the shader: %lld (expected 0)%c",
+                s_eg.w_nt, s_eg.nt_nonormal, 10);
     if (s_eg.w_bin || s_eg.bin_nonormal)   /* v00.36 */
         fprintf(stderr, "[egpu] per 5s: %lld of those with S made on the GPU (GOWA_EDGE_GPU_BIN); in all, records with the "
                         "tangent whose draw has no normal (slot 4) input: %lld (counted in no id 27 input; expected 0)%c",
                 s_eg.w_bin, s_eg.bin_nonormal, 10);
-    s_eg.w_draws = s_eg.w_verts = s_eg.w_recs = s_eg.w_disps = s_eg.w_marked = s_eg.w_bin = 0;
+    s_eg.w_draws = s_eg.w_verts = s_eg.w_recs = s_eg.w_disps = s_eg.w_marked = s_eg.w_bin = s_eg.w_nt = 0;
 }
 
 /* Before the batch's lists go to the queue (next_fence: the value its Signal will set): the pass over its segments as
@@ -399,14 +463,19 @@ static ID3D12CommandList* ld_eg_take(u64 next_fence)
         return NULL;
     }
     if (s_eg.alloc_fence[k] > g.fence->lpVtbl->GetCompletedValue(g.fence)) {
-        s_eg.waits++;   /* (32 lists in flight: about never) */
-        while (s_eg.alloc_fence[k] > g.fence->lpVtbl->GetCompletedValue(g.fence)) Sleep(0);
+        s_eg.waits++;   /* (that many lists in flight: about never) */
+        while (g.ready && s_eg.alloc_fence[k] > g.fence->lpVtbl->GetCompletedValue(g.fence)) Sleep(0);
+        if (!g.ready) return NULL;
     }
     ID3D12CommandAllocator* a = s_eg.alloc[k];
     ID3D12GraphicsCommandList* L = s_eg.list;
     /* v00.36: a batch with a record that has the tangent in id 27 goes through the second shader (all of it) */
-    ID3D12PipelineState* const pso = s_eg.batch_bin && s_eg.pso_bin ? s_eg.pso_bin : s_eg.pso;
+    /* edge-gpu3: one with the transform's block, through the third shader (all of it: it takes the others as the
+     * second does) */
+    ID3D12PipelineState* const pso = s_eg.batch_nt && s_eg.pso_nt ? s_eg.pso_nt :
+                                     s_eg.batch_bin && s_eg.pso_bin ? s_eg.pso_bin : s_eg.pso;
     s_eg.batch_bin = 0;
+    s_eg.batch_nt = 0;
     if (FAILED(ld_alloc_reset(a) /* LD_SPLIT: in order */) || FAILED(L->lpVtbl->Reset(L, a, pso))) {
         s_eg.dropped += (s_eg.seg_at - s_eg.seg_sent) / 32u;
         s_eg.seg_sent = s_eg.seg_at;
@@ -455,6 +524,7 @@ static void ld_eg_rings_reset(void)
     if (s_eg.state <= 0) return;
     if (s_eg.seg_at != s_eg.seg_sent) s_eg.dropped += (s_eg.seg_at - s_eg.seg_sent) / 32u;
     s_eg.batch_bin = 0;   /* (v00.36: those segments went) */
+    s_eg.batch_nt = 0;
     ld_eg_cursors();
 }
 
@@ -475,6 +545,15 @@ void rsx_eg_report(char* out, size_t size)
                                         "the GPU; records with the tangent drawn as they are for want of a normal input %lld\n",
                      s_eg.bin_state > 0 ? "ready" : s_eg.bin_state < 0 ? "refused (see the log)" : "not made",
                      s_eg.bin_draws, s_eg.bin_nonormal);
+    }
+    if (s_eg.nt_state || g_ld_eg_nt_want) {   /* edge-gpu3 */
+        const size_t o = strlen(out);
+        if (o + 1 < size)
+            snprintf(out + o, size - o, "  renderer, transform pass (GOWA_EDGE_GPU_NT): shader %s; %lld draws with the normal "
+                                        "and tangent transformed on the GPU; such records drawn as they are for want of a "
+                                        "normal input or the shader %lld\n",
+                     s_eg.nt_state > 0 ? "ready" : s_eg.nt_state < 0 ? "refused (see the log)" : "not made",
+                     s_eg.nt_draws, s_eg.nt_nonormal);
     }
 }
 /* The calls into this file: ld_eg_note_draw (the draw path, after the upload), ld_eg_vb (both vertex-buffer bindings),

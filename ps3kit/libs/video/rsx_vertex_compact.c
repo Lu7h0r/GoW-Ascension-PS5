@@ -450,8 +450,13 @@ void rsx_vertex_fetch_plan_set_inline(
     plan->inline_bytes = bytes;
 }
 
-void rsx_vertex_fetch_plan_prepare(
-    rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count)
+/* refs NULL with run set: the references { v0 + i, base } (LD_VTX_RUN), which do not wrap. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+static inline void rsx_vertex_prepare_impl(
+    rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count,
+    const int run, const u32 v0, const u32 vbase)
 {
     if (!plan)
         return;
@@ -465,7 +470,7 @@ void rsx_vertex_fetch_plan_prepare(
         fetch->stable_base = NULL;
         fetch->stable_first = 0;
         fetch->stable_last = 0;
-        if (!refs || !count ||
+        if ((!refs && !run) || !count ||
             !fetch->desc.type || !fetch->desc.size || !fetch->elem_size)
             continue;
 
@@ -496,6 +501,9 @@ void rsx_vertex_fetch_plan_prepare(
         u32 last = 0;
         if (fetch->desc.frequency <= 1 && plain_done) {
             first = plain_first; last = plain_last;
+        } else if (run && fetch->desc.frequency <= 1) {   /* LD_VTX_RUN: no wrap, so its two ends */
+            first = (v0 + vbase) & 0x000FFFFFu; last = first + (count - 1u);
+            plain_first = first; plain_last = last; plain_done = 1;
 #if defined(RSX_VTX_AVX2)
         } else if (fetch->desc.frequency <= 1 && rsx_vtx_fast_enabled()) {   /* LD_VTX_FAST */
             rsx_vtx_plain_span(refs, count, &first, &last);
@@ -504,7 +512,7 @@ void rsx_vertex_fetch_plan_prepare(
         } else {
             for (u32 i = 0; i < count; i++) {
                 const u32 element = rsx_vertex_element_index(
-                    refs[i].vertex_id, refs[i].base_index,
+                    run ? v0 + i : refs[i].vertex_id, run ? vbase : refs[i].base_index,
                     fetch->desc.frequency,
                     (plan->divider_mask >> attr) & 1u);
                 if (element < first) first = element;
@@ -533,6 +541,18 @@ void rsx_vertex_fetch_plan_prepare(
         fetch->stable_first = first;
         fetch->stable_last = last;
     }
+}
+
+void rsx_vertex_fetch_plan_prepare(
+    rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count)
+{
+    rsx_vertex_prepare_impl(plan, refs, count, 0, 0, 0);
+}
+
+void rsx_vertex_fetch_plan_prepare_run(
+    rsx_vertex_fetch_plan* plan, u32 first_vertex, u32 base_index, u32 count)
+{
+    rsx_vertex_prepare_impl(plan, NULL, count, 1, first_vertex, base_index);
 }
 
 /* One enabled attribute of one reference. Returns 0 only when an enabled
@@ -935,6 +955,13 @@ typedef struct {
     rsx_vtx_div dv;
 } rsx_vtx_fast_attr;
 
+/* v00.98, LD_PREFETCH (default on; =0 off; also the texture check's loop, rsx_live_draw.c): these loops ask main memory
+ * for the bytes a little ahead of the ones they read. The draw thread mostly waits here for data the SPUs just wrote,
+ * and the CPU's own prefetcher starts late on every short run and stops at every 4 KB page. A hint only: it changes
+ * no result, whatever the address. */
+int g_ld_prefetch = 1;
+#define RSX_VTX_PF_AHEAD 384
+
 /* Consecutive elements: n >= 1 vertices from src (stride ss) to o (stride
  * vs). An odd count ends with an overlapping pair (the same bytes twice),
  * so there is no single-vertex tail. Instantiated per kernel. */
@@ -951,7 +978,9 @@ typedef struct {
         }                                                                                  \
         const u8* const last_src = src + (size_t)(n - 2) * ss;                             \
         u8* const last_o = o + (size_t)(n - 2) * vs;                                       \
+        const size_t pf = g_ld_prefetch ? RSX_VTX_PF_AHEAD : 0;                            \
         for (u32 i = 0; i + 2 <= n; i += 2) {                                              \
+            _mm_prefetch((const char*)(src + pf), _MM_HINT_T0);                            \
             const __m256i r = _mm256_blendv_epi8(rsx_vtx2(K, src, src + ss, &k), fill, fm); \
             _mm_storeu_si128((__m128i*)o, _mm256_castsi256_si128(r));                      \
             _mm_storeu_si128((__m128i*)(o + vs), _mm256_extracti128_si256(r, 1));          \
@@ -1011,13 +1040,23 @@ enum { RSX_VTX_M_DEFAULT, RSX_VTX_M_GENERIC, RSX_VTX_M_PLAIN, RSX_VTX_M_FAST };
 
 typedef struct {
     const rsx_vertex_fetch_plan* plan;
-    const rsx_vertex_ref* refs;
+    const rsx_vertex_ref* refs;   /* NULL: { v0 + i, vbase } (LD_VTX_RUN) */
+    u32 v0, vbase;
     u8* out;
     u32 vstride, e0, slow;
     u8 mode[RSX_DSP_NUM_VERTEX_ATTR], kind[RSX_DSP_NUM_VERTEX_ATTR];
     s64 ia[RSX_DSP_NUM_VERTEX_ATTR], ib[RSX_DSP_NUM_VERTEX_ATTR];
     rsx_vtx_fast_attr fa[RSX_DSP_NUM_VERTEX_ATTR];
 } rsx_vtx_ctx;
+
+/* Reference i of the draw: from its list, or worked out (what rsx_vertex_fill_run_refs would have put there). */
+static inline rsx_vertex_ref rsx_vtx_ctx_ref(const rsx_vtx_ctx* c, u32 i)
+{
+    rsx_vertex_ref r;
+    if (c->refs) return c->refs[i];
+    r.vertex_id = c->v0 + i; r.base_index = c->vbase;
+    return r;
+}
 
 /* Slot `slot`, vertices [t0, t1), one attribute at a time. 0: a fatal ATTR0. */
 RSX_VTX_T static int rsx_vtx_slot_span(rsx_vtx_ctx* c, u32 slot, u32 t0, u32 t1)
@@ -1027,7 +1066,6 @@ RSX_VTX_T static int rsx_vtx_slot_span(rsx_vtx_ctx* c, u32 slot, u32 t0, u32 t1)
     if (t0 >= t1)
         return 1;
     const rsx_vertex_fetch_plan* plan = c->plan;
-    const rsx_vertex_ref* refs = c->refs;
     const u32 vstride = c->vstride, e0 = c->e0;
     const u32 attr = plan->layout.attrs[slot];
     const rsx_vertex_fetch_attr* fetch = &plan->attr[attr];
@@ -1040,14 +1078,17 @@ RSX_VTX_T static int rsx_vtx_slot_span(rsx_vtx_ctx* c, u32 slot, u32 t0, u32 t1)
         return 1;
     }
     case RSX_VTX_M_GENERIC:
-        for (u32 i = t0; i < t1; i++)
-            if (!rsx_vertex_fetch_attr_one(plan, attr, fetch, &refs[i], (float*)(dst + (size_t)i * vstride)))
+        for (u32 i = t0; i < t1; i++) {
+            const rsx_vertex_ref ref = rsx_vtx_ctx_ref(c, i);
+            if (!rsx_vertex_fetch_attr_one(plan, attr, fetch, &ref, (float*)(dst + (size_t)i * vstride)))
                 return 0;
+        }
         return 1;
     case RSX_VTX_M_PLAIN:
         for (u32 i = t0; i < t1; i++) {
-            const u32 rel = ((refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu) - fetch->stable_first;
-            if (!rsx_vtx_elem_plain(plan, attr, fetch, &refs[i], rel, (float*)(dst + (size_t)i * vstride)))
+            const rsx_vertex_ref ref = rsx_vtx_ctx_ref(c, i);
+            const u32 rel = ((ref.vertex_id + ref.base_index) & 0x000FFFFFu) - fetch->stable_first;
+            if (!rsx_vtx_elem_plain(plan, attr, fetch, &ref, rel, (float*)(dst + (size_t)i * vstride)))
                 return 0;
         }
         return 1;
@@ -1058,8 +1099,9 @@ RSX_VTX_T static int rsx_vtx_slot_span(rsx_vtx_ctx* c, u32 slot, u32 t0, u32 t1)
     const u32 a = (u32)(c->ia[slot] < t0 ? t0 : c->ia[slot] > t1 ? t1 : c->ia[slot]);
     const u32 b = (u32)(c->ib[slot] < a ? a : c->ib[slot] > t1 ? t1 : c->ib[slot]);
     for (u32 i = t0; i < a; i++) {
+        const rsx_vertex_ref ref = rsx_vtx_ctx_ref(c, i);
         c->slow++;
-        if (!rsx_vtx_elem_plain(plan, attr, fetch, &refs[i], e0 + i - f->first, (float*)(dst + (size_t)i * vstride)))
+        if (!rsx_vtx_elem_plain(plan, attr, fetch, &ref, e0 + i - f->first, (float*)(dst + (size_t)i * vstride)))
             return 0;
     }
     RSX_VTX_CNT(rsx_vtx_cnt_run, b > a ? b - a : 0);
@@ -1067,34 +1109,30 @@ RSX_VTX_T static int rsx_vtx_slot_span(rsx_vtx_ctx* c, u32 slot, u32 t0, u32 t1)
         RUN[c->kind[slot]](f->base + (size_t)(e0 + a - f->first) * f->ss, f->ss,
                            dst + (size_t)a * vstride, vstride, b - a, f);
     for (u32 i = b; i < t1; i++) {
+        const rsx_vertex_ref ref = rsx_vtx_ctx_ref(c, i);
         c->slow++;
-        if (!rsx_vtx_elem_plain(plan, attr, fetch, &refs[i], e0 + i - f->first, (float*)(dst + (size_t)i * vstride)))
+        if (!rsx_vtx_elem_plain(plan, attr, fetch, &ref, e0 + i - f->first, (float*)(dst + (size_t)i * vstride)))
             return 0;
     }
     return 1;
 }
 
 
-RSX_VTX_T static int rsx_vtx_many_avx2(
-    const rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count, u8* out)
+/* The elements e0 .. e0 + count - 1 (count > 0, no wrap): refs, or NULL and { v0 + i, vbase } (LD_VTX_RUN). */
+RSX_VTX_T static int rsx_vtx_run_avx2(
+    const rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 v0, u32 vbase, u32 e0, u32 count, u8* out)
 {
-    if (!count)
-        return 1;
-    /* References that are not one run keep the SSE4.1 loops (as fast there). */
-    u32 e0 = 0;
-    if (!rsx_vtx_refs_run(refs, count, &e0)) {
-        RSX_VTX_CNT(rsx_vtx_cnt_notrun, 1);
-        return -1;
-    }
     RSX_VTX_CNT(rsx_vtx_cnt_calls, 1);
     rsx_vtx_ctx ctx;
     rsx_vtx_ctx* c = &ctx;
-    c->plan = plan; c->refs = refs; c->out = out;
+    c->plan = plan; c->refs = refs; c->v0 = v0; c->vbase = vbase; c->out = out;
     c->vstride = plan->layout.stride; c->e0 = e0; c->slow = 0;
     const u32 vstride = c->vstride;
     const u32 nslot = plan->layout.count;
+    const u32 skip = plan->skip;   /* GOWA_EDGE_GPU_SKIP */
     const int rn = (_mm_getcsr() & 0x6000u) == 0;
     for (u32 slot = 0; slot < nslot; slot++) {
+        if ((skip >> slot) & 1u) continue;
         const rsx_vertex_fetch_attr* fetch = &plan->attr[plan->layout.attrs[slot]];
         if (!fetch->desc.type || !fetch->desc.size) { c->mode[slot] = RSX_VTX_M_DEFAULT; continue; }
         if (!fetch->stable_base || fetch->desc.frequency > 1) { c->mode[slot] = RSX_VTX_M_GENERIC; continue; }
@@ -1155,6 +1193,11 @@ RSX_VTX_T static int rsx_vtx_many_avx2(
         if (b > (s64)count) b = count;
         if (b < a) b = a;
         c->ia[slot] = a; c->ib[slot] = b;
+        if (g_ld_prefetch && b > a) {   /* each stream's start, all of them before the first is read */
+            const char* p = (const char*)f->base + (size_t)((s64)e0 + a - (s64)f->first) * ss;
+            const size_t bytes = (size_t)(b - a) * ss;
+            for (size_t o = 0; o < bytes && o < RSX_VTX_PF_AHEAD; o += 64) _mm_prefetch(p + o, _MM_HINT_T0);
+        }
     }
 
     u32 block = vstride ? RSX_VTX_BLOCK_BYTES / vstride : count;
@@ -1162,18 +1205,64 @@ RSX_VTX_T static int rsx_vtx_many_avx2(
     for (u32 t0 = 0; t0 < count; t0 += block) {
         const u32 t1 = count - t0 > block ? t0 + block : count;
         for (u32 s = 0; s < nslot; s++)
-            if (!rsx_vtx_slot_span(c, s, t0, t1))
+            if (!((skip >> s) & 1u) && !rsx_vtx_slot_span(c, s, t0, t1))
                 return 0;
     }
     if (rsx_vtx_stats_on > 0) {
         u64 fast = 0;
-        for (u32 slot = 0; slot < nslot; slot++) fast += c->mode[slot] == RSX_VTX_M_FAST ? count : 0;
+        for (u32 slot = 0; slot < nslot; slot++)
+            fast += !((skip >> slot) & 1u) && c->mode[slot] == RSX_VTX_M_FAST ? count : 0;
         rsx_vtx_stats_simd += fast - c->slow;
         rsx_vtx_stats_scalar += c->slow;
     }
     return 1;
 }
+
+RSX_VTX_T static int rsx_vtx_many_avx2(
+    const rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count, u8* out)
+{
+    if (!count)
+        return 1;
+    /* References that are not one run keep the SSE4.1 loops (as fast there). */
+    u32 e0 = 0;
+    if (!rsx_vtx_refs_run(refs, count, &e0)) {
+        RSX_VTX_CNT(rsx_vtx_cnt_notrun, 1);
+        return -1;
+    }
+    return rsx_vtx_run_avx2(plan, refs, 0, 0, e0, count, out);
+}
 #endif /* RSX_VTX_AVX2_FETCH */
+
+int rsx_vertex_run_ok(void)
+{
+#if defined(RSX_VTX_SIMD_FETCH) && defined(RSX_VTX_AVX2_FETCH)
+    return rsx_vtx_simd_enabled() && rsx_vtx_fast_enabled();
+#else
+    return 0;
+#endif
+}
+
+int rsx_vertex_fetch_run(
+    const rsx_vertex_fetch_plan* plan, u32 first_vertex, u32 base_index,
+    u32 count, u8* out)
+{
+#if defined(RSX_VTX_SIMD_FETCH) && defined(RSX_VTX_AVX2_FETCH)
+    if (!plan || !out || !plan->layout.stride || !rsx_vertex_run_ok() ||
+        !rsx_vertex_run_fits(first_vertex, base_index, count))
+        return -1;
+    if (rsx_vtx_stats_on < 0) {
+        const char* e = getenv("LD_VTX_STATS");
+        rsx_vtx_stats_on = (e && *e && *e != '0') ? 1 : 0;
+    }
+    if (rsx_vtx_stats_on)
+        rsx_vtx_stats(plan, count);
+    return rsx_vtx_run_avx2(plan, NULL, first_vertex, base_index,
+                            (first_vertex + base_index) & 0x000FFFFFu, count, out);
+#else
+    (void)plan; (void)first_vertex; (void)base_index; (void)count; (void)out;
+    return -1;
+#endif
+}
 
 int rsx_vertex_fetch_many(
     const rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs,
@@ -1206,6 +1295,7 @@ int rsx_vertex_fetch_many(
         }
 #endif
         for (u32 slot = 0; slot < plan->layout.count; slot++) {
+            if ((plan->skip >> slot) & 1u) continue;   /* GOWA_EDGE_GPU_SKIP */
             const u32 attr = plan->layout.attrs[slot];
             const rsx_vertex_fetch_attr* fetch = &plan->attr[attr];
             u8* dst = out + slot * 16u;
@@ -1239,6 +1329,7 @@ int rsx_vertex_fetch_many(
     }
 #endif
     for (u32 slot = 0; slot < plan->layout.count; slot++) {
+        if ((plan->skip >> slot) & 1u) continue;   /* GOWA_EDGE_GPU_SKIP */
         const u32 attr = plan->layout.attrs[slot];
         const rsx_vertex_fetch_attr* fetch = &plan->attr[attr];
         u8* dst = out + slot * 16u;

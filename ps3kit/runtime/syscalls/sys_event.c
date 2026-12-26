@@ -569,7 +569,7 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
     ctx->gpr[5] = evt.data1;
     ctx->gpr[6] = evt.data2;
     ctx->gpr[7] = evt.data3;
-    { static int _r=0; if (getenv("PS3_EVT_RECV_TRACE") && _r++<60) fprintf(stderr,
+    { static unsigned _r=0; if (getenv("PS3_EVT_RECV_TRACE") && _r++<60) fprintf(stderr,
         "[RECV] q=%u source=0x%llX data1=0x%llX data2=0x%llX\n", queue_id,
         (unsigned long long)evt.source, (unsigned long long)evt.data1,
         (unsigned long long)evt.data2); }
@@ -595,7 +595,7 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
         if (_sel == -2) { const char* e = getenv("PS3_EVT_RECV");
                           _sel = !e ? 1 : (strcmp(e, "all") == 0 ? -1 : atoi(e)); }
     if (_sel == -1 || (int)queue_id == _sel) {
-        static int _r = 0;
+        static unsigned _r = 0;
         if (_r++ < 64)
             fprintf(stderr, "[evt] q=%u receive RETURNED to tid=%llu: src=0x%llX d1=0x%llX d2=0x%llX d3=0x%llX (qcount now %u)\n",
                     queue_id,
@@ -1145,8 +1145,12 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
      * *(r29+0x24) (a completion counter the SPU would increment) reaches the target
      * *(r29). Since we don't yet run the SPU workload, satisfy that counter so the
      * main thread proceeds into its REAL recompiled render code. r29 is live in ctx
-     * (the loop calls lv2_syscall(ctx) with r3=flag=1000). Endian-agnostic raw copy. */
-    if (bitpat == 0) {
+     * (the loop calls lv2_syscall(ctx) with r3=flag=1000). Endian-agnostic raw copy.
+     * One title's loop, and a guess about its registers: only with YDKJ_EVF_SHIM=1. Lifted code made by
+     * tools/ipra_patch.py passes r3-r10 to a system call and no r29, so this would write through an old value. */
+    static int s_shim = -1;
+    if (s_shim < 0) { const char* v = getenv("YDKJ_EVF_SHIM"); s_shim = (v && *v && *v != '0') ? 1 : 0; }
+    if (s_shim && bitpat == 0) {
         /* bits==0 is the degenerate completion-poll (func_003319D0): the loop
          * spins until *(r29+0x24) == *(r29) -- a counter the SPU would advance.
          * Satisfy it so the main thread proceeds into real recompiled code. */

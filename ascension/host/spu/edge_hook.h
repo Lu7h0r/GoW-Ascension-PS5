@@ -25,7 +25,7 @@
  *      pass to the lifted code, the loop head with the native's counters) the two are compared, every register and
  *      the whole local store. Slow (three copies of the local store a check): GOWA_EDGE_CHECK_EVERY=n checks every
  *      n-th call of a hook. The lab's "edge" lists the counts; "[edge-check]" lines in the log say what differed.
- * v00.19, the check build at the user's save: 8 natives, ~2.5 million comparisons, the local store and the exit equal
+ * v00.19, the check build at the test save: 8 natives, ~2.5 million comparisons, the local store and the exit equal
  * every time; the registers that differed are the loops' temporaries, dead after them (read off the lifted code). */
 #ifndef GOWA_EDGE_HOOK_H
 #define GOWA_EDGE_HOOK_H
@@ -43,7 +43,7 @@ extern "C" {
 #ifndef EDGE_NATIVE_CHECK
 #define EDGE_NATIVE_CHECK 0
 #endif
-#define EDGE_HOOK_MAX 128
+#define EDGE_HOOK_MAX 256
 
 typedef int (*edge_native_fn)(spu_context* ctx);
 

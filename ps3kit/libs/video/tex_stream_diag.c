@@ -251,7 +251,7 @@ void tex_diag_decoded(uint32_t loc, uint32_t off, uint32_t fmt, uint32_t w, uint
     } else if (k->zero_ms) {
         const uint32_t dt = now_ms() - k->zero_ms;
         W.late++; T.late++;
-        static int logged;
+        static unsigned logged;
         if (logged++ < 24)
             fprintf(stderr, "[tex-diag] late data: texture %u:0x%08X fmt 0x%02X %ux%u decoded all-zero, real data %.2f s later (%s)%c",
                     loc, off, fmt & 0xFF, w, h, dt / 1000.0, refresh ? "refresh" : "new entry", 10);

@@ -9,6 +9,7 @@
 #include "ps3_psf.h"
 #include "ps3emu/guest_call.h"
 #include "../../runtime/ppu/ppu_memory.h"
+#include "../../runtime/spu/tex_swatch.h"   /* tex_swatch_wrote: a write through a host pointer (LD_TEX_SWATCH) */
 #include "../../runtime/memory/vm.h"
 #include <stdio.h>
 #include <string.h>
@@ -51,7 +52,24 @@
  * Internal helpers
  * -----------------------------------------------------------------------*/
 
-static char s_save_root[1024] = "./gamedata/dev_hdd0/home/00000001/savedata";
+static char s_save_root_buf[1024] = "./gamedata/dev_hdd0/home/00000001/savedata";
+/* PS3_SAVEDATA_ROOT=<folder> (tests; unset: the folder above): the save folders under another root, e.g. a copy
+ * of the player's saves for a benchmark, so that their own saves are never read or written by it. Read once, at
+ * the first save call (env.txt is applied long before). */
+static const char* save_root_get(void)
+{
+    static int s_done;
+    if (!s_done) {
+        s_done = 1;
+        const char* e = getenv("PS3_SAVEDATA_ROOT");
+        if (e && *e) {
+            snprintf(s_save_root_buf, sizeof s_save_root_buf, "%s", e);
+            printf("[cellSaveData] PS3_SAVEDATA_ROOT: the saves under '%s'\n", s_save_root_buf);
+        }
+    }
+    return s_save_root_buf;
+}
+#define s_save_root (save_root_get())
 
 /* Ensure directory (and parents) exist */
 static void ensure_dirs(const char* path)
@@ -761,6 +779,8 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
         size_t read_size = (size_t)set->fileSize;
         if (read_size > set->fileBufSize) read_size = set->fileBufSize;
         size_t got = fread(set->fileBuf, 1, read_size, fp);
+        if (vm_base && (const uint8_t*)set->fileBuf >= vm_base)   /* LD_TEX_SWATCH */
+            tex_swatch_wrote((uint32_t)((const uint8_t*)set->fileBuf - vm_base), read_size);
         int failed = ferror(fp);
         if (fclose(fp) != 0) failed = 1;
         return failed ? CELL_SAVEDATA_ERROR_ACCESS_ERROR : (s32)got;

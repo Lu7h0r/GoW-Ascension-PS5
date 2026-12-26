@@ -10,6 +10,7 @@
  * traduzido). GOWA_EDGE_NATIVO=0 desliga. Gancho 'antes' do rótulo, saltando para loc_0000E0E4. */
 #ifndef GOWA_FN_0000DCC0_DE6C_H
 #define GOWA_FN_0000DCC0_DE6C_H
+#include "../edge_gowa/edge3_unpack.h"   /* edge3: GOWA_DCC0_UNPACK */
 #include <stdlib.h>
 #include <string.h>
 #include "edge_comum.h"
@@ -50,10 +51,18 @@ static int fn_0000DCC0_de6c_corpo(spu_context* ctx)
     if (out + 64u * n > SPU_LS_SIZE || r41 + (uint32_t)r10 + 64u > SPU_LS_SIZE || r41 + (uint32_t)r10 < 4u * w * (n - 1u)) return 0;
     uint8_t* ls = SPU_LS_BASE(ctx);
     uint16_t blocos[3][32];   /* lidos e ainda não gravados (o original grava duas voltas depois) */
+#if EDGE3_UNPACK
+    e3u_plan pl;   /* edge3 (GOWA_DCC0_UNPACK): 8 indices an AVX2 operation */
+    const int e3u = edge3_unpack_on();
+    if (e3u) e3u_plano(&pl, w);
+#endif
     for (uint32_t i = 0; i < voltas; i++) {
         if (i < n) {
             const uint32_t f = r41 + (uint32_t)r10 - 4u * w * i;
             uint16_t* v = blocos[i % 3u];
+#if EDGE3_UNPACK
+            if (e3u) { e3u_bloco(ls + f, &pl, v); goto e3u_feito; }
+#endif
             for (uint32_t j = 0; j < 32u; j++) {
                 const uint32_t bo = j * w;
                 const uint32_t a = (f + (bo >> 3)) & SPU_LS_MASK;
@@ -61,6 +70,9 @@ static int fn_0000DCC0_de6c_corpo(spu_context* ctx)
                 const uint32_t x = (hw >> (16u - w - (bo & 7u))) & mask;
                 v[j] = (uint16_t)((x >> 8) | (x << 8));   /* big-endian */
             }
+#if EDGE3_UNPACK
+            e3u_feito:;
+#endif
         }
         uint8_t* d = ls + out + 64u * (i < 2u ? n - 1u : n + 1u - i);
         if (i < 2u) memset(d, 0, 64);

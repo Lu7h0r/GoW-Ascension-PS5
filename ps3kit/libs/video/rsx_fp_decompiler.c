@@ -801,6 +801,33 @@ void rsx_fp_shadow_desc_from_texture(rsx_fp_shadow_desc* out, u32 format,
     out->unnormalized = (u8)((format & 0x40u) != 0);
 }
 
+/* How many plain fetches (TEX, TXP) of each unit the program holds, 255: another kind of fetch of the unit too
+ * (LD_FX_BOX). 0: the program packs or unpacks data. */
+int rsx_fp_texture_taps(const u8* ucode, u32 max_bytes, u8 taps[16])
+{
+    memset(taps, 0, 16);
+    if (!ucode) return 0;
+    for (u32 off = 0; off + 16 <= max_bytes;) {
+        const u32 w0 = rsx_fp_read_word(ucode + off);
+        const u32 w1 = rsx_fp_read_word(ucode + off + 4);
+        const u32 w2 = rsx_fp_read_word(ucode + off + 8);
+        const u32 w3 = rsx_fp_read_word(ucode + off + 12);
+        const u32 op = (w0 >> 24) & 63u;
+        if (!(w2 & FP_BRANCH)) {
+            u8* t = &taps[(w0 >> FP_TEX_UNIT_SHIFT) & 15u];
+            if (op == OP_TEX || op == OP_TXP) { if (*t < 254u) ++*t; }
+            else if (op == OP_TXB || op == OP_TXL || op == OP_TXD || op == OP_TEXBEM || op == OP_TXPBEM) *t = 255u;
+            else if (op == OP_PK4B || op == OP_UP4B || op == OP_PK2H || op == OP_UP2H || op == OP_PK4UB || op == OP_UP4UB ||
+                     op == OP_PK2US || op == OP_UP2US || op == OP_PKG || op == OP_UPG) return 0;
+        }
+        off += 16;
+        if (!(w2 & FP_BRANCH) && ((w1 & 3u) == 2 || (w2 & 3u) == 2 || (w3 & 3u) == 2))
+            off += 16;
+        if (w0 & FP_END) break;
+    }
+    return 1;
+}
+
 /* Units a texture fetch with EXP_TEX (OPDEST bit 21) reads. */
 u32 rsx_fp_texture_exp_units(const u8* ucode, u32 max_bytes)
 {

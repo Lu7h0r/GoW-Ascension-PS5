@@ -17,6 +17,8 @@
 //   /data/GOWA/d3dcompile        the renderer's shaders as Microsoft's compiler made them (ps4-kit
 //                                gpu/ps4_d3dcompile.c), /app0/shaders/d3dcompile.pack: the package's
 //   /data/GOWA/mesacache         the GPU driver's compiled shaders
+#include "ps3emu/ps3_trace.h"
+extern "C" int cellPad_lab_press(unsigned mask, int polls, const int st[4]);   // cellPad.c
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -53,34 +55,54 @@ extern "C" const char* ps5_kit_data_dir(void);
 extern "C" void ps5_kit_cpu_report(char* out, size_t size);   // ps5/kit/ps5_kit.c: getrusage over the last call
 extern "C" void ps5_kit_log_open(int fd, FILE* file);         // ...the asynchronous log (v00.07)
 extern "C" void ps5_kit_log_report(char* out, size_t size);
+extern "C" void (*g_np_trophy_state_hook)(int, const char*, const unsigned char*, const unsigned long long*);   // sceNpTrophy.c
+extern "C" void ps5_trophies_state(int count, const char* grade, const unsigned char* hidden, const unsigned long long* unix_time);   // ps5/kit/ps5_trophies.c (v01.03)
+extern "C" size_t ps5_kit_kobj_free(void);                      // ps5/kit/ps5_kobj.c (v01.02): the thread library's pool
+extern "C" void ps5_kit_kobj_start(void);
+extern "C" void ps5_kit_kobj_report(char* out, size_t size);
 extern "C" void ps3_fast_clock_set(int on);                    // ps3kit win32_compat.c: the TSC clock (v00.10)
 extern "C" void ps5_kit_pin(const char* prefix, uint64_t mask, char* out, size_t size);   // the lab's "pin"
+extern "C" int ps5_kit_place(const char* prefix, uint64_t mask);   // threads moved, no rule kept (v00.95)
+extern "C" unsigned long long cellGcm_park_clock_us(unsigned long long now);
 extern "C" void ps5_kit_pin_reload(void);                     // PS5_PIN read again (after env.txt)
+// The native PPU functions (ppunative: the lift's ppu_native.cpp, GOWA_PPN); weak: a lift made without them has none
+extern "C" __attribute__((weak)) int ppn_configure(const char* spec, char* out, size_t size);
 extern "C" void ps5_kit_cpumode(const char* arg, char* out, size_t size);   // the lab's "cpumode" (v00.14)
+extern "C" void ld_d3d_bench(const char* dir, int max, int threads, char* out, size_t size);   // the lab's "d3dbench" (v00.84)
+extern "C" void edge_native_lab(const char* arg, char* out, size_t size);   // the lab's "edge" (host/spu/edge_native.c)
 extern "C" void ps3_fast_clock_report(char* out, size_t size);
+#if defined(__PROSPERO__)
+extern "C" unsigned long long ps3__tsc_mult, ps3__tsc_base, ps3__tsc_ns_base;   // ps3kit win32_compat.c
+#endif
 const char* data_dir() { return ps5_kit_data_dir(); }
 #else
 const char* data_dir() { return "/data/GOWA"; }
 #endif
-// The native PPU functions (ppunative: the lift's ppu_native.cpp, GOWA_PPN); weak: a lift made without them has none
-extern "C" __attribute__((weak)) int ppn_configure(const char* spec, char* out, size_t size);
-extern "C" void edge_native_lab(const char* arg, char* out, size_t size);   // the lab's "edge" (host/spu/edge_native.c)
 
 // the lab's "egpu" (host/spu/edge_gpu_light.c, v00.29): EDGE's vertex lighting on the GPU, GOWA_EDGE_GPU live
 extern "C" void edge_gpu_light_lab(const char* arg, char* out, size_t size);
+extern "C" void ps4_vm_big_stats(uint32_t out[4]);   // GUEST_2M (ps4_vm.c)
+extern "C" void st_pool_lab(const char* arg, char* out, unsigned long size);   // the lab's "stpool" (spu_stask.inc, v00.95)
+extern "C" void ppu_icall_lab(const char* arg, char* out, unsigned long size);   // the lab's "icall" (ppu_loader.cpp, v01.00)
+extern "C" void ps5_emutls_fast(int live, long out[3]) __attribute__((weak));   // the lab's "emutls" (ps5/kit/ps5_emutls.c, v01.00)
+extern "C" void ps5_emutls_thread_adopt(void) __attribute__((weak));   // the main thread in its table (GOWA_EMUTLS_FAST)
 extern "C" void ld_oc_lab(const char* arg, char* out, size_t size);   // the lab's "occl" (rsx_live_draw.c, v00.34)
+// The in-game menu's settings file into the environment (ps3kit rsx_ingame_menu.h, the quick menu): after env.txt,
+// before the defaults; fps_unlocked: Unlock FPS will be on (else a saved frame-rate limit is not used)
+extern "C" int ld_menu_settings_boot(const char* path, int fps_unlocked);
 #if defined(GOWA_PS5_PGO_GEN)
 // An instrumented build (ASCENSION_PGO=GEN, the PS5's ps5/pgo/gowa_pgo.c): the counters into <data>/pgo, the lab's "pgo"
 extern "C" void gowa_pgo_start(const char* data_dir);
 extern "C" void gowa_pgo_lab(const char* arg, char* out, size_t size);
 #endif
-// vkd3d (PS5 build, ~/ps5-build/vkd3d-2.1; PS4 v00.22: the same patch on a copy of ps4-kit's vkd3d,
-// vkd3d-2.1-gowa-ps4.patch): D3D12 occlusion queries begun and ended inside the Vulkan render pass instead of ending
-// it at every BeginQuery and EndQuery (v00.34). VKD3D_GOWA_INPASS_QUERIES=1 at boot, the lab's "vkq 0|1" live (for
-// command lists Reset afterwards). Weak: a PS4 build on the kit's own vkd3d has none ("vkq" says so).
-extern "C" __attribute__((weak)) void vkd3d_gowa_set_inpass_queries(int on);
-extern "C" __attribute__((weak)) int vkd3d_gowa_get_inpass_queries(void);
-extern "C" __attribute__((weak)) unsigned int vkd3d_gowa_get_inpass_stats(uint64_t* counters, unsigned int count);
+#if defined(__PROSPERO__)
+// vkd3d (PS5 build, ~/ps5-build/vkd3d-2.1): D3D12 occlusion queries begun and ended inside the Vulkan render pass
+// instead of ending it at every BeginQuery and EndQuery (v00.34). VKD3D_GOWA_INPASS_QUERIES=1 at boot, the lab's
+// "vkq 0|1" live (for command lists Reset afterwards).
+extern "C" void vkd3d_gowa_set_inpass_queries(int on);
+extern "C" int vkd3d_gowa_get_inpass_queries(void);
+extern "C" unsigned int vkd3d_gowa_get_inpass_stats(uint64_t* counters, unsigned int count);
+#endif
 
 // "<data folder>/<rel>", in one of eight rotating buffers of the calling thread (a call's users copy it)
 const char* dpath(const char* rel) {
@@ -260,8 +282,22 @@ __attribute__((constructor(200))) void gowa_early() {
     load_env_file(dpath("env.txt"));
 #if defined(__PROSPERO__)
     if (const char* fc = getenv("PS5_FAST_CLOCK")) ps3_fast_clock_set(fc[0] != '0');   // env.txt's word on the clock
+    ps5_kit_kobj_start();   // GOWA_KOBJ (off)
     ps5_kit_pin_reload();   // threads named from here on follow env.txt's PS5_PIN (or the default placement)
+    if (ps5_emutls_thread_adopt) ps5_emutls_thread_adopt();   // this thread, the game's main PPU thread: after env.txt's switch
 #endif
+    // The in-game menu (L1+L2+L3+R1+R2+R3, or SELECT = the touch pad held; ps3kit rsx_ingame_menu.h) writes the
+    // player's choices to settings.ini at every change; they are taken in here, after env.txt and before every default
+    // below: a line in env.txt wins over the file (the panel says so on that row), the file wins over the defaults.
+    // PS3_INGAME_SETTINGS= (empty) in env.txt: nothing read, nothing saved; =<path>: another file.
+    set_default("PS3_INGAME_SETTINGS", dpath("settings.ini"));
+    {
+        const char* pl = getenv("PS3_PATCHES");   // unset: the list below, with Unlock FPS
+        ld_menu_settings_boot(getenv("PS3_INGAME_SETTINGS"), !pl || strstr(pl, "Unlock FPS") != nullptr);
+    }
+    // The menu's headings in the launcher's Cinzel (SIL OFL) when Cinzel-Black.ttf is put in the app's folder; else
+    // the built-in face (ps3kit win32_gdi_posix.inc).
+    if (exists(dpath("Cinzel-Black.ttf"))) set_default("PS3_OVERLAY_FONT", dpath("Cinzel-Black.ttf"));
     // Relative paths (the trophy cache's gamedata/..., the renderer's caches) under the app's folder: the
     // working directory was the read-only package's, and v00.02's trophy cache writes failed there.
     if (chdir(data_dir()) != 0) printf("[ps4] chdir %s: %s\n", data_dir(), strerror(errno));
@@ -294,7 +330,21 @@ __attribute__((constructor(200))) void gowa_early() {
     // (DXBC -> SPIR-V -> GCN) go into Mesa's disk cache: once a console, not once a run.
     make_dir(dpath("mesacache"));
     set_default("MESA_SHADER_CACHE_DIR", dpath("mesacache"));
-    ps4_d3dcompile_setup(dpath("d3dcompile"), "/app0/shaders/d3dcompile.pack", 9333);
+    // No wait for the PC shader helper (ps4-kit ps4_d3dcompile.c: the first compile without one waited up to
+    // 10 s for it to connect). In play (v00.57, 2026-12-02) that wait fell in gameplay, with the
+    // helper stuck on the PC: a 10,079 ms frame. Without a helper, new shaders go to vkd3d's compiler on the
+    // builders at once. PS4_D3DCOMPILE_WAIT_MS=<ms> brings a wait back.
+    // v00.83: set here, before ps4_d3dcompile_setup reads it. From v00.57 to v00.82 it was set further down, after the
+    // setup had already read the variable, so the wait was still 10 s: in play of 2026-12-10 the first new
+    // shader of the session waited the 10 s on a builder and its 18 draws were skipped meanwhile.
+    set_default("PS4_D3DCOMPILE_WAIT_MS", "0");
+    // v01.02: the title's pack holds the shaders of every level (docs/shader-pack.md); GOWA_SHADER_PACK=<path>: another
+    // one, =0: none.
+    // GOWA_D3DCOMPILE_DIR=<folder>: another cache folder (with RSX_SHADER_CACHE_DIR and MESA_SHADER_CACHE_DIR: a test as on
+    // a console that never ran the game, its own caches untouched).
+    { const char* sp = getenv("GOWA_SHADER_PACK");
+      const char* dir = getenv("GOWA_D3DCOMPILE_DIR");
+      ps4_d3dcompile_setup(dir && *dir ? dir : dpath("d3dcompile"), sp && *sp ? (sp[0] == '0' && !sp[1] ? "" : sp) : "/app0/shaders/d3dcompile.pack", 9333); }
 #endif
 
     // The game's own anti-aliasing (MLAA) was SPU work on the PS3; here it is CPU work, and the renderer holds
@@ -331,13 +381,7 @@ __attribute__((constructor(200))) void gowa_early() {
     set_default("PS3_NO_SHADOWS", "1");
     // v00.46: 2x (2560x1440) on the PS5: the GPU is ~4% busy; corridor 33.7 fps at 1x, 34.4 at 2x (the user found the
     // picture lacking detail). PS3_RENDER_SCALE=100 in env.txt: 1280x720.
-    // The PS4 (v00.22) stays at 1x: its GPU is a third of the PS5's, and 2x takes four times the render targets'
-    // memory out of the ~4.5 GiB the guest, the heap and the texture cache share. PS3_RENDER_SCALE=200 in env.txt: 2x.
-#if defined(__PROSPERO__)
     set_default("PS3_RENDER_SCALE", "200");
-#else
-    set_default("PS3_RENDER_SCALE", "100");
-#endif
 
     // SPU exits (v00.16): a lifted trampoline exit tail-calls its target when the drain loop would do nothing else with
     // it (SPU_LIFT_DIRECT: the lift rewritten by tools/spu_lift_rewrite.py, with its call ends and MFC channel fast
@@ -394,40 +438,40 @@ __attribute__((constructor(200))) void gowa_early() {
     set_default("SPU_SCHED", "rr");
     set_default("SPU_YIELD_SLEEP", "16");
 #if defined(__PROSPERO__)
-    // The PS5 (v00.18): no cooperative yields. The SPU workers have cores of their own (the kit's placement) and
-    // round robin already shares a core between threads of one priority; the remote bench at the user's save
+    // The PS5 (v00.18): no cooperative yields. The SPU workers have cores of their own (the kit's placement), one
+    // each. (With 0, SPU_SCHED is not applied either: they stay FIFO, so never two on one processor.) The remote bench at the test save
     // (1970 draws a frame, v00.16): 14.1 fps with SPU_YIELD_US=2000, 14.5 with 0 (v00.17: 14.6 -> 14.9).
     set_default("SPU_YIELD_US", "0");
-    // 16-bit triangle index lists decoded in one AVX2 pass (W2_IDX; W2_IDX_VERIFY=1 at the save: 168,000 draws per
-    // 5 s checked, 0 mismatches; the walker 17.2 -> 16.9 us a draw). AVX2 only (the CPU is asked: off on the PS4).
-    set_default("W2_IDX", "1");
-    // The walker's vertex and index ring copies with streaming stores and an SFENCE (v00.34, rsx_live_draw.c
-    // ld_copy_nt; the same bytes as memcpy): bench at the user's save, uncapped, 31.9 (min 30.4) -> 32.5 (min 31.1)
-    // fps, the picture right. LD_VCOPY_NT=0: memcpy. AVX2 only (the CPU is asked: memcpy on the PS4).
-    set_default("LD_VCOPY_NT", "1");
-    // v00.40: the placement sweep (ps5_kit.c, PS5_PIN_SWEEP) hung the boot on the console (no RSX packet ever; the
-    // rules alone run fine: corridor 27.0 fps). Off until that is understood; PS5_PIN_SWEEP=1 in env.txt tries it.
-    set_default("PS5_PIN_SWEEP", "0");
-    // Mesa's disk cache as one file per entry: its single-file database (PS5_Vulkan's Mesa's default) made each
-    // pipeline read on the console ~6 ms of blocking I/O; an area entry warmed 112 pipelines in 745 ms (316-354 ms
-    // frames). Multi-file: 112 in 22 ms, worst frame 147 ms, none >= 250 (v00.41 console A/B). The first boot after the
-    // switch refills the cache. (The PS4's Mesa 26.0.8 is multi-file by default.)
-    set_default("MESA_DISK_CACHE_DATABASE", "0");
-    set_default("MESA_DISK_CACHE_MULTI_FILE", "1");
-#endif
-    // From here both consoles (PS4 v00.22: the PS5's switches that do not depend on its CPU or its own libraries).
     // The walker (v00.26): NOP, vertex-constant and program packets stored whole, not word by word (W2_FIFO), and
     // plain FIFO words straight to the dispatcher (W2_LEAN); both exact by construction (rsx_dispatch.c), and
-    // W2_FIFO_VERIFY=1 at the user's save: ~1 million checks per 5 s, 0 mismatches. Bench there: the walker 18.6 ->
+    // W2_FIFO_VERIFY=1 at the test save: ~1 million checks per 5 s, 0 mismatches. Bench there: the walker 18.6 ->
     // 17.2 us a draw, 18.6 -> 19.1 fps.
     set_default("W2_FIFO", "1");
     set_default("W2_LEAN", "1");
+    // 16-bit triangle index lists decoded in one AVX2 pass (W2_IDX; W2_IDX_VERIFY=1 at the save: 168,000 draws per
+    // 5 s checked, 0 mismatches; the walker 17.2 -> 16.9 us a draw)
+    set_default("W2_IDX", "1");
     // Occlusion (v00.31): the governor still pauses deferring for 2 s after a burst of late answers, but no longer
     // switches the game's occlusion answers off for the rest of the run after three such trips: every run tripped it
     // three times while the level loaded (the GPU busy), and gameplay then drew everything (~1990 draws a frame against
-    // ~1560). At the user's save: 24.1 -> 29.0 fps, ~60.5% of the tested objects hidden, 0.3% answered "visible" by
+    // ~1560). At the test save: 24.1 -> 29.0 fps, ~60.5% of the tested objects hidden, 0.3% answered "visible" by
     // the watchdog (a late answer only ever draws more). OCCL_GOV_TRIPS=3 brings the old switch-off back.
     set_default("OCCL_GOV_TRIPS", "0");
+    // v00.99: the same switch-off had a second trigger (OCCL_LATE_PCT, 2% late in two 5 s windows): at 4K it fired in
+    // every heavy scene, and gameplay drew everything again (third area: 2,720 draws a frame instead of 2,420). Off here,
+    // and the answers come in time now: the frame's command list goes to the GPU every millisecond as well (at least 96
+    // draws), not only at the tests and at Present (OCCL_KICK_US): 36.6 -> 40.1 fps there. The governor pauses only when
+    // most answers are late.
+    set_default("OCCL_LATE_PCT", "0");
+    set_default("OCCL_KICK_US", "1000");
+    set_default("OCCL_KICK_MIN", "96");
+    set_default("OCCL_FLUSH_US", "300");
+    set_default("OCCL_GOV_PCT", "50");
+    // SPUs 0-3 are the only ones the title lets EDGE's geometry lists use, and they are full in heavy scenes (97%) while
+    // 4 and 5 idle ~11 ms a frame: General6 (3) and the render graph's jobs (9-12), which may run on any, no longer go
+    // before EDGE (priority 8) on 0-3; on 4 and 5 they still do (cellSpurs.c, SPURS_LANE_PRIO; the lab's "spr").
+    // Live, there and back, twice, at the same spot: 39.75 -> 41.15 fps with 1% more draws. "" in env.txt: the old order.
+    set_default("SPURS_LANE_PRIO", "0:3=8,0:9=8,0:10=8,0:11=8,0:12=8");
     // GPU lighting (v00.34; edge_gpu_light.c): EDGE's per-vertex lighting runs as a compute pass on the GPU instead of
     // on the SPU workers. Live A/B in the user's area (1,593 draws a frame, two rounds): SPU 68 -> 64%, the walker
     // 16.51 -> 16.43 us a draw, the GPU 23% either way; the colors match the SPU's to one F16 unit.
@@ -437,6 +481,13 @@ __attribute__((constructor(200))) void gowa_early() {
     // in the user's corridor, 697,647 loops skipped and every job lit with the tangent, 0 fallbacks, the picture
     // right; ~0.45% of all CPU. GOWA_EDGE_GPU_BIN=0 (or the lab's "egpu bin 0") keeps it on the SPU.
     set_default("GOWA_EDGE_GPU_BIN", "1");
+    // edge-gpu3 (v00.55 live A/B in the test save, 2026-12-02): the rigid jobs' normal/tangent transform on the
+    // GPU (1.06 M draws, 0 drawn as they are, 0 refused) and the packer's F16 trim (bit-exact but for bytes the GPU
+    // overwrites); the picture the same. Off: GOWA_EDGE_GPU_NT=0 / GOWA_EDGE_GPU_TRIM=0 (lab "egpu nt|trim 0").
+    set_default("GOWA_EDGE_GPU_NT", "1");
+    set_default("GOWA_EDGE_GPU_TRIM", "1");
+    // edge-gpu3 (edge_gowa/gpu_nt.h): the rigid jobs' normal/tangent transform (0xF538, 0xBBC8) in that pass too;
+    // off until a live A/B: GOWA_EDGE_GPU_NT=1 in env.txt or the lab's "egpu nt 1" (needs GOWA_EDGE_GPU_BIN=1).
     // The audio jobs' natives (v00.34; edge_gowa/ibl_31107645db58.h, ibl_3a88c1cb87a9.h, sa_00005268.h): three of
     // the twenty indirect-branch loops ran 0.90-0.95x the lift on the PC, so they start off; the lab's "edge enable
     // SA/1A100 SM/14080 SM/14280" turns them on live for an A/B; a GOWA_EDGE_OFF line in env.txt replaces this list.
@@ -444,23 +495,81 @@ __attribute__((constructor(200))) void gowa_early() {
     // PC) starts off too until a live A/B: the lab's "edge enable pl74EF90/R".
     set_default("GOWA_EDGE_OFF", "SA/1A100,SM/14080,SM/14280");   // pl74EF90/R on since v00.37 (console A/B: SPU 66 -> 64%, the picture right)
     // vkd3d's occlusion queries inside the render pass (v00.34; ~/ps5-build/vkd3d-2.1 command.c): every
-    // BeginQuery/EndQuery used to end the Vulkan render pass. Live A/B at the user's save (1,450 draws a frame):
+    // BeginQuery/EndQuery used to end the Vulkan render pass. Live A/B at the test save (1,450 draws a frame):
     // render passes ~1,000 -> ~68 a frame, the walker 18.75 -> 17.5 us a draw, the GPU 25 -> 5% busy, counts back in
     // under 1 ms (no watchdog answers), 64% of tested objects hidden as before. VKD3D_GOWA_INPASS_QUERIES=0 in env.txt
-    // or the lab's "vkq 0" (live) brings back the old way. The PS4 build links a copy of ps4-kit's vkd3d with the
-    // same patch (v00.22; scripts: GOWA_PS4_VKD3D); on the kit's own vkd3d the variable does nothing.
+    // or the lab's "vkq 0" (live) brings back the old way.
     set_default("VKD3D_GOWA_INPASS_QUERIES", "1");
+    // The walker's vertex and index ring copies with streaming stores and an SFENCE (v00.34, rsx_live_draw.c
+    // ld_copy_nt; the same bytes as memcpy): bench at the test save, uncapped, 31.9 (min 30.4) -> 32.5 (min 31.1)
+    // fps, the picture right. LD_VCOPY_NT=0: memcpy.
+    set_default("LD_VCOPY_NT", "1");
     // Texture checks skip a texture nothing wrote since its last hash (v00.35, LD_TEX_WATCH: write-protected guest
     // pages + the fault handler; the file reads into guest memory are bracketed). Verify mode (=2, every skip hashed
     // anyway) 60 s in the user's new area: verify bad 0, faults 0; on: the walker 15.1-15.3 -> 13.6-14.0 us a draw.
-    // LD_TEX_WATCH=0: hash at the 8-frame cadence as before; =2: the verify mode. The PS4 has the same guest window
-    // and fault handler (ps4_vm.c, sceKernelMprotect): on there too from v00.22.
-    set_default("LD_TEX_WATCH", "1");
-    // Pipeline warming on the builders (LD_VKPIPE_WARM, rsx_live_draw.c + vkd3d's vkd3d_gowa_warm_graphics_pipeline;
-    // v00.41's boot hang fixed since): the Vulkan pipeline is made on the PSO builder, not at its first draw on the
-    // walker. The [hitch+]/[vk-pipe] counters stay. On the PS4 with the patched vkd3d copy (v00.22); without it the
-    // function is missing and nothing is warmed. LD_VKPIPE_WARM=0 in env.txt: off.
+    // LD_TEX_WATCH=0: hash at the 8-frame cadence as before; =2: the verify mode.
+    // v00.61: OFF again. In play (v00.60, PS5_MPROTECT_STATS) the watched pages took 10,000-28,000 faults
+    // every 5 s while moving (other data shares pages with the textures; "written since" 2-10), each fault an
+    // mprotect of ~37 us in ps4_vm_fault on the writing thread: 1.0-1.7 s of CPU per 5 s, the dips while moving.
+    // LD_TEX_WATCH=1 brings it back.
+    set_default("LD_TEX_WATCH", "0");
+    // v00.40: the placement sweep (ps5_kit.c, PS5_PIN_SWEEP) hung the boot on the console (no RSX packet ever; the
+    // rules alone run fine: corridor 27.0 fps). Off until that is understood; PS5_PIN_SWEEP=1 in env.txt tries it.
+    set_default("PS5_PIN_SWEEP", "0");
+    // v00.41: pipeline warming on the builders (LD_VKPIPE_WARM, rsx_live_draw.c + vkd3d) hung the boot on the console
+    // (0 game flips); off until fixed. The [hitch+]/[vk-pipe] counters stay.
     set_default("LD_VKPIPE_WARM", "1");
+    // (PS4_D3DCOMPILE_WAIT_MS: set before ps4_d3dcompile_setup, v00.83.)
+#if defined(__PROSPERO__)
+    // Builders while a frame waits for new pipelines (rsx_live_draw.c LD_FD_HELPERS; its "auto" counts the processors
+    // and gives 1 under 12): 4 on the PS5 (v00.83), so 8 threads compile a new area's shaders while the game waits.
+    // In play of 2026-12-10 frames waited 20.5 s in 12 minutes for shaders at ~73 ms each, 4 builders and
+    // 1 helper (e.g. 19 pipelines, 1,850 ms of compiling, held 359 ms). LD_FD_HELPERS=<n> sets it.
+    set_default("LD_FD_HELPERS", "4");
+#endif
+    // The renderer split (rsx_ld_split.h: D3D12 recording on a second thread, "rsx record") on by default (v00.75).
+    // Off since v00.4x (no gain while the SPUs were the limit); after this session's SPU work the walker is the first
+    // limit in heavy scenes (rsx ~82%, spu ~69%). A/B at the test save, same view (~750 draws): 52.5 -> 54.2 fps,
+    // lowest 5 s window 49.7 -> 53.2; a play session with it showed no glitch, no window under 38 fps. LD_SPLIT=0: off.
+    set_default("LD_SPLIT", "1");
+    // The recorder sleeps instead of spinning (v00.81, LD_SPLIT_LAZY_KB: woken with 32 KB queued, at a sync, or by
+    // its 1 ms sleep). Its spin (40 us after each of ~93k batches a second) took half of an SPU worker's core. A/B at
+    // the user's fight-area save (~3,100 draws, SPU workers the limit at 95%), draws a second over two boots each:
+    // 96.1k -> 98.0k alone, 101.1k -> 102.6k with SPU worker 0 beside the main thread. LD_SPLIT_LAZY_KB=0: it spins.
+    set_default("LD_SPLIT_LAZY_KB", "32");
+    // The floor-zero hold (rsx_live_draw.c ld_fd_wait: a frame waits until every new pipeline it needs is built; default
+    // LD_FLOOR_HOLD_MAX_MS 20000) at 100 ms (v00.73). In play (v00.72) building two new pipelines took up
+    // to 2.3 s on the console (shader helper round trip, vkd3d and the driver, behind other builds), and the frame
+    // waited for all of it: hitches of 300-2252 ms with load-hold 307-2231 ms. Past 100 ms the frame is shown
+    // with those draws skipped; they appear a few frames later. LD_FLOOR_HOLD_MAX_MS=<ms> sets it.
+#if defined(__PROSPERO__)
+    // PS5 v00.87: the pipeline builders above the game's threads (rsx_live_draw.c LD_PSO_HIPRIO: 670 against 700). In
+    // the user's v00.86 play an HLSL compile took 58 ms in heavy scenes (builds waited behind SPU workers on their
+    // processors, same priority, FIFO) against 21 ms with the processors free. LD_PSO_HIPRIO=0: as before.
+    set_default("LD_PSO_HIPRIO", "1");
+#endif
+#if defined(__PROSPERO__)
+    // PS5 v00.86: 150 ms. With 8 builders at once (LD_FD_HELPERS=4) one compile takes 34 ms on average but up to
+    // 100-140 ms (lab d3dbench), so a burst could finish nothing in its first 100 ms: after a load the frame was shown
+    // with 327 draws missing, then the next frame waited anyway. A/B, the fight save with an empty compile cache (102
+    // vkd3d compiles): cap 100 -> holds 1983 ms, 327 draws lost; cap 150 -> 1859 ms, none lost (v00.82: 3636 ms).
+    set_default("LD_FLOOR_HOLD_MAX_MS", "150");
+#else
+    set_default("LD_FLOOR_HOLD_MAX_MS", "100");
+#endif
+    // RADV's GPU waits (radv-gowa winsys, radv_ps5_wait.h): poll 200 us, then sleep 20 us doubling to 100 us at most
+    // (was 20 us, then 50 us doubling to 1 ms). A/B at the test save (v00.58, 1,482 draws, 2+2 boots): 35.7/36.0 ->
+    // 36.8/36.7 fps. The waits' sleeps come back ~17 ms late on average either way (the waiting threads wait for a
+    // core), so fewer, shorter sleeps lose less.
+    set_default("RADV_PS5_WAIT_SPIN_US", "200");
+    set_default("RADV_PS5_WAIT_SLEEP_MIN_US", "20");
+    set_default("RADV_PS5_WAIT_SLEEP_MAX_US", "100");
+    // Mesa's disk cache as one file per entry: its single-file database (the default) made each pipeline read on the
+    // console ~6 ms of blocking I/O; an area entry warmed 112 pipelines in 745 ms (316-354 ms frames). Multi-file: 112 in
+    // 22 ms, worst frame 147 ms, none >= 250 (v00.41 console A/B). The first boot after the switch refills the cache.
+    set_default("MESA_DISK_CACHE_DATABASE", "0");
+    set_default("MESA_DISK_CACHE_MULTI_FILE", "1");
+#endif
 
     // New pipelines: the renderer's "floor zero" (its default) holds a frame until every pipeline its draws need is
     // built. v00.07/v00.08 turned it off (LD_FLOOR_ZERO=0: a draw whose pipeline was building was left out) and the
@@ -576,6 +685,16 @@ void* status_thread(void*) {
             ps5_kit_cpu_report(cpu, sizeof cpu);
             ps5_kit_log_report(logline, sizeof logline);
             printf("[ps4] status: %s; %s\n", cpu, logline);
+            // v01.02: empty = no new lock anywhere, and a crash (v01.01 after 40 minutes)
+            static size_t pool_first, pool_last;
+            const size_t pool = ps5_kit_kobj_free();
+            if (!pool_first) pool_first = pool_last = pool;
+            printf("[ps4] status: thread library's pool: %zu KiB free (%+lld bytes in %d s, %+lld KiB since the first line)\n", pool >> 10,
+                   (long long)pool - (long long)pool_last, every, ((long long)pool - (long long)pool_first) / 1024);
+            pool_last = pool;
+            static char kobj[2600];
+            ps5_kit_kobj_report(kobj, sizeof kobj);
+            if (kobj[0]) printf("[ps4] status: %s\n", kobj);
         }
 #endif
         // which threads had the cores (the starvation guard's looks, every 100 ms) and which it raised
@@ -593,7 +712,7 @@ void* status_thread(void*) {
                    "50 us sleep (SPU_YIELD_SLEEP %u; %lld us each on average, %lld ms in all); policy %s\n",
                    y - last_yields, s - last_sleeps, spu_coop_sleep_every(),
                    s > last_sleeps ? (su - last_sleep_us) / (s - last_sleeps) : 0LL, (su - last_sleep_us) / 1000,
-                   sched == 1 ? "round robin" : "FIFO");
+                   sched != 1 ? "FIFO" : spu_coop_yields() ? "round robin" : "FIFO (SPU_SCHED=rr takes effect only with SPU_YIELD_US > 0)");
             last_yields = y;
             last_sleeps = s;
             last_sleep_us = su;
@@ -620,12 +739,243 @@ int s_spin_on = -1, s_spin_main = -1;
 thread_local unsigned long long t_spin_last_us[8], t_spin_n[8];
 
 unsigned long long mono_us() {
+#if defined(__PROSPERO__)
+    // v00.82: the TSC, as ps3kit's win32_compat.h ps3__mono_ns. clock_gettime is a ~0.9 us system call on the PS5
+    // and the main thread's waits (sites 3-5) read this clock every turn: v00.81's fight profile had clock_gettime at
+    // 15% of the main thread, on the core it shares with SPU worker 0 (ps5_kit.c placement).
+    const unsigned long long m = __atomic_load_n(&ps3__tsc_mult, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(m != 0, 1))
+        return (ps3__tsc_ns_base +
+                (unsigned long long)(((unsigned __int128)(__builtin_ia32_rdtsc() - ps3__tsc_base) * m) >> 32)) / 1000u;
+#endif
     timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (unsigned long long)ts.tv_sec * 1000000ull + (unsigned long long)ts.tv_nsec / 1000u;
 }
 
 }  // namespace
+
+#if defined(__PROSPERO__)
+// PS5_PIN_ADAPT (v00.95; two modes since v00.99): who runs beside the PPU main thread, and which jobs SPUs 0-3 take
+// first, follow the frame's bottleneck. EDGE's vertex lists may run on SPUs 0-3 only. Where those four are full (the
+// third area, 96-97% busy) they set the frame: the jobs that may run anywhere rank behind EDGE there (SPURS_LANE_PRIO),
+// one of the six SPU workers sits beside the main thread and the others have processor cores of their own (43.6 fps; 40.9 and
+// 41.8 with the main thread alone; 40.4 in the title's order). (ZP_MUX=1: any worker runs any SPU, so it does not matter
+// which one; ZP_MUX=0, worker 4 = SPU 4 = no EDGE there: the same 42.8 fps.) Where they have room (the town, 78-88%)
+// the main thread sets the frame: the title's order, so that its render graph is not kept waiting, and its core to
+// itself (21.3 against 22.4 ms a frame).
+// Twice a second, on the main thread at the top of a frame (site 3), from two shares of the time: SPUs 0-3 busy, and the
+// main thread's own work (its CPU time less its waits for jobs). The first alone is not enough: walking in the town it
+// reads 92-94% in the one mode and 80-83% in the other, and the governor went to and fro every 3 s; the main thread's own
+// work there is 68-73%, in the third area 43-62%. "Full": SPUs >= UP% and own work <= OWN_LO%, in two windows in a row;
+// "room": SPUs < DOWN% or own work >= OWN_HI%, in two; at least 3 s between two changes. These shares only propose: the
+// other mode moves both numbers, and with 84% in "full" "room" was the better one at one spot of the third area (18.8
+// against 20.4 ms a frame) and the worse one at others (it sat in "room" for a third of a walk, ~3 fps lower). So every
+// change is a trial: the frame time of its windows 2-6 against that of the four windows before it. Not faster by GAIN
+// per mille: back, and the next trial waits 10 s longer, then 20, 30 at most; a change that stays, or a load, clears that,
+// and shares that leave no doubt (SPUs >= 95%, own work <= 52%) do not wait.
+// PS5_PIN_ADAPT=0: always as when full; PS5_PIN_ADAPT_UP / _DOWN / _OWN_LO / _OWN_HI (92, 88, 62, 67), _GAIN (5; 0:
+// no trials, the shares decide), _TIE (1; 0: as before v01.01, a trial of "room" at the 60 fps cap is undone). Off when PS5_PIN
+// gives other places. Live: the lab's "place 0|1|f|r" (off, on, held full, held room).
+extern "C" volatile long long g_perf_spu_lo_busy_us;   // cellSpurs.c
+extern "C" void spurs_lane_prio_enable(int on);
+extern "C" uint32_t cellGcm_flip_request_count(void);
+extern "C" int zp_helper_allow(int on);   // zp_helper.inc: 1 windows open / none does and the helper is idle
+extern "C" volatile int g_zp_helper;
+// v0100: the SPU helper (ps3kit/libs/spurs/zp_helper.inc) runs SPURS work on logical 1, the main thread's other half, while
+// the main thread waits for the render graph: only in the "room" mode, where no SPU worker is there (two FIFO threads of
+// one priority on one processor: the one that polls would keep the other from running), and not with PS5_PIN's own places.
+// GOWA_TASK_ROOM=1 (0: off, wherever a processor is free, as before): the SPURS tasks' threads ("SPU task", two of them
+// ~40% busy in the fights) stay on logical 5, 7 and 9, which no SPU worker has: they have the workers' priority, and one
+// that starts on a sleeping worker's processor keeps that worker's SPU empty until it blocks. Live: "pin <mask> SPU task".
+namespace {
+void place_helper(int full) {
+    static int ruled = 0;
+    char out[2048];
+    if (full) {   // off the processor before SPU worker 4 comes; a run that does not end goes on elsewhere
+        if (!zp_helper_allow(0)) ps5_kit_place("SPU helper", 0x2a0);
+        return;
+    }
+    if (!ruled) { ps5_kit_pin("SPU helper", 0x2, out, sizeof out); ruled = 1; }   // a rule: the placement sweep leaves it
+    else ps5_kit_place("SPU helper", 0x2);
+    zp_helper_allow(1);
+}
+void place_tasks() {
+    const char* e = getenv("GOWA_TASK_ROOM");
+    if (e && *e == '0') return;
+    char out[2048];
+    ps5_kit_pin("SPU task", 0x2a0, out, sizeof out);
+    printf("[place] the SPURS tasks' threads stay on logical 5, 7 and 9 (GOWA_TASK_ROOM)\n");
+}
+}  // namespace
+namespace {
+int s_pa_pins = 0;   // PS5_PIN gives the places: only the job order changes here
+int s_pa_on = -1, s_pa_up = 92, s_pa_down = 88, s_pa_own_lo = 62, s_pa_own_hi = 67, s_pa_gain = 5, s_pa_tie = 1, s_pa_full = 1;
+std::atomic<int> g_pa_own{0}, g_pa_wait{0}, g_pa_walker{0}, g_pa_lo{0}, g_pa_moves{0}, g_pa_kept{0}, g_pa_back{0};
+void place_mode(int full) {
+    s_pa_full = full;
+    const int n = g_pa_moves.fetch_add(1, std::memory_order_relaxed);
+    spurs_lane_prio_enable(full);
+    if (!s_pa_pins && full) place_helper(1);
+    if (!s_pa_pins) ps5_kit_place("SPU worker 4", full ? 0x2 : 0x800);   // (never two workers on one processor)
+    if (!s_pa_pins && !full) place_helper(0);
+    if (n < 40)
+        printf("[place] %s: SPU worker 4 %s (SPUs 0-3 busy %d%%, main thread's own work %d%%)\n",
+               full ? "SPUs 0-3 full, EDGE first" : "SPUs 0-3 have room, the title's order",
+               full ? "beside the main thread" : "away, the main thread alone", g_pa_lo.load(), g_pa_own.load());
+}
+void place_governor() {
+    static unsigned long long t0, cpu0, spin0, park0;
+    static long long lo0;
+    static int run_up, run_down, since, hold;   // windows; hold: after a trial that did not pay
+    static int trial;                           // the windows since the change on trial, 0: none
+    static unsigned long long w_us[4], tr_us;   // the last four windows: their time and frames; the trial's
+    static unsigned w_n[4], tr_n, w_at, fl0;
+    static double before;                       // us a frame before the change
+    if (s_pa_on < 0) {
+        const char* e = getenv("PS5_PIN_ADAPT");
+        const char* const pin = getenv("PS5_PIN");
+        s_pa_pins = pin != nullptr;   // (PS5_PIN= , empty: nothing is placed)
+        s_pa_on = e && *e ? *e != '0' : !s_pa_pins;
+        if (s_pa_pins && !(e && *e)) { s_pa_full = 0; spurs_lane_prio_enable(0); }   // PS5_PIN=v98: the old job order too
+        if (!s_pa_pins) place_tasks();
+        e = getenv("PS5_PIN_ADAPT_UP"); if (e && atoi(e) > 0) s_pa_up = atoi(e);
+        e = getenv("PS5_PIN_ADAPT_DOWN"); if (e && atoi(e) > 0) s_pa_down = atoi(e);
+        e = getenv("PS5_PIN_ADAPT_OWN_LO"); if (e && atoi(e) > 0) s_pa_own_lo = atoi(e);
+        e = getenv("PS5_PIN_ADAPT_OWN_HI"); if (e && atoi(e) > 0) s_pa_own_hi = atoi(e);
+        e = getenv("PS5_PIN_ADAPT_GAIN"); if (e && *e) s_pa_gain = atoi(e);
+        e = getenv("PS5_PIN_ADAPT_TIE"); if (e && *e) s_pa_tie = atoi(e);
+        printf("[place] SPU worker 4 and the job order %s (PS5_PIN_ADAPT; full: SPUs 0-3 from %d%% and the main thread's own "
+               "work to %d%%; room: under %d%% or from %d%%)\n", s_pa_on ? "follow the bottleneck" : "stay as they are",
+               s_pa_up, s_pa_own_lo, s_pa_down, s_pa_own_hi);
+    }
+    const unsigned long long now = mono_us();
+    if (t0 && now - t0 < 500000) return;
+    timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return;
+    const unsigned fl = cellGcm_flip_request_count();
+    const unsigned long long cpu = (unsigned long long)ts.tv_sec * 1000000ull + (unsigned long long)ts.tv_nsec / 1000u;
+    const unsigned long long spin = g_spin_wait_us[3].load() + g_spin_wait_us[4].load() + g_spin_wait_us[5].load();
+    const unsigned long long park = cellGcm_park_clock_us(now);
+    const long long lo = __atomic_load_n(&g_perf_spu_lo_busy_us, __ATOMIC_RELAXED);
+    if (t0 && now - t0 < 2000000) {   // a longer gap is a load: a new window
+        const unsigned long long wall = now - t0, busy = cpu - cpu0, waits = spin - spin0;
+        const int own = (int)((busy > waits ? busy - waits : 0) * 100 / wall);
+        const int lop = (int)((unsigned long long)(lo > lo0 ? lo - lo0 : 0) * 25 / wall);   // of four processors' time
+        g_pa_own.store(own, std::memory_order_relaxed);
+        g_pa_wait.store((int)(waits * 100 / wall), std::memory_order_relaxed);
+        g_pa_walker.store(100 - (int)((park > park0 ? park - park0 : 0) * 100 / wall), std::memory_order_relaxed);
+        g_pa_lo.store(lop, std::memory_order_relaxed);
+        run_up = lop >= s_pa_up && own <= s_pa_own_lo ? run_up + 1 : 0;
+        run_down = lop < s_pa_down || own >= s_pa_own_hi ? run_down + 1 : 0;
+        since++;
+        w_us[w_at & 3] = wall; w_n[w_at & 3] = fl - fl0; w_at++;
+        if (s_pa_on <= 0) {
+            trial = 0;   // the lab holds a mode
+        } else if (trial) {
+            if (++trial > 2) { tr_us += wall; tr_n += fl - fl0; }   // (the first window still has the other mode's jobs)
+            if (trial == 7) {
+                trial = 0; since = 0; run_up = run_down = 0;
+                // v01.01: at the 60 fps cap no trial is faster. "Room" stays then as long as it is not slower and SPUs 0-3
+                // have room: "full" holds the render graph's jobs back behind EDGE (~1 ms a frame in the bull fight's dips).
+                const int gain = !s_pa_full && s_pa_tie && lop < s_pa_down ? -s_pa_gain : s_pa_gain;
+                if (tr_n && (double)tr_us / tr_n * 1000.0 <= before * (1000 - gain)) {
+                    hold = 0; g_pa_kept.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    hold = hold < 60 ? hold + 20 : 60; g_pa_back.fetch_add(1, std::memory_order_relaxed);
+                    place_mode(!s_pa_full);
+                }
+            }
+        } else if (since >= 6 + (!s_pa_full && lop >= 95 && own <= 52 ? 0 : hold) && (s_pa_full ? run_down : run_up) >= 2) {
+            const unsigned long long us = w_us[0] + w_us[1] + w_us[2] + w_us[3];
+            const unsigned n = w_n[0] + w_n[1] + w_n[2] + w_n[3];
+            before = n ? (double)us / n : 0.0;
+            place_mode(!s_pa_full); since = 0;
+            if (s_pa_gain > 0 && n) { trial = 1; tr_us = 0; tr_n = 0; }
+        }
+    } else {
+        run_up = run_down = hold = trial = since = 0;
+    }
+    fl0 = fl;
+    t0 = now; cpu0 = cpu; spin0 = spin; park0 = park; lo0 = lo;
+}
+void place_report(char* out, size_t size) {
+    snprintf(out, size, "place %s, %s%s; SPUs 0-3 busy %d%%; main thread's own work %d%%, waiting for jobs %d%%; walker busy %d%%; %d moves (trials kept %d, undone %d)\n",
+             s_pa_on > 0 ? "on" : "off", s_pa_full ? "full (EDGE first" : "room (the title's order", s_pa_pins ? "; places by PS5_PIN)" : s_pa_full ? ", SPU worker 4 beside the main thread)" : ", the main thread alone)",
+             g_pa_lo.load(), g_pa_own.load(), g_pa_wait.load(), g_pa_walker.load(), g_pa_moves.load(), g_pa_kept.load(), g_pa_back.load());
+}
+}  // namespace
+#endif
+
+#if defined(__PROSPERO__)
+extern "C" int ps5_prof_tag_bind(const volatile int*, const volatile int*, const volatile int**, const volatile int**) __attribute__((weak));
+// The profiler's tag for the title's main thread, 0x0800 (the walker has 0x0600, the recorder 0x0700): once a frame, only
+// while the profiler has bound anything; a sample then tells its own time in shared code (memcpy, the lift's helpers).
+static inline void prof_tag_main() {
+    static const int ovl = 0, img = 0x0800;
+    if (ps5_prof_tag_bind) (void)ps5_prof_tag_bind(&ovl, &img, nullptr, nullptr);
+}
+#endif
+
+extern "C" void zp_helper_turn(unsigned long long now_us);   // zp_helper.inc
+extern "C" void zp_helper_done(void);
+// The end of the waits 4 and 5 (tools/spinwait_patch.py puts it behind their loops): the main thread goes on, the SPU
+// helper beside it starts no new job.
+extern "C" void ppu_spin_done(int site) {
+    (void)site;
+    zp_helper_done();
+}
+// v01.01, GOWA_SPIN_MAIN02=<us> (default 0: as before; 300: on, no gain measured, -0.6 ms a frame with an error of 0.7; live: the lab's "sw spin02 <us>"): the waits 0-2
+// (job lists' progress counters) on the title's main thread only pause for the first <us> of a wait, while that thread
+// has a processor of its own. They used to sleep after ~100 us, and a 50 us sleep lasts ~150 us there: the wait was over
+// long before its end was seen. The other threads' waits, and longer ones, go on as before.
+extern "C" { volatile int g_spin_main02 = -1; }
+static pthread_t s_spin_main_thread;   // set at site 3, the frame's top function: the main thread's alone
+static bool s_spin_main_known;
+static unsigned long long s_spin_main_t0[3];   // the main thread's alone
+static bool spin_main02(int k, bool first, unsigned long long now) {
+    int us = g_spin_main02;
+    if (__builtin_expect(us < 0, 0)) {
+        const char* e = getenv("GOWA_SPIN_MAIN02");
+#if defined(__PROSPERO__)
+        us = e && *e ? atoi(e) : 0;
+#else
+        us = e && *e ? atoi(e) : 0;
+#endif
+        g_spin_main02 = us = us < 0 ? 0 : us;
+    }
+    if (!us || !s_spin_main_known || !pthread_equal(pthread_self(), s_spin_main_thread)) return false;
+#if defined(__PROSPERO__)
+    if (s_pa_full) return false;   // an SPU worker shares its processor
+#endif
+    if (first) s_spin_main_t0[k] = now;
+    return now - s_spin_main_t0[k] < (unsigned long long)us;
+}
+
+// v01.01, GOWA_JSTREAM_KICK=<n> (default 13 or 0: the title's own; 4: on, no gain measured, +0.2 ms a frame, error 0.3; live: the lab's "sw jskick <n>"). The title hands its
+// animation jobs (wid 3, one an object, ~50 a frame) to the SPUs through a ring of four buffers of 14, and calls SPUs only
+// once more than 13 jobs wait (func_00464C48, the stream's +0xA8), so the first of a burst lie there until the fourteenth
+// comes, SPUs that have done theirs leave, and the main thread stands at the ring's end for the rest (~0.7 ms a frame).
+// This gives that field a smaller number. The title itself calls for fewer at the end of each walk: any number is legal.
+extern "C" { extern uint8_t* vm_base; volatile int g_gowa_jstream_kick = -1; }
+static void jstream_kick() {
+    static uint32_t s_set;   // what stands there of ours, 0: nothing
+    int n = g_gowa_jstream_kick;
+    if (__builtin_expect(n < 0, 0)) {
+        const char* e = getenv("GOWA_JSTREAM_KICK");
+        n = e && *e ? atoi(e) : 13;
+        g_gowa_jstream_kick = n = n < 0 ? 0 : n;
+    }
+    const uint32_t want = n > 0 && n < 13 ? (uint32_t)n : 13u;
+    if (want == 13u && !s_set) return;
+    const auto rd = [](uint32_t ea) { uint32_t v; memcpy(&v, vm_base + ea, 4); return __builtin_bswap32(v); };
+    const uint32_t o = rd(0x8385ACu);
+    if (o < 0x10000u || o >= 0xC0000000u || (o & 3)) return;
+    const uint32_t v = rd(o + 0xA8);
+    if (v == want || (v != 13u && v != s_set) || rd(o + 0xA4) != 13u || rd(o + 0xC8) != 14u) return;
+    __atomic_store_n((uint32_t*)(vm_base + o + 0xA8), __builtin_bswap32(want), __ATOMIC_RELAXED);
+    s_set = want == 13u ? 0 : want;
+}
 
 extern "C" void ppu_spin_backoff(int site) {
     if (__builtin_expect(s_spin_on < 0, 0)) {
@@ -635,17 +985,35 @@ extern "C" void ppu_spin_backoff(int site) {
         s_spin_main = m && *m ? atoi(m) : 1;
     }
     const int k = site & 7;
+    if (__builtin_expect(g_ps3_tr_on, 0)) ps3_tr_turn(PS3_TR_SPIN, k);
+#if defined(__PROSPERO__)
+    if (k == 3) {
+        prof_tag_main();
+        place_governor();
+    }
+#endif
     const int policy = k >= 3 ? s_spin_main : s_spin_on;   // 0 plain, 1 (sites 0-2: back off; 3-5: pause), 2 back off
     if (!policy) return;
     g_spin_calls[k].fetch_add(1, std::memory_order_relaxed);
     const unsigned long long now = mono_us();
-    if (now - t_spin_last_us[k] > 2000) {  // a new wait
+    const bool first = now - t_spin_last_us[k] > 2000;
+    if (first) {  // a new wait
         t_spin_n[k] = 0;
+        if (k == 3) {   // once a frame
+            s_spin_main_thread = pthread_self();
+            s_spin_main_known = true;
+            jstream_kick();
+        }
         g_spin_waits[k].fetch_add(1, std::memory_order_relaxed);
     } else {
         g_spin_wait_us[k].fetch_add(now - t_spin_last_us[k], std::memory_order_relaxed);
     }
     t_spin_last_us[k] = now;
+    if (k == 4 || k == 5) zp_helper_turn(now);   // the SPU helper may run beside this wait
+    if (k < 3 && spin_main02(k, first, now)) {
+        _mm_pause();
+        return;
+    }
     const unsigned long long n = ++t_spin_n[k];
     if (n <= 64 || (k >= 3 && policy == 1)) {  // a job about to finish: re-check at once
         _mm_pause();
@@ -803,6 +1171,43 @@ void lab_sched(int fd, const char* arg) {
     lab_say(fd, s == 1 ? "SPU threads: round robin\n" : s == 0 ? "SPU threads: FIFO\n" : "SPU threads: as made (FIFO)\n");
 }
 
+// v00.98: "sw [name 0|1]": switches of loops that only change speed, live (A/B runs, one profile a side).
+extern "C" int g_ld_prefetch, g_ld_wk_delay_ns;
+extern "C" int g_gcm_park_notice;
+extern "C" volatile int g_spu_ll_seq;   // v01.00: spu_coherency.c, SPU_LL_SEQ
+// v00.99's own switches: rsx_vtx_late.h, rsx_vtx_run.h, rsx_tex_swatch.h, rsx_live_draw.c, rsx_ld_present.h, edge_sw99.h
+extern "C" volatile int g_ld_eg_skip, g_ld_vtx_run, g_ld_tex_swatch, g_ld_tex_miss_crc, g_ld_split_present_want, g_edge_sw99[16];
+extern "C" volatile int g_w2_frun, g_gcm_report_fast;   // rsx_fifo_run.h, gcm_walk_fast.h
+extern "C" volatile int g_ld_fps_2way, g_ld_fp1, g_ld_pso_count, g_ld_surf_keys, g_ld_surf_probe_memo;   // rsx_ld_fps2way.h, _fp1pass.h, _psocount.h, _surfkeys.h
+extern "C" void spurs_lane_prio_lab(const char* arg, char* out, size_t size);   // the lab's "spr" (cellSpurs.c)
+extern "C" volatile int g_zp_helper_pause, g_zp_lock_spin, g_zp_proxy, g_zp_cpu;   // zp_helper.inc, zp_pool.inc
+extern "C" void cellGcm_set_flip_pace(double fps); extern "C" double cellGcm_flip_pace_fps(void);   // cellGcmSys.c
+// v01.01: poll_kick.inc, ppu_sysprx.cpp, sys_timer.c
+extern "C" volatile int g_ld_vsync;   /* rsx_live_draw.c */
+extern "C" volatile int g_gcm_blit_main;   /* cellGcmSys.c, LD_BLIT_MAIN_SKIP */
+extern "C" volatile int g_edge6_on, g_edge6_prio, g_edge6_mask;   /* rsx_live_draw.c, cellSpurs.c (host/spu/edge6.c) */
+extern "C" volatile int g_spurs_poll_kick, g_lwm_spin_us, g_sys_usleep_spin_us, g_spurs_pm_fast;
+void lab_sw(int fd, const char* arg)
+{
+    static const struct { const char* name; int* v; } k[] = { { "llseq", (int*)&g_spu_ll_seq }, { "ldpf", &g_ld_prefetch }, { "wkns", &g_ld_wk_delay_ns }, { "pknotice", &g_gcm_park_notice },
+        { "egskip", (int*)&g_ld_eg_skip }, { "vrun", (int*)&g_ld_vtx_run }, { "texsw", (int*)&g_ld_tex_swatch },
+        { "texcrc", (int*)&g_ld_tex_miss_crc }, { "frun", (int*)&g_w2_frun }, { "repfast", (int*)&g_gcm_report_fast },
+        { "fps2", (int*)&g_ld_fps_2way }, { "fp1", (int*)&g_ld_fp1 }, { "psoc", (int*)&g_ld_pso_count }, { "skeys", (int*)&g_ld_surf_keys }, { "smemo", (int*)&g_ld_surf_probe_memo }, { "pqueue", (int*)&g_ld_split_present_want },
+        { "d640p", (int*)&g_edge_sw99[0] }, { "d640c", (int*)&g_edge_sw99[1] }, { "pl74c", (int*)&g_edge_sw99[2] },
+        { "pl752", (int*)&g_edge_sw99[3] }, { "zphelp", (int*)&g_zp_helper }, { "zppause", (int*)&g_zp_helper_pause },
+        { "zplock", (int*)&g_zp_lock_spin }, { "zpproxy", (int*)&g_zp_proxy }, { "zpcpu", (int*)&g_zp_cpu },
+        { "pollkick", (int*)&g_spurs_poll_kick }, { "jskick", (int*)&g_gowa_jstream_kick }, { "spin02", (int*)&g_spin_main02 },
+        { "uspin", (int*)&g_sys_usleep_spin_us }, { "lwm", (int*)&g_lwm_spin_us }, { "pmfast", (int*)&g_spurs_pm_fast },
+        { "edge6", (int*)&g_edge6_on }, { "e6prio", (int*)&g_edge6_prio }, { "e6mask", (int*)&g_edge6_mask },
+        { "vsync", (int*)&g_ld_vsync }, { "blitmain", (int*)&g_gcm_blit_main } };   // with "cap 0": measuring above 60 fps
+    char out[1024]; int o = 0;
+    for (unsigned i = 0; i < sizeof k / sizeof k[0] && o < (int)sizeof out - 48; i++) {
+        const size_t l = strlen(k[i].name);
+        if (!strncmp(arg, k[i].name, l) && arg[l] == ' ') __atomic_store_n(k[i].v, atoi(arg + l + 1), __ATOMIC_RELAXED);
+        o += snprintf(out + o, sizeof out - o, "%s %d%s", k[i].name, *k[i].v, i + 1 < sizeof k / sizeof k[0] ? ", " : "\n");
+    }
+    lab_send(fd, out, (size_t)o);
+}
 void lab_spusleep(int fd, const char* arg) {
     unsigned n = 0;
     if (sscanf(arg, "%u", &n) == 1) {
@@ -923,11 +1328,10 @@ void lab_shot(int fd) {
     lab_send_file(fd, game, gname);
 }
 
-void* lab_thread(void* arg) {
-    ps4_kit_name_thread("gowa lab");
-    const int port = (int)(intptr_t)arg;
+// -1: not to be had now
+int lab_listen(int port) {
     const int ls = socket(AF_INET, SOCK_STREAM, 0);
-    if (ls < 0) return nullptr;
+    if (ls < 0) return -1;
     int one = 1;
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     sockaddr_in addr;
@@ -936,17 +1340,37 @@ void* lab_thread(void* arg) {
     addr.sin_port = htons((uint16_t)port);
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     if (bind(ls, (sockaddr*)&addr, sizeof addr) != 0 || listen(ls, 1) != 0) {
-        printf("[lab] port %d: %s\n", port, strerror(errno));
+        const int e = errno;
         close(ls);
+        errno = e;
+        return -1;
+    }
+    return ls;
+}
+
+void* lab_thread(void* arg) {
+    ps4_kit_name_thread("gowa lab");
+    const int port = (int)(intptr_t)arg;
+    int one = 1, ls = lab_listen(port), bad = 0;
+    if (ls < 0) {
+        printf("[lab] port %d: %s\n", port, strerror(errno));
         return nullptr;
     }
     printf("[lab] listening on port %d (scripts/gowa-lab.py <console> stats|log|threads|profile|shot)\n", port);
     for (;;) {
         const int fd = accept(ls, nullptr, nullptr);
-        if (fd < 0) {
+        if (fd < 0) {   // the console's network went away and came back (v00.99): this socket never answers again
+            const int e = errno;
             sleep_ms(100);
+            if (++bad < 20) continue;
+            if (bad == 20) printf("[lab] accept: %s; the port is opened again\n", strerror(e));
+            if (ls >= 0) close(ls);
+            sleep_ms(2000);
+            ls = lab_listen(port);
+            if (ls >= 0) { printf("[lab] listening again on port %d\n", port); bad = 0; }
             continue;
         }
+        bad = 0;
 #ifdef SO_NOSIGPIPE
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
@@ -966,12 +1390,32 @@ void* lab_thread(void* arg) {
                 else if (!strncmp(cmd, "shot", 4)) lab_shot(fd);
                 else if (!strncmp(cmd, "pool", 4)) lab_pool(fd, cmd[4] ? cmd + 5 : "");
                 else if (!strncmp(cmd, "sched", 5)) lab_sched(fd, cmd[5] ? cmd + 6 : "");
+                else if (!strncmp(cmd, "sw", 2) && (!cmd[2] || cmd[2] == ' ')) lab_sw(fd, cmd[2] ? cmd + 3 : "");
                 else if (!strncmp(cmd, "spusleep", 8)) lab_spusleep(fd, cmd[8] ? cmd + 9 : "");
+                else if (!strncmp(cmd, "cap", 3)) {   // cap [<fps>|0]: the frame cap live (0: none), for measuring; the quick menu's own row keeps its value
+                    if (cmd[3]) cellGcm_set_flip_pace(atof(cmd + 4));
+                    char line[64];
+                    snprintf(line, sizeof line, "cap %.1f\n", cellGcm_flip_pace_fps());
+                    lab_say(fd, line);
+                }
 #if defined(__PROSPERO__)
+                else if (!strncmp(cmd, "vmpages", 7)) {   // GUEST_2M: large pages behind the guest's memory
+                    uint32_t b[4]; ps4_vm_big_stats(b);
+                    char out[200];
+                    snprintf(out, sizeof out, "guest memory: large pages %s, %u blocks of 2 MiB, %u not to be had, %u maps in all\n", b[0] ? "on" : "off", b[1], b[2], b[3]);
+                    lab_say(fd, out);
+                }
+                else if (!strncmp(cmd, "place", 5)) {   // place [0|1|f|r]: PS5_PIN_ADAPT live
+                    char out[256];
+                    const char c = cmd[5] ? cmd[6] : 0;   // f, r: held in that mode; 0: off, as when full
+                    if (c) { s_pa_on = c == '1'; if (c == 'r') place_mode(0); else if (c != '1') place_mode(1); }
+                    place_report(out, sizeof out);
+                    lab_say(fd, out);
+                }
                 else if (!strncmp(cmd, "pin", 3)) lab_pin(fd, cmd[3] ? cmd + 4 : "");
-#endif
-                else if (!strncmp(cmd, "vkq", 3) && !vkd3d_gowa_get_inpass_stats)
-                    lab_say(fd, "vkq: this build's vkd3d has no in-pass occlusion queries\n");
+                else if (!strncmp(cmd, "spr", 3)) {   // spr [<group>:<wid>=<p>[,...]]: a SPURS workload's priority on SPUs 0-3 / 4-5
+                    char line[512]; spurs_lane_prio_lab(cmd[3] ? cmd + 4 : "", line, sizeof line); lab_say(fd, line);
+                }
                 else if (!strncmp(cmd, "vkq", 3)) {   // vkq [0|1]: vkd3d's in-pass occlusion queries, its counts
                     static uint64_t last[10];
                     static char out[768];
@@ -995,11 +1439,32 @@ void* lab_thread(void* arg) {
                              (unsigned long long)d[7], (unsigned long long)d[8], (unsigned long long)d[9]);
                     lab_say(fd, out);
                 }
-#if defined(__PROSPERO__)
                 else if (!strncmp(cmd, "cpumode", 7)) {
                     static char out[1024];
                     ps5_kit_cpumode(cmd[7] ? cmd + 8 : "", out, sizeof out);
                     printf("[lab] cpumode %s: %s", cmd[7] ? cmd + 8 : "", out);
+                    fflush(stdout);
+                    lab_say(fd, out);
+                }
+#endif
+#if defined(PS3RECOMP_VKD3D)
+                else if (!strncmp(cmd, "d3dbench", 8)) {   // d3dbench [n [threads]]: vkd3d's compile time here (rsx_live_draw.c)
+                    static char out[768];
+                    static int n, th;   // d3dbench [n [threads]] (threads: v00.85)
+                    n = 200;
+                    th = 1;
+                    if (cmd[8]) sscanf(cmd + 9, "%d %d", &n, &th);
+                    if (n <= 0) n = 200;
+                    // on a thread of its own with a 16 MB stack (vkd3d's compiler recurses; the lab's stack is the default)
+                    struct B { static void* run(void*) { ld_d3d_bench(dpath("d3dcompile"), n, th, out, sizeof out); return nullptr; } };
+                    pthread_attr_t attr;
+                    pthread_t t;
+                    pthread_attr_init(&attr);
+                    pthread_attr_setstacksize(&attr, 16u << 20);
+                    if (pthread_create(&t, &attr, B::run, nullptr) == 0) pthread_join(t, nullptr);
+                    else snprintf(out, sizeof out, "d3dbench: no thread\n");
+                    pthread_attr_destroy(&attr);
+                    printf("[lab] %s", out);
                     fflush(stdout);
                     lab_say(fd, out);
                 }
@@ -1012,9 +1477,43 @@ void* lab_thread(void* arg) {
                     } else snprintf(out, sizeof out, "ppn: this build has no native PPU functions\n");
                     lab_say(fd, out);
                 }
-                else if (!strncmp(cmd, "egpu", 4)) {   // egpu [0|1|2|reset|diag [n]|bin 0|1]: GOWA_EDGE_GPU (and _BIN) live, counts
-                    static char out[4096];
+                else if (!strncmp(cmd, "egpu", 4)) {   // egpu [0|1|2|reset|diag [n]|bin 0|1|nt 0|1]: GOWA_EDGE_GPU (and _BIN, _NT) live, counts
+                    static char out[8192];   // (edge-gpu3: the transform pass lines too)
                     edge_gpu_light_lab(cmd[4] ? cmd + 5 : "", out, sizeof out);
+                    lab_say(fd, out);
+                }
+                else if (!strncmp(cmd, "icall", 5)) {   // icall [0|1]: PPU_ICALL_TAB live (ppu_loader.cpp)
+                    char out[512];
+                    ppu_icall_lab(cmd[5] ? cmd + 6 : "", out, sizeof out);
+                    if (cmd[5]) { printf("[lab] %s", out); fflush(stdout); }
+                    lab_say(fd, out);
+                }
+                else if (!strncmp(cmd, "emutls", 6)) {   // emutls [0|1]: GOWA_EMUTLS_FAST live (ps5_emutls.c)
+                    char out[512];
+                    long f[3] = {-1, 0, 0};
+                    if (ps5_emutls_fast) ps5_emutls_fast(cmd[6] && (cmd[7] == '0' || cmd[7] == '1') ? cmd[7] - '0' : -1, f);
+                    snprintf(out, sizeof out, "emutls: %s (control block offset %ld); %ld threads took an entry, %ld found no room\n",
+                             f[0] >= 0 ? "by the thread pointer" : "by pthread_getspecific", f[0], f[1], f[2]);
+                    if (cmd[6]) { printf("[lab] %s", out); fflush(stdout); }
+                    lab_say(fd, out);
+                }
+                else if (!strncmp(cmd, "stpool", 6)) {   // stpool [0|1]: ST_POOL live (spu_stask.inc)
+                    char out[512];
+                    st_pool_lab(cmd[6] ? cmd + 7 : "", out, sizeof out);
+                    if (cmd[6]) { printf("[lab] %s", out); fflush(stdout); }
+                    lab_say(fd, out);
+                }
+                else if (!strncmp(cmd, "pad", 3)) {   // pad <mask> <polls> [lx ly [rx ry]]; no arguments: how many wait
+                    int st[4] = {-1, -1, -1, -1}, polls = 0;
+                    unsigned mask = 0;
+                    sscanf(cmd + 3, "%i %d %d %d %d %d", (int*)&mask, &polls, &st[0], &st[1], &st[2], &st[3]);
+                    char out[64];
+                    snprintf(out, sizeof out, "pad: %d waiting\n", cellPad_lab_press(mask, polls, st));
+                    lab_say(fd, out);
+                }
+                else if (!strncmp(cmd, "trace", 5)) {   // trace [ms]: a frame timeline (ps3_trace.h), to trace.bin
+                    char out[512];
+                    ps3_tr_capture(cmd[5] ? atoi(cmd + 6) : 1000, "/data/GOWA/trace.bin", out, sizeof out);
                     lab_say(fd, out);
                 }
                 else if (!strncmp(cmd, "occl", 4)) {   // occl [gov 0|1 | pct n | hold ms | trips n | timeout ms]
@@ -1038,8 +1537,8 @@ void* lab_thread(void* arg) {
 #endif
                 else if (!strncmp(cmd, "quit", 4)) break;
                 else lab_say(fd, "commands: stats, log [n], threads, profile [on|off], shot, pool [n [prio]], "
-                                 "sched [rr|fifo], spusleep [n], edge [on|off|check [n]|reset], egpu [0|1|2|reset|diag [n]|bin 0|1], "
-                                 "occl [gov 0|1|pct n|hold ms|trips n|timeout ms], vkq [0|1], ppn [on|off|+X|-X], quit\n");
+                                 "sched [rr|fifo], spusleep [n], edge [on|off|check [n]|reset], egpu [0|1|2|reset|diag [n]|bin 0|1|nt 0|1], "
+                                 "occl [gov 0|1|pct n|hold ms|trips n|timeout ms], vkq [0|1] (PS5), quit\n");
                 lab_say(fd, ".\n");
                 len = 0;
                 continue;
@@ -1076,8 +1575,34 @@ void* watchdog_thread(void*) {
     if (limit <= 0) return nullptr;
     unsigned long long last = 0;
     int still = 0, dumps = 0;
+    // GOWA_MEMWATCH=1 (v00.62, diagnostic, off by default): the user's freezes (v00.58 frame 10844, v00.61 frame
+    // 36800) came with the heap growing by 1.7-4.9 GB in seconds; when the free direct memory falls by
+    // GOWA_MEMWATCH_MIB (384) or more within one second, every thread's stack goes into hang.log at once (at most
+    // 3 times a run): the thread that allocates is then among them.
+    const char* mw = getenv("GOWA_MEMWATCH");
+    const int memwatch = mw && *mw == '1';
+    const char* mwm = getenv("GOWA_MEMWATCH_MIB");
+    const size_t mw_drop = (size_t)(mwm && *mwm ? atoi(mwm) : 384) << 20;
+    size_t mw_last = 0;
+    int mw_dumps = 0;
     for (;;) {
         sleep_ms(1000);
+        if (memwatch && mw_dumps < 3) {
+            size_t direct = 0;
+            off_t at = 0;
+            sceKernelAvailableDirectMemorySize(0, (off_t)sceKernelGetDirectMemorySize(), 16384, &at, &direct);
+            if (mw_last && direct + mw_drop <= mw_last) {
+                char reason[200];
+                snprintf(reason, sizeof reason, "memwatch: direct memory fell %zu -> %zu MiB in 1 s",
+                         mw_last >> 20, direct >> 20);
+                char line[260];
+                snprintf(line, sizeof line, "[ps4] watchdog: %s: the threads into hang.log\n", reason);
+                write_fd(1, line);
+                ps4_dump_thread_stacks(dpath("hang.log"), reason);
+                mw_dumps++;
+            }
+            mw_last = direct;
+        }
         ps4_d3d12_present_stats_t p;
         ps4_d3d12_present_stats(&p);
         const unsigned long long seen = p.presents + p.dropped;
@@ -1232,6 +1757,9 @@ extern "C" const char* ps4_app_startup(void) {
     if (pthread_create(&status, nullptr, status_thread, nullptr) == 0) pthread_detach(status);
     if (pthread_create(&watchdog, nullptr, watchdog_thread, nullptr) == 0) pthread_detach(watchdog);
 
+#if defined(__PROSPERO__)
+    g_np_trophy_state_hook = ps5_trophies_state;   // the PS5's own trophy list
+#endif
 #if defined(GOWA_PS5_PGO_GEN)
     gowa_pgo_start(data_dir());   // <data>/pgo/gowa-<boot time>.profraw every GOWA_PGO_AUTO s, the lab's "pgo dump"
 #endif

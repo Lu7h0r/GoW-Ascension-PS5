@@ -7,6 +7,7 @@
 
 #include "cellFsUtility.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_write*: guest EA -> host pointer */
+#include "../../runtime/spu/tex_swatch.h"   /* tex_swatch_wrote: a write through a host pointer (LD_TEX_SWATCH) */
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -65,6 +66,7 @@ s32 cellFsUtilReadFile(const char* path, void* buf, u64 bufSize, u64* bytesRead)
     if (!f) return (s32)CELL_FS_UTIL_ERROR_NOT_FOUND;
 
     size_t n = fread(buf, 1, (size_t)bufSize, f);
+    tex_swatch_wrote((u32)((u8*)buf - vm_base), n);
     fclose(f);
 
     if (bytesRead) vm_write64((u32)(uintptr_t)bytesRead, (u64)n);

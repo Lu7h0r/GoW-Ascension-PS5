@@ -35,6 +35,14 @@
  * re-declaration outright where MSVC accepted it -- so this is what kept
  * the tree from compiling on macOS at all. */
 #include "../../runtime/ppu/ppu_memory.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+void spu_lockline_lock_only(uint32_t ea, uint32_t n);     /* SPU_LL_ONELINE (spu_coherency.c) */
+void spu_lockline_unlock_only(uint32_t ea, uint32_t n);
+#ifdef __cplusplus
+}
+#endif
 
 /* ---- CellSpursTaskset (main memory, 128-byte aligned) --------------------
  * The PM reads the task bitsets to pick a ready task and the TaskInfo array for
@@ -90,13 +98,13 @@ static inline void spurs_bitset_rmw(uint32_t bitset_ea, uint32_t taskId, int set
 {
     uint32_t word_ea = bitset_ea + (taskId / 32) * 4;
     uint32_t mask = (1u << 31) >> (taskId % 32);
-    spu_lockline_lock();
+    spu_lockline_lock_only(word_ea, 4u);   /* v01.00 (SPU_LL_ONELINE): this word's line, not every stripe */
     uint8_t* p = vm_ptr8(word_ea);
     uint32_t v = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
     v = set ? (v | mask) : (v & ~mask);
     p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
     if (spu_coh_is_reserved(word_ea)) spu_coh_notify_write(word_ea);
-    spu_lockline_unlock();
+    spu_lockline_unlock_only(word_ea, 4u);
 }
 static inline void spurs_bitset_set(uint32_t bitset_ea, uint32_t taskId)
 {

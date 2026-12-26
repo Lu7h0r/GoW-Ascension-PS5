@@ -25,7 +25,7 @@
  *   spu_helpers.h's ops) is not done: the native stops before it. Also stops at a pending interrupt and after 0x10000
  *   passes. Only the registers the loop carries are written (r81..r87): the lifted last pass rewrites every other
  *   register a pass writes, the call's included.
- *   At the user's save (v00.34) the loop was 126 samples lifted, and most of g6_a588's 407 came from its calls.
+ *   At the test save (v00.34) the loop was 126 samples lifted, and most of g6_a588's 407 came from its calls.
  * tests/test_g6_fill.c and tests/test_g6_7520.c check them against the lifted code (copied out of the lift), every
  * register, the whole local store and the call bracket's context fields. */
 #ifndef GOWA_G6_R2_1BDD67B54C3B_H

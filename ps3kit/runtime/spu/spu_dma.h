@@ -26,6 +26,9 @@
 #if defined(__SSE2__) || defined(_M_X64)
 #include <emmintrin.h>
 #endif
+#if defined(__AVX2__)
+#include <immintrin.h>   /* the PS5 copies (spu_dma_copy, spu_dma_copy_long) */
+#endif
 #include "../platform/win32_compat.h"
 
 #ifdef __cplusplus
@@ -234,6 +237,15 @@ static inline int spu_dma_lines_reserved(uint32_t a0, uint32_t a1)
 static inline __attribute__((noinline)) void spu_dma_copy_long(uint8_t* d, const uint8_t* s, uint32_t n)
 {
     uint32_t o = 0;
+#if defined(__AVX2__)
+    /* v00.82, the PS5 (Zen 2: 32-byte loads and stores at full rate; the PS4's Jaguar splits them, and its build
+     * has no __AVX2__): the same front-to-back copy in 32-byte moves. */
+    for (; o + 64u <= n; o += 64u) {
+        const __m256i v0 = _mm256_loadu_si256((const __m256i*)(s + o)), v1 = _mm256_loadu_si256((const __m256i*)(s + o + 32u));
+        _mm256_storeu_si256((__m256i*)(d + o), v0);
+        _mm256_storeu_si256((__m256i*)(d + o + 32u), v1);
+    }
+#endif
     for (; o + 64u <= n; o += 64u) {
         const __m128i v0 = _mm_loadu_si128((const __m128i*)(s + o)), v1 = _mm_loadu_si128((const __m128i*)(s + o + 16u));
         const __m128i v2 = _mm_loadu_si128((const __m128i*)(s + o + 32u)), v3 = _mm_loadu_si128((const __m128i*)(s + o + 48u));
@@ -251,7 +263,14 @@ static inline void spu_dma_copy(uint8_t* d, const uint8_t* s, uint32_t n)
 {
 #if defined(__SSE2__) || defined(_M_X64)
     if (!(n & 15u) && n <= 256u && spu_dma_fast()) {
-        for (uint32_t o = 0; o < n; o += 16u)
+        uint32_t o = 0;
+#if defined(__AVX2__)
+        /* v00.82, the PS5: 32 bytes a move (spu_dma_copy_long); the v00.81 fight profile's hottest spot in
+         * spu_wrch_full was this loop in 16-byte moves. Same order, front to back. */
+        for (; o + 32u <= n; o += 32u)
+            _mm256_storeu_si256((__m256i*)(d + o), _mm256_loadu_si256((const __m256i*)(s + o)));
+#endif
+        for (; o < n; o += 16u)
             _mm_storeu_si128((__m128i*)(d + o), _mm_loadu_si128((const __m128i*)(s + o)));
         return;
     }
@@ -368,7 +387,7 @@ static inline int mfc_do_transfer_real(spu_context* spu, uint32_t lsa, uint64_t 
        * the whole loaded ELF image. Any SPU DMA into the image is a bug, and
        * a single stray one is invisible to the sampling traces. */
       if (s_w && (uint32_t)ea < (uint32_t)s_w && (uint32_t)ea + size > 0x10000u) {
-          static int _n = 0;
+          static unsigned _n = 0;
           if (_n++ < 64)
               fprintf(stderr, "[dma-watch] pc=0x%05X cmd=0x%X lsa=0x%05X ea=0x%08X"
                               " size=%u covers 0x%08X\n",
@@ -380,7 +399,7 @@ static inline int mfc_do_transfer_real(spu_context* spu, uint32_t lsa, uint64_t 
       if (s_lo == 1) { const char* e = getenv("SPU_DMA_RANGE"); s_lo = 0;
           if (e) { char* d; s_lo = (uint32_t)strtoul(e, &d, 16); if (*d == '-') s_hi = (uint32_t)strtoul(d + 1, 0, 16); } }
       if (s_hi && (uint32_t)ea < s_hi && (uint32_t)ea + size > s_lo) {
-          static int _n = 0;
+          static unsigned _n = 0;
           if (_n++ < 64)
               fprintf(stderr, "[dma-range] pc=0x%05X cmd=0x%X lsa=0x%05X ea=0x%08X size=%u\n",
                       (uint32_t)spu->pc & SPU_LS_MASK, cmd, lsa, (uint32_t)ea, size);
@@ -422,7 +441,7 @@ static inline int mfc_do_transfer_real(spu_context* spu, uint32_t lsa, uint64_t 
                        || (((lsa ^ (uint32_t)ea) & 15) != 0)
                        || (mfc_is_put(cmd) && (uint32_t)ea < 0x10000u);
           if (malformed) {
-              static int _n = 0;
+              static unsigned _n = 0;
               if (_n++ < 8)
                   fprintf(stderr, "[mfc] REJECTED malformed transfer: img=%d pc=0x%05X"
                                   " cmd=0x%X lsa=0x%05X ea=0x%08X size=%u\n",
@@ -435,7 +454,7 @@ static inline int mfc_do_transfer_real(spu_context* spu, uint32_t lsa, uint64_t 
      * dma.h asserts on -- size 0 or > 16 KB, size not a multiple of 16 for
      * transfers of 16+ bytes, or LSA/EA not sharing 16-byte alignment. */
     { static int s_dc = -1; if (s_dc < 0) s_dc = getenv("SPU_DMACHK") ? 1 : 0;
-      if (s_dc) { static int _n = 0;
+      if (s_dc) { static unsigned _n = 0;
           int bad = (size == 0) || (size > 0x4000)
                  || (size >= 16 && (size & 15))
                  || (((lsa ^ (uint32_t)ea) & 15) != 0);
@@ -552,7 +571,7 @@ static inline int mfc_do_transfer_real(spu_context* spu, uint32_t lsa, uint64_t 
       if (s_pr && (cmd & 0x20) && !(cmd & 0x40) &&
           (((uint32_t)ea >= 0x01000000u && (uint32_t)ea < 0x01800000u) ||
            ((uint32_t)ea >= 0x00927D00u && (uint32_t)ea < 0x00928000u))) {
-          static int _n = 0;
+          static unsigned _n = 0;
           if (_n++ < 48)
               fprintf(stderr, "[ring-PUT] img=%d pc=0x%05X ea=0x%08X size=%u lsa=0x%05X\n",
                       spu->image_id, (uint32_t)spu->pc & SPU_LS_MASK,
@@ -575,7 +594,7 @@ static inline int mfc_do_transfer_real(spu_context* spu, uint32_t lsa, uint64_t 
      * so a garbage EA (e.g. from an incomplete SPURS context) is a failed DMA
      * rather than a host segfault. */
     if (!mfc_ea_range_committed(ea, size)) {
-        static int s_warned = 0;
+        static unsigned s_warned = 0;
         if (s_warned++ < 32)
             fprintf(stderr, "[spu-dma] SKIP %s img=%d pc=0x%05X lsa=0x%05X ea=0x%08X "
                     "size=%u%s (EA not committed -- bad/garbage DMA target)\n",
@@ -699,7 +718,7 @@ static inline int mfc_do_transfer_real(spu_context* spu, uint32_t lsa, uint64_t 
         if (s_di < 0) s_di = getenv("SPU_DSP_IMAGE_EA") ? 1 : 0;
         extern uint32_t g_spu_image_src_ea, g_spu_image_ls_start, g_spu_image_span;
         if (s_di && g_spu_image_src_ea) {
-            static int _n = 0;
+            static unsigned _n = 0;
             if (_n++ < 8)
                 fprintf(stderr, "[dsp-image] img%d GET ea=0 size=%u dest=0x%05X -> 0x%08X "
                         "(last imported SPU image: ls_start=0x%X span=%u) descriptor@0x%08X\n",
@@ -739,12 +758,12 @@ static inline int mfc_do_transfer_real(spu_context* spu, uint32_t lsa, uint64_t 
                * plugin EA = source - 0x100 (ELF header offset). */
               if (spu->image_id == 6 && size > 256 &&
                   lsa >= 0x20000 && lsa < 0x3A000 && (uint32_t)ea >= 0x800000) {
-                  static int _n=0; if(_n++<40)
+                  static unsigned _n=0; if(_n++<40)
                       fprintf(stderr, "[ovl-load] plugin~0x%08X -> LS 0x%05X size=%u pc=0x%05X%s",
                               (uint32_t)ea - 0x100, lsa, size, (uint32_t)spu->pc, "\n");
               }
               if (size == 32 && (uint32_t)ea >= 0x94F000 && (uint32_t)ea < 0x950000) {
-                  static int _n=0; if(_n++<12) {
+                  static unsigned _n=0; if(_n++<12) {
                       const uint8_t* d = ea_ptr;
                       fprintf(stderr, "[ovl-desc] ea=0x%08X:", (uint32_t)ea);
                       for (int i=0;i<32;i+=4) fprintf(stderr," %02X%02X%02X%02X",d[i],d[i+1],d[i+2],d[i+3]);
@@ -800,7 +819,7 @@ static inline int mfc_do_transfer_real(spu_context* spu, uint32_t lsa, uint64_t 
             const char* h = getenv("SPU_SMC_HI"); hi = h ? (uint32_t)strtoul(h,0,0) : 0x3700; }
           if (s >= 0 && (uint32_t)spu->image_id == img &&
               lsa < hi && lsa + size > lo) {
-              static int _n = 0;
+              static unsigned _n = 0;
               if (_n++ < 32)
                   fprintf(stderr, "[spu-SMC] img=%d DMA-GET into CODE @0x%05X size=%u ea=0x%08X pc=0x%05X\n",
                           spu->image_id, lsa, size, (uint32_t)ea, (uint32_t)spu->pc & SPU_LS_MASK);
@@ -914,7 +933,7 @@ static inline int mfc_do_transfer_real(spu_context* spu, uint32_t lsa, uint64_t 
         { extern uint32_t g_barrier_sync_watch;
           uint32_t b = g_barrier_sync_watch;
           if (b && (uint32_t)ea < b + 0xC0 && (uint32_t)ea + size > b + 0x40) {
-              static int _n = 0;
+              static unsigned _n = 0;
               if (_n++ < 64) {
                   /* spuNum lives in the kernel context at LS 0x1C8 (BE u32). */
                   uint32_t sn = ((uint32_t)spu->ls[0x1C8]<<24)|((uint32_t)spu->ls[0x1C9]<<16)|
@@ -944,7 +963,7 @@ static inline int mfc_do_transfer_real(spu_context* spu, uint32_t lsa, uint64_t 
               if (w == 0x08C708C7u) { haspoison = 1; break; } /* 0xC708C708 BE in LS bytes */
           }
           if (hitregion || haspoison) {
-              static int _n = 0;
+              static unsigned _n = 0;
               if (_n++ < 12)
                   fprintf(stderr, "[POISON-DMA] img%u PUT ea=0x%08X size=0x%X lsa=0x%X hitregion=%d haspoison=%d\n",
                           spu->image_id, e, size, lsa, hitregion, haspoison);
@@ -962,12 +981,7 @@ static __attribute__((noinline)) int mfc_do_transfer_real_ool(spu_context* spu, 
 {
     return mfc_do_transfer_real(spu, lsa, ea, size, cmd);
 }
-#ifdef __cplusplus
-extern "C"
-#else
-extern
-#endif
-void (*volatile g_occl_rdiag_fn)(uint32_t, uint32_t, int, uint32_t, uint32_t);   /* cellGcmSys.c: OCCL_RDIAG */
+#include "occl_rdiag.h"   /* g_occl_rdiag_fn, cellGcmSys.c: OCCL_RDIAG */
 static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                                    uint32_t size, uint32_t cmd)
 {
@@ -1112,7 +1126,7 @@ static inline int mfc_list_stall_ack(struct mfc_engine* mfc, spu_context* spu,
 {
     uint32_t t = tag & 0x1F;
     if (!(spu->list_stall_mask & (1u << t))) {
-        static int _n = 0;
+        static unsigned _n = 0;
         if (_n++ < 8)
             fprintf(stderr, "[mfc-list] StallAck tag=%u but no parked list "
                     "(parked mask=0x%X)\n", t, spu->list_stall_mask);
@@ -1130,7 +1144,8 @@ static inline int mfc_list_stall_ack(struct mfc_engine* mfc, spu_context* spu,
     { /* First 16 dumps per header call site, shared safely by its workers.
        * Saturate instead of wrapping the counter back into logging. */
       static volatile LONG _n = 0;
-      LONG _seen = InterlockedCompareExchange(&_n, 0, 0);
+      /* v00.98: a plain read (it was a locked one on one line shared by all six SPU threads, at every list resume). */
+      LONG _seen = _n;
       int _emit = 0;
       while (_seen < 16) {
           LONG _previous = InterlockedCompareExchange(&_n, _seen + 1, _seen);
@@ -1620,7 +1635,7 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
         }
         if ((dt && (spu->image_id==22 || spu->image_id==23)) ||
             only==-3 || (only >= 0 && spu->image_id == only)) {
-            static int _n=0; if (_n++ < 160)
+            static unsigned _n=0; if (_n++ < 160)
                 fprintf(stderr, "[DMA] img%d cmd=0x%02X lsa=0x%05X ea=0x%09llX size=0x%X tag=%u\n",
                         spu->image_id, cmd, lsa, (unsigned long long)ea, size, tag);
             /* Show what a GET actually delivered. A job that reads its parameter
@@ -1818,7 +1833,7 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
          * summary in spurs_policy.c diffs this across a PM run to catch the
          * dispatch that CLAIMS a ticket but never stages its job. */
         { extern SPU_THREAD_LOCAL volatile unsigned g_wws_batch_gets; g_wws_batch_gets++; }
-        static int _n = 0;
+        static unsigned _n = 0;
         if (_n++ < 8) {
             const uint8_t* p = spu->ls + 0xC00;
             fprintf(stderr, "[wws-batch] GET 0xC00 ea=0x%09llX size=0x%X:",

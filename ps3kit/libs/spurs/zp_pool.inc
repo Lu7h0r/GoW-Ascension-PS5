@@ -24,6 +24,7 @@ typedef struct {
     volatile LONG in_wait;   /* the leader inside its event wait (kick -> SetEvent) */
     int idle;                /* under si->lock */
     struct SpursInst* si; u32 idx;
+    unsigned long long wake_us;   /* when it was woken, 0: seen (v0100, the [zph] line) */
 } ZpThr;
 typedef struct {
     int on;
@@ -33,6 +34,8 @@ typedef struct {
      * that is filled and not claimed; claimed[lane] = the thread running it, -1 none (under si->lock). */
     int mux; u32 nthr, rr;
     int claimed[CELL_SPURS_MAX_SPU];
+    volatile unsigned fin[CELL_SPURS_MAX_SPU];          /* v0100, ZP_PROXY: 1 + polls: the lane's run is over, not retired yet */
+    unsigned long long fill_us[CELL_SPURS_MAX_SPU];     /* v0100: when the lane was filled */
     ZpThr t[CELL_SPURS_MAX_SPU];
 } ZpInst;
 static ZpInst s_zp[MAX_SPURS_INST];
@@ -56,6 +59,63 @@ static volatile LONG g_zp_active = 99;
 static unsigned s_zp_spin_b = 30;
 static volatile int g_zp_side;            /* 1 = side B now */
 static volatile LONG g_zp_side_gen;       /* bumped at every side change: threads re-apply their priority */
+/* v0100. At the end of a render-graph list every pool thread comes for si->lock at once; whoever finds it taken sleeps in
+ * the kernel, and with FIFO threads of one priority another thread may have its processor for ~1 ms before it runs again:
+ * its SPU stands empty meanwhile (half of the fights' frames had one or two such SPUs for 1.2-1.6 ms of RenJob10).
+ *   ZP_LOCK_SPIN_US=<n> (20)  try that long before sleeping on it; 0: sleep at once, as before
+ *   ZP_PROXY=1                a thread that waits for the lock has its finished run retired, and its lane filled again, by
+ *                             the pass of the thread that has the lock; 0: only by itself, as before
+ * Live: the lab's "sw zplock", "sw zpproxy". */
+volatile int g_zp_lock_spin = 20, g_zp_proxy = 1, g_zp_cpu;
+static volatile long long s_zl_kn, s_zl_kus, s_zl_k50, s_zl_kmax,   /* the lock's waits */
+                          s_zl_n, s_zl_us, s_zl_rn, s_zl_rus,       /* lanes started > 100 us after their fill (r: wids 9-12) */
+                          s_zl_wn, s_zl_wus, s_zl_wmax, s_zl_px;    /* threads > 100 us from their wake to running; retired by proxy */
+static __attribute__((noinline)) void zp_lock_slow(struct SpursInst* si)
+{
+    const unsigned long long t0 = ps3_qpc_us(), sp = (unsigned long long)g_zp_lock_spin;
+    int got = 0;
+    do {
+        for (int i = 0; i < 8; i++) YieldProcessor();
+        got = TryAcquireSRWLockExclusive(&si->lock);
+    } while (!got && ps3_qpc_us() - t0 < sp);
+    if (!got) AcquireSRWLockExclusive(&si->lock);
+    const long long d = (long long)(ps3_qpc_us() - t0);   /* the lock is held: plain counters would do, the readers swap */
+    __atomic_add_fetch(&s_zl_kn, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&s_zl_kus, d, __ATOMIC_RELAXED);
+    if (d > 50) __atomic_add_fetch(&s_zl_k50, 1, __ATOMIC_RELAXED);
+    if (d > s_zl_kmax) s_zl_kmax = d;
+}
+static void zp_lock(struct SpursInst* si)
+{
+    if (g_zp_lock_spin <= 0) { AcquireSRWLockExclusive(&si->lock); return; }
+    if (!TryAcquireSRWLockExclusive(&si->lock)) zp_lock_slow(si);
+}
+/* si->lock held, a thread takes the lane: was it late? */
+static void zp_note_start(ZpInst* z, const struct SpursPmSlot* slot)
+{
+    const unsigned long long f = z->fill_us[slot->spu_num], now = ps3_qpc_us();
+    if (!f || now - f <= 100 || now - f > 10000000ull) return;
+    __atomic_add_fetch(&s_zl_n, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&s_zl_us, (long long)(now - f), __ATOMIC_RELAXED);
+    if (slot->wid >= 9 && slot->wid <= 12) {
+        __atomic_add_fetch(&s_zl_rn, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&s_zl_rus, (long long)(now - f), __ATOMIC_RELAXED);
+    }
+}
+/* si->lock held, back from an idle wait: how long after the wake? */
+static void zp_note_wake(ZpThr* T)
+{
+    const unsigned long long w = T->wake_us;
+    if (!w) return;
+    T->wake_us = 0;
+    const long long d = (long long)(ps3_qpc_us() - w);
+    if (d <= 100) return;
+    __atomic_add_fetch(&s_zl_wn, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&s_zl_wus, d, __ATOMIC_RELAXED);
+    if (d > s_zl_wmax) s_zl_wmax = d;
+}
+static void zh_stats_print(void);   /* zp_helper.inc */
+static void zh_create(struct SpursInst* si, ZpInst* z);
 static unsigned long long zp_ms_since_creation(void)
 {
     FILETIME cr, ex, ke, us, now;
@@ -100,6 +160,10 @@ static int zp_enabled(void)
         s = getenv("ZP_PRIO_FROM"); if (s && *s) s_zp_prio_from = atoi(s);
         s = getenv("ZP_MUX"); s_zp_mux_force = s && *s == '1';
         s = getenv("ZP_ACTIVE"); if (s && atoi(s) > 0) g_zp_active = atoi(s);
+        s = getenv("ZP_LOCK_SPIN_US"); if (s && *s) g_zp_lock_spin = atoi(s);
+        s = getenv("ZP_PROXY"); if (s && *s) g_zp_proxy = atoi(s);
+        s = getenv("ZP_HELPER"); if (s && *s) g_zp_helper = atoi(s);
+        s = getenv("ZP_CPU"); if (s && *s) g_zp_cpu = atoi(s);
     }
     return s_e;
 }
@@ -128,6 +192,7 @@ static int zp_fill_wake(struct SpursInst* si, struct SpursPmSlot* slot)
 {
     ZpInst* z = zp_of(si);
     if (!z->on) return 0;
+    const unsigned long long fill = z->fill_us[slot->spu_num] = ps3_qpc_us();
     if (z->mux) {
         /* any idle thread may run it; the passing pool thread takes the first fill of its own pass */
         if (t_zp_take_one) {
@@ -142,6 +207,7 @@ static int zp_fill_wake(struct SpursInst* si, struct SpursPmSlot* slot)
             ZpThr* T = &z->t[j];
             if (!T->idle || z->leader == (LONG)j) continue;
             T->idle = 0;   /* taken: not chosen twice */
+            T->wake_us = fill;
             _InterlockedIncrement(&T->word);
             __atomic_add_fetch(&s_zs_fill_wake, 1, __ATOMIC_RELAXED);
             WakeByAddressSingle((PVOID)&T->word);
@@ -199,14 +265,23 @@ static void zp_stats_maybe_print(unsigned long long now)
            __atomic_exchange_n(&s_zs_sleep_n, 0, __ATOMIC_RELAXED), __atomic_exchange_n(&s_zs_spin_hit, 0, __ATOMIC_RELAXED),
            __atomic_exchange_n(&s_zs_promote, 0, __ATOMIC_RELAXED), __atomic_exchange_n(&s_zs_ntimeout, 0, __ATOMIC_RELAXED),
            s_zs_lost);
+    zh_stats_print();
     fflush(stdout);
 }
 
 /* The kernel's pass (spurs_kernel_thread's admission loop), si->lock held. Returns the lanes filled. */
 static int zp_pass(struct SpursInst* si, int why)
 {
+    ZpInst* z = zp_of(si);
     if (si->stopping) return 0;
     const u32 ea = si->ea;
+    for (u32 sn = 0; sn < si->nspus; sn++) {   /* ZP_PROXY: runs that are over, their threads still behind this lock */
+        const unsigned f = __atomic_load_n(&z->fin[sn], __ATOMIC_ACQUIRE);
+        if (!f) continue;
+        z->fin[sn] = 0; z->claimed[sn] = -1;
+        spurs_slot_retire(si, &si->slots[sn], f - 1u);
+        s_zl_px++;
+    }
     AcquireSRWLockExclusive(&s_workload_registry_lock);
     si->pass_no++;
     const unsigned idle_base = spurs_idle_base_us();
@@ -255,6 +330,7 @@ static void zp_resign(struct SpursInst* si, ZpInst* z, u32 me)
         if (!z->t[j].idle || (!z->mux && si->slots[j].busy)) continue;
         __atomic_store_n(&z->leader, (LONG)j, __ATOMIC_SEQ_CST);
         if (z->mux) z->t[j].idle = 0;   /* as a fill wake: not chosen twice */
+        z->t[j].wake_us = ps3_qpc_us();
         _InterlockedIncrement(&z->t[j].word);
         WakeByAddressSingle((PVOID)&z->t[j].word);
         __atomic_add_fetch(&s_zs_promote, 1, __ATOMIC_RELAXED);
@@ -276,6 +352,36 @@ static int zp_pick(struct SpursInst* si, ZpInst* z, u32 me)
     }
     return -1;
 }
+
+/* ZP_CPU=1 or the lab's "sw zpcpu 1" (a diagnostic, off: two system calls a run): what each workload's runs had of their
+ * processor, and why not all: switches the run asked for (it slept) and forced ones (another thread took the processor). */
+#ifndef _WIN32
+#include <sys/resource.h>
+#ifndef RUSAGE_THREAD
+#define RUSAGE_THREAD 1   /* FreeBSD, Linux */
+#endif
+typedef struct rusage ZcMark;
+static volatile long long s_zc_wall[32], s_zc_cpu[32], s_zc_vol[32], s_zc_inv[32], s_zc_n[32];
+static int zc_begin(ZcMark* r) { return getrusage(RUSAGE_THREAD, r) == 0; }
+static void zc_end(const ZcMark* a, u32 wid, unsigned long long t0)
+{
+    ZcMark b;
+    if (getrusage(RUSAGE_THREAD, &b) != 0) return;
+    #define ZC_US(r) ((long long)((r).ru_utime.tv_sec + (r).ru_stime.tv_sec) * 1000000ll + (r).ru_utime.tv_usec + (r).ru_stime.tv_usec)
+    wid &= 31;
+    __atomic_add_fetch(&s_zc_wall[wid], (long long)(ps3_qpc_us() - t0), __ATOMIC_RELAXED);
+    __atomic_add_fetch(&s_zc_cpu[wid], ZC_US(b) - ZC_US(*a), __ATOMIC_RELAXED);
+    #undef ZC_US
+    __atomic_add_fetch(&s_zc_vol[wid], b.ru_nvcsw - a->ru_nvcsw, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&s_zc_inv[wid], b.ru_nivcsw - a->ru_nivcsw, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&s_zc_n[wid], 1, __ATOMIC_RELAXED);
+}
+#else
+static volatile long long s_zc_wall[32], s_zc_cpu[32], s_zc_vol[32], s_zc_inv[32], s_zc_n[32];
+typedef int ZcMark;
+static int zc_begin(ZcMark* r) { (void)r; return 0; }
+static void zc_end(const ZcMark* a, u32 wid, unsigned long long t0) { (void)a; (void)wid; (void)t0; }
+#endif
 
 /* spurs_pm_worker's run, unchanged (2026-11-20 main 95F11D02, lines 2721-2814): returns its poll count. */
 static unsigned zp_run_body(struct SpursPmSlot* slot)
@@ -330,13 +436,18 @@ static DWORD WINAPI zp_worker(LPVOID p)
         if (lane >= 0) {
             struct SpursPmSlot* slot = &si->slots[lane];
             z->claimed[lane] = (int)me;
+            zp_note_start(z, slot);
             zp_resign(si, z, me);
             ReleaseSRWLockExclusive(&si->lock);
             const unsigned polls = zp_run_body(slot);
             __atomic_add_fetch(&s_zs_runs, 1, __ATOMIC_RELAXED);
-            AcquireSRWLockExclusive(&si->lock);
-            z->claimed[lane] = -1;
-            spurs_slot_retire(si, slot, polls);
+            if (g_zp_proxy) __atomic_store_n(&z->fin[lane], polls + 1u, __ATOMIC_RELEASE);   /* v0100 */
+            zp_lock(si);
+            if (z->claimed[lane] == (int)me) {   /* else a pass has retired it for this thread */
+                z->fin[lane] = 0;
+                z->claimed[lane] = -1;
+                spurs_slot_retire(si, slot, polls);
+            }
             t_zp_take_one = z->mux;
             zp_pass(si, ZPW_END);
             t_zp_take_one = 0;
@@ -377,8 +488,9 @@ static DWORD WINAPI zp_worker(LPVOID p)
                 }
                 __atomic_store_n(&T->in_wait, 0, __ATOMIC_SEQ_CST);
             }
-            AcquireSRWLockExclusive(&si->lock);
+            zp_lock(si);
             T->idle = 0;
+            zp_note_wake(T);
             if (z->leader == (LONG)me && zp_pick(si, z, me) < 0) {
                 t_zp_take_one = z->mux;
                 zp_pass(si, why);
@@ -406,8 +518,9 @@ static DWORD WINAPI zp_worker(LPVOID p)
                 ReleaseSRWLockExclusive(&si->lock);
             }
         }
-        AcquireSRWLockExclusive(&si->lock);
+        zp_lock(si);
         T->idle = 0;
+        zp_note_wake(T);
     }
     zp_resign(si, z, me);
     ReleaseSRWLockExclusive(&si->lock);
@@ -487,6 +600,7 @@ static s32 zp_start(struct SpursInst* si)
         SetThreadDescription(h, L"job pool");
     }
     si->coordinator = NULL;
+    zh_create(si, z);   /* v0100 */
     if (s_zp_ab) { HANDLE h = CreateThread(NULL, 64u << 10, zp_ab_thread, NULL, 0, NULL); if (h) CloseHandle(h); }
     if (s_zp_prio != 99 || s_zp_ab)
         fprintf(stderr, "[zp] tuning: prio %d%s; AB %s (side B: spin %u us, prio %d)\n", s_zp_prio, s_zp_prio == 99 ? " (as placed)" : "",
@@ -496,3 +610,5 @@ static s32 zp_start(struct SpursInst* si)
             s_zp_spin_us, s_zp_safety_us, z->timer ? "" : " (no high-resolution timer: 1 ms waits)");
     return CELL_OK;
 }
+
+#include "zp_helper.inc"   /* v0100: the SPU helper */

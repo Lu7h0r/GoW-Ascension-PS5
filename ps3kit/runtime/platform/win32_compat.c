@@ -753,12 +753,14 @@ static ps3_obj* thread_self(void)
     return t;
 }
 
+void ps5_emutls_thread_end(void) __attribute__((weak));   /* ps5/kit/ps5_emutls.c */
 void ExitThread(DWORD code)
 {
     ps3_obj* t = t_current_thread;
     t_current_thread = NULL;
     adopt_forget_self();
     if (t) thread_finish(t, code);
+    if (ps5_emutls_thread_end) ps5_emutls_thread_end();   /* v01.00: its start routine does not return to do it */
     pthread_exit(NULL);
 }
 void _endthreadex(unsigned code) { ExitThread((DWORD)code); }
@@ -2642,63 +2644,10 @@ DWORD GetFileAttributesW(const wchar_t* path)
 }
 
 /* ---------------------------------------------------------------------------
- * GDI: no fonts yet (see the header)
+ * GDI: text into DIB sections with stb_truetype and built-in faces (the in-game menu, its trophy popup, the credit)
  * -----------------------------------------------------------------------*/
-HDC CreateCompatibleDC(HDC dc) { (void)dc; return NULL; }
-BOOL DeleteDC(HDC dc) { (void)dc; return TRUE; }
-HFONT CreateFontW(int height, int width, int escapement, int orientation, int weight, DWORD italic,
-                  DWORD underline, DWORD strikeout, DWORD charset, DWORD out_precision, DWORD clip_precision,
-                  DWORD quality, DWORD pitch_and_family, const wchar_t* face)
-{
-    (void)height; (void)width; (void)escapement; (void)orientation; (void)weight; (void)italic; (void)underline;
-    (void)strikeout; (void)charset; (void)out_precision; (void)clip_precision; (void)quality;
-    (void)pitch_and_family; (void)face;
-    return NULL;
-}
-HGDIOBJ SelectObject(HDC dc, HGDIOBJ object) { (void)dc; (void)object; return NULL; }
-BOOL DeleteObject(HGDIOBJ object) { (void)object; return TRUE; }
-BOOL GetTextExtentPoint32W(HDC dc, const wchar_t* text, int count, SIZE* size)
-{
-    (void)dc; (void)text; (void)count;
-    if (size) size->cx = size->cy = 0;
-    return FALSE;
-}
-HBITMAP CreateDIBSection(HDC dc, const BITMAPINFO* info, UINT usage, void** bits, HANDLE section, DWORD offset)
-{
-    (void)dc; (void)info; (void)usage; (void)section; (void)offset;
-    if (bits) *bits = NULL;
-    return NULL;
-}
-int SetBkMode(HDC dc, int mode) { (void)dc; (void)mode; return 0; }
-COLORREF SetTextColor(HDC dc, COLORREF color) { (void)dc; (void)color; return 0; }
-BOOL TextOutW(HDC dc, int x, int y, const wchar_t* text, int count)
-{
-    (void)dc; (void)x; (void)y; (void)text; (void)count;
-    return FALSE;
-}
-BOOL GdiFlush(void) { return TRUE; }
-BOOL GetTextMetricsW(HDC dc, TEXTMETRICW* metrics)
-{
-    (void)dc;
-    if (metrics) memset(metrics, 0, sizeof *metrics);
-    return FALSE;
-}
-int GetTextFaceW(HDC dc, int count, wchar_t* face)
-{
-    (void)dc;
-    if (face && count > 0) face[0] = 0;
-    return 0;
-}
-DWORD GetGlyphIndicesW(HDC dc, const wchar_t* text, int count, WORD* indices, DWORD flags)
-{
-    (void)dc; (void)text; (void)count; (void)indices; (void)flags;
-    return GDI_ERROR;
-}
-int AddFontResourceExW(const wchar_t* name, DWORD flags, void* reserved)
-{
-    (void)name; (void)flags; (void)reserved;
-    return 0;
-}
+#include <strings.h>   /* strcasecmp */
+#include "win32_gdi_posix.inc"
 
 #else  /* _WIN32 */
 /* Nothing to build: the header is a passthrough to <windows.h> there. */

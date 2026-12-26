@@ -8,6 +8,7 @@
 
 #include "cellFontFT.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_read/vm_write: guest EA -> host */
+#include "../../runtime/spu/tex_swatch.h"   /* tex_swatch_wrote: a write through a host pointer (LD_TEX_SWATCH) */
 #include <stdio.h>
 #include <string.h>
 
@@ -253,6 +254,7 @@ s32 cellFontFTRenderGlyph(const CellFontFT* font, u32 charCode,
     u32 buf_ea = vm_read32(img_ea + FTIMG_O_BUFFER);
     if (buf_ea) {
         memset(vm_base + buf_ea, 0, (size_t)(w * hh));
+        tex_swatch_wrote(buf_ea, (uint64_t)(w * hh));
     }
 
     return CELL_OK;

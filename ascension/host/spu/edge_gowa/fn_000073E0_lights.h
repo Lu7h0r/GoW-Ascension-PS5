@@ -1,5 +1,5 @@
 /* Native versions of two loops of module 218's 0x73E0 (the EDGE job's vertex lighting), ours (v00.23): 9.7% of all
- * samples at the user's save in v00.21, after otavix010's natives took the rest of the job's hot loops (theirs do not
+ * samples at the test save in v00.21, after otavix010's natives took the rest of the job's hot loops (theirs do not
  * cover these two: their port keeps them lifted, with locals).
  *
  * 0x7BB4, once per light, for the eight vertices the outer loop (0x79B0) has in two SoA sets of four (set 0: x r66,
@@ -26,12 +26,11 @@
  * selector byte (bit 7). Needs AVX2 + FMA (the PS5); elsewhere always 0. */
 #ifndef GOWA_FN_000073E0_LIGHTS_H
 #define GOWA_FN_000073E0_LIGHTS_H
-#include "../gowa_avx2_emu.h"   /* PS4 v00.22: GOWA_AVX2/GOWA_FMA, the AVX2/FMA intrinsics on the Jaguar */
 #include <string.h>
 #include <immintrin.h>
 #include "edge_lut.h"   /* v00.30: table lookups without gathers */
 
-#if defined(GOWA_AVX2) && defined(GOWA_FMA) && defined(SPU_XFLOAT_APPROX) && defined(SPU_ASSUME_SPU_FP) && SPU_H2
+#if defined(__AVX2__) && defined(__FMA__) && defined(SPU_XFLOAT_APPROX) && defined(SPU_ASSUME_SPU_FP) && SPU_H2
 
 /* ---- one SPU register pair per ymm ---- */
 static inline __m128i g7_ld(const u128* r) { __m128i v; memcpy(&v, r, 16); return v; }

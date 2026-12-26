@@ -58,7 +58,7 @@ static int sync_trace(void){ static int v=-1; if(v<0){const char*e=getenv("SYNC_
  * before the op, so a PPU re-initialise under an SPU waiter is visible. */
 static uint32_t sync_watch(void){ static int64_t v=-2; if(v==-2){const char*e=getenv("SYNC_WATCH"); v=e?(int64_t)strtoul(e,0,16):-1;} return v<0?0u:(uint32_t)v; }
 #define SYNC_WATCH_LOG(op, ea, m) do { if ((ea) && (ea) == sync_watch()) { \
-        static int _c; if (_c++ < 400) fprintf(stderr, "[SYNCW] %s ea=0x%08X word=%08X tid=%lu\n", op, (ea), \
+        static unsigned _c; if (_c++ < 400) fprintf(stderr, "[SYNCW] %s ea=0x%08X word=%08X tid=%lu\n", op, (ea), \
             sync_bswap32(atomic_load(&(m)->lock)), SYNC_TID()); } } while (0)
 
 /* The mutex word is shared with SPU code that takes it with GETLLAR/PUTLLC.
@@ -70,14 +70,16 @@ static uint32_t sync_watch(void){ static int64_t v=-2; if(v==-2){const char*e=ge
  * under the lock, then tell any reserving SPU its line moved. */
 extern void spu_lockline_lock(void);
 extern void spu_lockline_unlock(void);
+extern void spu_lockline_lock_only(uint32_t ea, uint32_t n);     /* SPU_LL_ONELINE (spu_coherency.c) */
+extern void spu_lockline_unlock_only(uint32_t ea, uint32_t n);
 extern int  spu_coh_is_reserved(uint32_t ea);
 extern void spu_coh_notify_write(uint32_t ea);
 static int sync_cas(CellSyncMutex* m, uint32_t ea, uint32_t* expected, uint32_t desired)
 {
-    spu_lockline_lock();
+    spu_lockline_lock_only(ea, 4);
     int ok = atomic_compare_exchange_strong(&m->lock, expected, desired);
     if (ok && spu_coh_is_reserved(ea)) spu_coh_notify_write(ea);
-    spu_lockline_unlock();
+    spu_lockline_unlock_only(ea, 4);
     return ok;
 }
 
@@ -89,10 +91,10 @@ s32 cellSyncMutexInitialize(CellSyncMutex* mutex)
         return CELL_SYNC_ERROR_NULL_POINTER;
 
     SYNC_WATCH_LOG("INIT", _ea, mutex);
-    spu_lockline_lock();
+    spu_lockline_lock_only(_ea, 4);
     atomic_store(&mutex->lock, 0);   /* m_freed = m_order = 0 -> free */
     if (spu_coh_is_reserved(_ea)) spu_coh_notify_write(_ea);
-    spu_lockline_unlock();
+    spu_lockline_unlock_only(_ea, 4);
     return CELL_OK;
 }
 

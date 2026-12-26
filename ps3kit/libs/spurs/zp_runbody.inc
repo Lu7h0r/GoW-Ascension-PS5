@@ -6,6 +6,7 @@
         static long s_wtl = -1;
         if (s_wtl < 0) { const char* e = getenv("SPURS_WID_TIMELOG"); s_wtl = e ? atol(e) : 0; }
         const unsigned long long wt0 = ps3_qpc_us();
+        ZcMark zcr; const int zc = __builtin_expect(g_zp_cpu != 0, 0) && zc_begin(&zcr);   /* v0100: ZP_CPU */
         FILETIME wc, we, wk0, wu0, wk1, wu1;
         if (s_wtl) GetThreadTimes(GetCurrentThread(), &wc, &we, &wk0, &wu0);
         { extern void cellGcm_park_run_begin(void); cellGcm_park_run_begin(); }   /* GCM_PARK_HOLD_US */
@@ -46,7 +47,9 @@
           __atomic_add_fetch(&g_spurs_wid_cycles[slot->wid & 31u], (long long)(nx_cy1 - nx_cy0), __ATOMIC_RELAXED); }
         { extern void cellGcm_park_kick_flush(void); cellGcm_park_kick_flush(); }   /* GCM_PARK_KICK=2, GCM_PARK_HOLD_US */
         const unsigned long long wt1 = ps3_qpc_us();
+        if (__builtin_expect(zc, 0)) zc_end(&zcr, slot->wid, wt0);
         __atomic_add_fetch(&g_perf_spu_busy_us, (long long)(wt1 - wt0), __ATOMIC_RELAXED);
+        { extern volatile long long g_perf_spu_lo_busy_us; if (slot->spu_num < 4) __atomic_add_fetch(&g_perf_spu_lo_busy_us, (long long)(wt1 - wt0), __ATOMIC_RELAXED); }
         if (spurs_stats_on()) {
             __atomic_add_fetch(&s_st_runs, 1, __ATOMIC_RELAXED);
             __atomic_add_fetch(&s_st_run_us, (long long)(wt1 - wt0), __ATOMIC_RELAXED);
@@ -56,6 +59,7 @@
         }
         extern SPU_THREAD_LOCAL volatile unsigned g_spurs_pm_polls;
         unsigned polls = nx_inl == 1 ? nx_inl_polls : g_spurs_pm_polls;
+        if (__builtin_expect(g_ps3_tr_on, 0)) ps3_tr_span(PS3_TR_RUN, slot->trace_id ? slot->trace_id : slot->spu_num, (slot->wid & 0xFFu) | (uint32_t)(ps3_tr_ovl() & 0x7FFFFF) << 8 | (polls ? 0u : 0x80000000u), wt0, wt1);
         __atomic_add_fetch(&s_hd_runs[slot->wid & 31u], 1, __ATOMIC_RELAXED);   /* SPURS_HANG_DUMP */
         if (!polls) __atomic_add_fetch(&s_hd_idle[slot->wid & 31u], 1, __ATOMIC_RELAXED);
         if (spurs_wid_stats_on()) {   /* SPURS_WID_STATS */

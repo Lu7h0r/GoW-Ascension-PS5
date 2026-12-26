@@ -10,11 +10,15 @@
  * release of objects a record may still name (ld_obj_release, a proxy's last Release) go through the
  * same ring. Fence reads and waits, resource creation, Map, shader-visible descriptor writes (read by
  * the GPU when it runs the list, after the submission) and Present stay on the walker; Present first
- * waits until the frame's queue operations have been made (lrs_wait_queue). Command-list methods the
+ * waits until the frame's queue operations have been made (lrs_wait_queue), unless LD_SPLIT_PRESENT puts
+ * it into the ring behind them (lrs_q_present; rsx_ld_present.h). Command-list methods the
  * renderer never calls drain the ring and call the real list on the calling thread (counted).
  *   LD_SPLIT=1                  on (default off: no proxy, every wrapper is the direct call)
  *   LD_SPLIT_RING_MB=<n>        the ring (default 8)
  *   LD_SPLIT_SPIN_US=<us>       the recorder spins this long for work before it sleeps (default 40)
+ *   LD_SPLIT_LAZY_KB=<kb>       (default 0: off) the recorder does not spin; the walker wakes it only when
+ *                               that much is queued (or at a sync: queue operations, waits); else its 1 ms
+ *                               sleep ends it. A spinning recorder takes half of a busy core's shared parts
  *   LD_SPLIT_CHECK=1            each record hashed at the call and again where it reaches D3D12,
  *                               sequence numbers and the recording thread checked ([split] CHECK lines)
  *   LD_SPLIT_LOG=<file>         every call that reaches D3D12 through the proxies and the wrappers, as
@@ -85,11 +89,12 @@ enum {
 typedef struct { uint16_t op, flags; uint32_t size; uint32_t seq, hash; } lrs_hdr;   /* size: the whole record */
 enum {
     LRS_OP_WRAP = 1,                /* padding to the ring's end */
-    LRS_OP_Q_EXEC = 200, LRS_OP_Q_SIGNAL, LRS_OP_Q_WAIT,
+    LRS_OP_Q_EXEC = 200, LRS_OP_Q_SIGNAL, LRS_OP_Q_WAIT, LRS_OP_Q_PRESENT,
     LRS_OP_A_RESET = 210,
     LRS_OP_D_RTV = 220, LRS_OP_D_DSV,
     LRS_OP_RELEASE = 230,
-    LRS_OP_NOTE = 240               /* a mark in the stream (harness / log) */
+    LRS_OP_NOTE = 240,              /* a mark in the stream (harness / log) */
+    LRS_OP_MARKER = 250             /* SetMarker with its data (the PS5's FSR 3 anti-aliasing: vkd3d's external record) */
 };
 
 /* ---- the proxy list ------------------------------------------------------------------------------- */
@@ -116,7 +121,7 @@ typedef struct { volatile u64 v; char pad[56]; } lrs_line;
 static struct {
     int mode;                   /* -1 not read; 0 off; 1 on */
     volatile int active;        /* 1: proxies and wrappers record; 0: they call the real objects */
-    int check, logging, spin_us;
+    int check, logging, spin_us; u32 lazy;
     u8* ring; u32 size; u64 mask;
     DWORD walker_tid;
     HANDLE thread, c_ev, p_ev;
@@ -129,10 +134,12 @@ static struct {
     u32 seq;                    /* every record's number (LD_SPLIT_CHECK compares them; wraps) */
     u64 p_records, p_bytes, p_pubs, p_syncs, p_wakes, p_fallbacks, p_passthru, p_direct;
     u64 p_full_n, p_full_us, p_qwait_n, p_qwait_us, p_drain_n, p_drain_us, p_create_drains;
+    u64 p_qops;                 /* queue operations recorded (LD_SPLIT_PRESENT compares them with those made) */
     /* the consumer (the recorder); read by the walker for the 5 s line (aligned 64-bit, relaxed) */
     _Alignas(64) volatile u64 c_records, c_busy_us, c_batches, c_sleeps, c_timeouts, c_hiwater, c_exec, c_signal;
     volatile u64 c_bad_hash, c_bad_seq, c_foreign_push;
     u32 c_seq;
+    u64 c_present;
     _Alignas(64) char end_;
 } s_lrs = { .mode = -1 };
 static lrs_line s_lrs_wpub __attribute__((aligned(64)));    /* published write position (producer -> consumer) */
@@ -169,7 +176,8 @@ static inline void lrs_publish(void)
     s_lrs.pub = s_lrs.w;
     __atomic_store_n(&s_lrs_wpub.v, s_lrs.w, __ATOMIC_RELEASE);
     s_lrs.p_pubs++;
-    if (__atomic_load_n(&s_lrs_csleep.v, __ATOMIC_RELAXED)) lrs_wake_consumer();
+    if (__atomic_load_n(&s_lrs_csleep.v, __ATOMIC_RELAXED) &&
+        (!s_lrs.lazy || s_lrs.w - __atomic_load_n(&s_lrs_r.v, __ATOMIC_RELAXED) >= s_lrs.lazy)) lrs_wake_consumer();
 }
 static void lrs_publish_sync(void)
 {
@@ -464,11 +472,13 @@ static const char* lrs_op_name(u32 op)
     case LRS_OP_Q_EXEC: return "ExecuteCommandLists";
     case LRS_OP_Q_SIGNAL: return "Signal";
     case LRS_OP_Q_WAIT: return "Wait";
+    case LRS_OP_Q_PRESENT: return "Present";
     case LRS_OP_A_RESET: return "allocator Reset";
     case LRS_OP_D_RTV: return "CreateRenderTargetView";
     case LRS_OP_D_DSV: return "CreateDepthStencilView";
     case LRS_OP_RELEASE: return "Release";
     case LRS_OP_NOTE: return "note";
+    case LRS_OP_MARKER: return "SetMarker";
     default: return "?";
     }
 }
@@ -1329,7 +1339,7 @@ static void lrs_e_OMSetDepthBounds(ID3D12GraphicsCommandList1* L, FLOAT lo, FLOA
 }
 
 /* ---- queue, allocator, views, lifetime --------------------------------------------------------------- */
-static void lrs_note_queue_op(void) { s_lrs.qpos = s_lrs.w; lrs_publish_sync(); }
+static void lrs_note_queue_op(void) { s_lrs.qpos = s_lrs.w; s_lrs.p_qops++; lrs_publish_sync(); }
 #define LRS_MAX_LISTS 4200u
 /* ExecuteCommandLists: the proxies' real lists, in order. */
 static void ld_q_exec(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists)
@@ -1375,6 +1385,23 @@ static HRESULT lrs_q_fence_op(u32 op, ID3D12CommandQueue* q, ID3D12Fence* f, UIN
 }
 static HRESULT ld_q_signal(ID3D12CommandQueue* q, ID3D12Fence* f, UINT64 v) { return lrs_q_fence_op(LRS_OP_Q_SIGNAL, q, f, v); }
 static HRESULT ld_q_wait(ID3D12CommandQueue* q, ID3D12Fence* f, UINT64 v) { return lrs_q_fence_op(LRS_OP_Q_WAIT, q, f, v); }
+/* LD_SPLIT_PRESENT (rsx_ld_present.h, the only caller, with the recorder active): the frame's Present, after its
+ * submission. idx: the back buffer the frame was drawn into; serial: this Present's number; ops: the queue operations
+ * recorded before it. The recorder hands them to ld_pq_exec, which makes the call and compares them. */
+static void ld_pq_exec(IDXGISwapChain3* sc, u32 sync, u32 flags, u32 idx, u32 serial, u64 ops);
+static void lrs_q_present(IDXGISwapChain3* sc, u32 sync, u32 flags, u32 idx, u32 serial)
+{
+    const u32 size = LRS_ALIGN(LRS_HDR + 32u);
+    u8* p = lrs_reserve(size);
+    u8* d = p + LRS_HDR;
+    const u64 ops = s_lrs.p_qops;
+    memcpy(d, &sc, 8); memcpy(d + 8, &sync, 4); memcpy(d + 12, &flags, 4);
+    memcpy(d + 16, &idx, 4); memcpy(d + 20, &serial, 4); memcpy(d + 24, &ops, 8);
+    lrs_hs s = { 1469598103934665603ull ^ LRS_OP_Q_PRESENT };
+    if (s_lrs.check) lrs_hb(&s, d, 32);
+    lrs_commit(p, size, LRS_OP_Q_PRESENT, s_lrs.check ? lrs_hfin(&s) : 0u);
+    lrs_note_queue_op();
+}
 /* Reset of a command allocator: in order with the lists recorded into it (the walker resets one only after
  * the fence of its last list passed, as before). */
 static HRESULT ld_alloc_reset(ID3D12CommandAllocator* a)
@@ -1483,7 +1510,7 @@ static HRESULT STDMETHODCALLTYPE lrs_px_QueryInterface(ID3D12GraphicsCommandList
         *out = This;
         return S_OK;
     }
-    static int said;
+    static unsigned said;
     if (said++ < 4) fprintf(stderr, "[split] QueryInterface of a proxy command list for an interface it does not have%c", 10);
     *out = NULL;
     return E_NOINTERFACE;
@@ -2010,8 +2037,28 @@ static void STDMETHODCALLTYPE lrs_px_SetPredication(ID3D12GraphicsCommandList1* 
     if (s_lrs.logging) { lrs_lg_begin("SetPredication (direct)", self_->real); lrs_lg_end(); }
     self_->real->lpVtbl->SetPredication(self_->real, a, b, c);
 }
+/* SetMarker: a record with a copy of its data (v00.92: the PS5's anti-aliasing records AMD's passes there, on the
+ * recorder's thread, in order). LRS_MARKER_DRAIN=1: as before (the ring drained, then the real list here). */
+static void lrs_e_SetMarker(ID3D12GraphicsCommandList* L, UINT meta, const void* data, UINT n)
+{
+    const u32 bytes = data ? (u32)n : 0u;
+    const u32 size = LRS_ALIGN(LRS_HDR + 16u + bytes);
+    u8* p = lrs_reserve(size);
+    u8* q = p + LRS_HDR;
+    memcpy(q, &L, 8);
+    memcpy(q + 8, &meta, 4);
+    memcpy(q + 12, &bytes, 4);
+    if (bytes) memcpy(q + 16, data, bytes);
+    lrs_commit(p, size, LRS_OP_MARKER, __builtin_expect(s_lrs.check, 0) ? (meta * 2654435761u) | 1u : 0u);
+}
 static void STDMETHODCALLTYPE lrs_px_SetMarker(ID3D12GraphicsCommandList1* This, UINT a, const void* b, UINT c)
 {
+    static int drain = -1;
+    if (drain < 0) { const char* e = getenv("LRS_MARKER_DRAIN"); drain = e && e[0] == '1'; }
+    if (s_lrs.active && !drain && c <= 4096u) {
+        lrs_e_SetMarker(((lrs_list*)This)->real, a, b, c);
+        return;
+    }
     lrs_list* self_ = (lrs_list*)This;
     lrs_fallback("SetMarker");
     if (s_lrs.logging) { lrs_lg_begin("SetMarker (direct)", self_->real); lrs_lg_end(); }
@@ -2624,6 +2671,17 @@ static void lrs_exec_special(const lrs_hdr* h, const u8* q)
         if (FAILED(hr)) lrs_fail(hr, h->op == LRS_OP_Q_SIGNAL ? "Signal" : "Wait");
         s_lrs.c_signal++;
         break; }
+    case LRS_OP_Q_PRESENT: {   /* LD_SPLIT_PRESENT */
+        IDXGISwapChain3* sc; u64 ops;
+        memcpy(&sc, q, 8); memcpy(&ops, q + 24, 8);
+        if (s_lrs.check) {
+            lrs_hs s = { 1469598103934665603ull ^ LRS_OP_Q_PRESENT };
+            lrs_hb(&s, q, 32);
+            if (lrs_hfin(&s) != h->hash) lrs_bad_hash(h->op, h->seq, h->hash, lrs_hfin(&s));
+        }
+        ld_pq_exec(sc, lrs_get32(q, 8), lrs_get32(q, 12), lrs_get32(q, 16), lrs_get32(q, 20), ops);
+        s_lrs.c_present++;
+        break; }
     case LRS_OP_A_RESET: {
         ID3D12CommandAllocator* a; memcpy(&a, q, 8);
         if (s_lrs.logging) { lrs_lg_begin("AllocatorReset", a); lrs_lg_end(); }
@@ -2656,6 +2714,13 @@ static void lrs_exec_special(const lrs_hdr* h, const u8* q)
     case LRS_OP_NOTE: {
         u32 v; memcpy(&v, q, 4);
         if (s_lrs.logging) fprintf(s_lrs_log, "note %u%c", v, 10);
+        break; }
+    case LRS_OP_MARKER: {
+        ID3D12GraphicsCommandList* L; UINT meta, n;
+        memcpy(&L, q, 8); memcpy(&meta, q + 8, 4); memcpy(&n, q + 12, 4);
+        if (s_lrs.check && ((meta * 2654435761u) | 1u) != h->hash) lrs_bad_hash(h->op, h->seq, h->hash, (meta * 2654435761u) | 1u);
+        if (s_lrs.logging) { lrs_lg_begin("SetMarker", L); lrs_lg_end(); }
+        L->lpVtbl->SetMarker(L, meta, n ? (const void*)(q + 16) : NULL, n);
         break; }
     default:
         fprintf(stderr, "[split] bad record op %u at seq %u%c", (unsigned)h->op, h->seq, 10);
@@ -2709,6 +2774,12 @@ static DWORD WINAPI lrs_main(LPVOID unused)
             if (r == w) w = __atomic_load_n(&s_lrs_wpub.v, __ATOMIC_ACQUIRE);
         }
         s_lrs.c_batches++;
+#if defined(__PROSPERO__)
+        { extern int ps5_prof_tag_bind(const volatile int*, const volatile int*, const volatile int**,
+                                       const volatile int**) __attribute__((weak));   /* v00.99, the profiler's tag */
+          static const int s_o = 0, s_i = 0x0700;
+          if (ps5_prof_tag_bind) (void)ps5_prof_tag_bind(&s_o, &s_i, NULL, NULL); }
+#endif
         s_lrs.c_busy_us += ps3_qpc_us() - t0;
         /* the walker may wait for this position and have gone to sleep since the check above */
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -2742,7 +2813,9 @@ static int lrs_init(void)
     u32 size = 1u << 20;
     while (size < (mb << 20)) size <<= 1;
     const char* sp = getenv("LD_SPLIT_SPIN_US");
-    s_lrs.spin_us = sp ? atoi(sp) : 40;
+    { const char* lz = getenv("LD_SPLIT_LAZY_KB"); const int kb = lz ? atoi(lz) : 0;
+      s_lrs.lazy = kb > 0 ? (u32)(kb > 4096 ? 4096 : kb) << 10 : 0u; }
+    s_lrs.spin_us = sp ? atoi(sp) : s_lrs.lazy ? 0 : 40;
     if (s_lrs.spin_us < 0) s_lrs.spin_us = 0;
     s_lrs.ring = (u8*)_aligned_malloc(size, 64);
     s_lrs.c_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
@@ -2756,8 +2829,8 @@ static int lrs_init(void)
     SetThreadPriority(s_lrs.thread, GetThreadPriority(GetCurrentThread()));   /* the walker's */
     s_lrs.mode = 1;
     s_lrs.active = 1;
-    fprintf(stderr, "[split] LD_SPLIT=1: D3D12 recording on the \"rsx record\" thread (ring %u MB, spin %d us%s)%c",
-            size >> 20, s_lrs.spin_us, s_lrs.check ? ", LD_SPLIT_CHECK" : "", 10);
+    fprintf(stderr, "[split] LD_SPLIT=1: D3D12 recording on the \"rsx record\" thread (ring %u MB, spin %d us, lazy %u KB%s)%c",
+            size >> 20, s_lrs.spin_us, s_lrs.lazy >> 10, s_lrs.check ? ", LD_SPLIT_CHECK" : "", 10);
     return 1;
 }
 /* The list a walker records into: a proxy with LD_SPLIT (or LD_SPLIT_LOG), the list itself otherwise. The
@@ -2817,7 +2890,8 @@ volatile int g_ld_split_want = -1;
 static int s_lrs_ab_s = -1;   /* LD_SPLIT_AB=<seconds>: on and off in turns (an A/B in one session), ON first */
 static int s_lrs_on_ = 1;     /* the window now */
 static unsigned long long s_lrs_ab_t0;
-/* The walker at every Present, after lrs_wait_queue (between two frames, nothing recorded for the next): the A/B and
+/* The walker at every Present, after lrs_wait_queue (LD_SPLIT_PRESENT: the ring may still hold this frame; switching
+ * off drains it) and between two frames, nothing recorded for the next: the A/B and
  * the lab's switch. Off = the direct calls (the proxies stay, passing through: one predictable branch a call). */
 static void lrs_frame(void)
 {

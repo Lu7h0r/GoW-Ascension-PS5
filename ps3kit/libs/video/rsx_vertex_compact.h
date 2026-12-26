@@ -86,6 +86,9 @@ typedef struct rsx_vertex_fetch_plan {
     u32 inline_bytes;
     u32 inline_off[RSX_DSP_NUM_VERTEX_ATTR]; /* byte offset within a vertex */
     u32 inline_stride;                       /* decoded once, at _init      */
+    /* GOWA_EDGE_GPU_SKIP (rsx_vtx_late.h): bit per layout slot that rsx_vertex_fetch_many / _run leave
+     * unwritten (what the GPU writes over before anything reads it). Never a slot of ATTR0. 0: all of them. */
+    u32 skip;
 } rsx_vertex_fetch_plan;
 
 /* Deterministic ascending-register layout; each selected register remains a
@@ -137,6 +140,21 @@ int rsx_vertex_fetch_one(
  * instead of once per vertex. Same bytes, same failure rule. */
 int rsx_vertex_fetch_many(
     const rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs,
+    u32 count, u8* out);
+
+/* LD_VTX_RUN: _prepare and _many for the references { first_vertex + i, base_index }, i < count, without the
+ * list. Only while rsx_vertex_run_ok() says so (LD_VTX_FAST on a CPU that has it), count > 0 and no element past
+ * the 20-bit wrap (rsx_vertex_run_fits); then the same plan and the same bytes. _run returns -1 when it is not
+ * that case and nothing was written: the caller makes the list. */
+int rsx_vertex_run_ok(void);
+static inline int rsx_vertex_run_fits(u32 first_vertex, u32 base_index, u32 count)
+{
+    return count && (u64)((first_vertex + base_index) & 0x000FFFFFu) + count - 1u <= 0x000FFFFFu;
+}
+void rsx_vertex_fetch_plan_prepare_run(
+    rsx_vertex_fetch_plan* plan, u32 first_vertex, u32 base_index, u32 count);
+int rsx_vertex_fetch_run(
+    const rsx_vertex_fetch_plan* plan, u32 first_vertex, u32 base_index,
     u32 count, u8* out);
 
 /* The batch fetch's SSE4.1 loops (LD_VTX_SIMD, default on): -1 until the

@@ -203,7 +203,7 @@ s32 cellRescSetConvertAndFlip(s32 index)
     s_flip_status = 0;      /* flip complete */
     s_last_flip_time++;
 
-    { static int n = 0;
+    { static unsigned n = 0;
       if (n++ < 4)
           printf("[cellResc] SetConvertAndFlip(src=%d) -> flip, %u display buffer(s)\n",
                  index, nbuf); }

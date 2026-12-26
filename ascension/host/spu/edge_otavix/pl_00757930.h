@@ -13,6 +13,7 @@
 #ifndef GOWA_PL_00757930_H
 #define GOWA_PL_00757930_H
 #include "pl_00752710.h"
+#include "../edge_gowa/edge3_pl757.h"   /* v00.89: GOWA_PL757_VEC, the batches in registers */
 
 #if PL752_VETOR
 /* os P pares: o lixo "do par -1" (zeros) depois do fim do fluxo de vetores, as posições (w = 1,0) e o vetor de cada
@@ -21,6 +22,10 @@ static void pl757_escreve(spu_context* ctx, uint32_t inp, uint32_t po, uint32_t 
 {
     uint8_t* ls = SPU_LS_BASE(ctx);
     memset(ls + vo + 32u * P, 0, 32);   /* 1a volta: os vetores do par -1 (zeros), depois do fim do fluxo */
+#if EDGE3_PL757
+    /* v00.89 (GOWA_PL757_VEC): 64 pairs or more (a PC test: 1.23x on ~150, slower on ~20: the table check) */
+    if (P >= 64u && edge3_pl757_on() && pl757v_pares(ctx, inp, po, vo, P, tab)) return;
+#endif
     for (uint32_t p0 = 0; p0 < P; p0 += PL752_PARES) {
         uint32_t f[4 * PL752_PARES], ab[4 * PL752_PARES], c[4 * PL752_PARES], s[2 * PL752_PARES];
         for (uint32_t q = 0; q < PL752_PARES; q++)

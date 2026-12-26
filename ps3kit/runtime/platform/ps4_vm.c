@@ -21,6 +21,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -35,6 +36,7 @@ int32_t sceKernelMapDirectMemory(void** addr, size_t len, int32_t prot, int32_t 
                                  size_t align);
 int32_t sceKernelMprotect(const void* addr, size_t len, int prot);
 int32_t sceKernelMunmap(void* addr, size_t len);
+int32_t sceKernelReleaseDirectMemory(int64_t start, size_t len);
 size_t  sceKernelGetDirectMemorySize(void);
 
 #define PS4VM_SIZE      0x100000000ull           /* the guest's 4 GB */
@@ -54,6 +56,7 @@ static uint8_t         s_mapped[PS4VM_GRANULES / 8];   /* 1 bit per granule: bac
 static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t        s_committed;                     /* bytes backed so far */
 static uint32_t        s_maps;                          /* direct memory mappings made */
+static int             s_big = -1;                      /* GUEST_2M (map_big) */
 
 /* The last failure to back a range, reported once s_lock is let go: a print with the lock held could wait
  * for good on the stdio lock of a thread whose own guest-memory fault waits for s_lock (and from the fault
@@ -65,6 +68,9 @@ static inline void granule_set(uint32_t g)    { s_mapped[g >> 3] |= (uint8_t)(1u
 
 uint8_t* ps4_vm_reserve(void)
 {
+#if defined(__PROSPERO__)
+    { const char* e = getenv("GUEST_2M"); s_big = !(e && *e == '0'); }
+#endif
 #if defined(__PROSPERO__)
     /* The PS5: its platform layer's heap reserves 16 GiB at 0x20_0000_0000 before main, and a MAP_FIXED reservation
      * replaces whatever is there: PS5 v00.02 put the guest's memory over the heap's arenas and crashed in malloc while
@@ -130,11 +136,52 @@ static int zero_phys(int64_t phys, size_t len)
     return 0;
 }
 
+/* GUEST_2M (v00.95, the PS5): a 2 MiB stretch of the guest with nothing backed yet is backed whole, from one block of
+ * direct memory aligned to 2 MiB, so the kernel can map it with one large page. With 64 KiB blocks each 16 KiB page has
+ * its own entry: the guest's ~600 MiB are far beyond what the TLB holds (Zen 2: 2048 entries), and the PPU's lists and
+ * the SPU jobs' DMA miss it all the time. GUEST_2M=0: 64 KiB granules as before. A block that cannot be had (fragmented)
+ * falls back to them. */
+#define PS4VM_BIG    0x200000u
+#define PS4VM_BIG_G  (PS4VM_BIG / PS4VM_GRANULE)
+static uint32_t s_big_maps, s_big_miss;
+static int map_big(uint8_t* base, uint32_t g)   /* g: the stretch's first granule. 0 when backed */
+{
+    int64_t phys = 0;
+    if (sceKernelAllocateDirectMemory(0, (int64_t)sceKernelGetDirectMemorySize(), PS4VM_BIG, PS4VM_BIG, PS4VM_WB_ONION, &phys) != 0) {
+        s_big_miss++;
+        return -1;
+    }
+    void* at = base + (uint64_t)g * PS4VM_GRANULE;
+    const int zeroed = zero_phys(phys, PS4VM_BIG) == 0;
+    if (sceKernelMapDirectMemory(&at, PS4VM_BIG, PROT_READ | PROT_WRITE, PS4VM_MAP_FIXED, phys, PS4VM_BIG) != 0) {
+        sceKernelReleaseDirectMemory(phys, PS4VM_BIG);
+        s_big_miss++;
+        return -1;
+    }
+    if (!zeroed) memset(at, 0, PS4VM_BIG);
+    for (uint32_t k = 0; k < PS4VM_BIG_G; k++) granule_set(g + k);
+    s_committed += PS4VM_BIG;
+    s_maps++;
+    s_big_maps++;
+    return 0;
+}
+void ps4_vm_big_stats(uint32_t out[4])
+{
+    out[0] = (uint32_t)(s_big > 0); out[1] = s_big_maps; out[2] = s_big_miss; out[3] = s_maps;
+}
+
 /* Backs [g0, g1) with direct memory, in runs of at most PS4VM_RUN_MAX. */
 static int map_run(uint8_t* base, uint32_t g0, uint32_t g1)
 {
     while (g0 < g1) {
         uint32_t n = g1 - g0;
+        if (s_big > 0) {
+            const uint32_t c = g0 & ~(PS4VM_BIG_G - 1);
+            int empty = 1;
+            for (uint32_t k = 0; k < PS4VM_BIG_G / 8; k++) if (s_mapped[c / 8 + k]) empty = 0;
+            if (empty && map_big(base, c) == 0) { g0 = c + PS4VM_BIG_G; continue; }
+            if (n > c + PS4VM_BIG_G - g0) n = c + PS4VM_BIG_G - g0;
+        }
         if (n > PS4VM_RUN_MAX / PS4VM_GRANULE) n = PS4VM_RUN_MAX / PS4VM_GRANULE;
         for (;;) {
             const size_t len = (size_t)n * PS4VM_GRANULE;

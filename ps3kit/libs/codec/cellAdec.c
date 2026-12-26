@@ -96,7 +96,7 @@ static void adec_notify(CellAdecHandle handle, u32 msg_type, s32 msg_data)
 {
     if (handle >= MAX_ADEC || !s_adec[handle].in_use) return;
     const AdecSlot* a = &s_adec[handle];
-    { static int _n = 0;
+    { static unsigned _n = 0;
       if (_n++ < 4)
           printf("[cellAdec] notify h=%u msg=%u data=0x%X cb=0x%08X arg=0x%08X caller=%d\n",
                  handle, msg_type, (unsigned)msg_data, a->cbFunc, a->cbArg,

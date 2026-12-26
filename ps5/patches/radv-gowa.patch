@@ -1,0 +1,861 @@
+diff -ruN a/src/amd/vulkan/meson.build b/src/amd/vulkan/meson.build
+--- a/src/amd/vulkan/meson.build	2026-11-30 13:46:16.956239435 +0300
++++ b/src/amd/vulkan/meson.build	2026-12-01 17:37:49.179666738 +0300
+@@ -231,6 +231,7 @@
+     'winsys/ps5/radv_ps5_platform.c',
+     'winsys/ps5/radv_ps5_platform.h',
+     'winsys/ps5/radv_ps5_sync.c',
++    'winsys/ps5/radv_ps5_wait.h',
+     'winsys/ps5/radv_ps5_winsys.c',
+     'winsys/ps5/radv_ps5_winsys.h',
+     'winsys/ps5/radv_ps5_winsys_public.h',
+diff -ruN a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c	2026-11-30 13:46:16.967363294 +0300
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c	2026-12-01 17:45:16.540194000 +0300
+@@ -6,6 +6,7 @@
+ 
+ #include "radv_ps5_winsys.h"
+ 
++#include <assert.h>
+ #include <inttypes.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -13,6 +14,7 @@
+ 
+ #include "util/os_time.h"
+ #include "util/u_atomic.h"
++#include "util/u_math.h"
+ 
+ /* A buffer is one direct-memory allocation, mapped for the CPU and the GPU at
+  * the same address for as long as it lives, so it is always resident, its GPU
+@@ -88,8 +90,17 @@
+     * (dEQP-VK.api.command_buffers.submit_count_equal_zero read a stale 1).
+     * The GPU reads through the CPU's writes only once they are in memory. */
+    if ((flags & RADEON_FLAG_ZERO_VRAM) || (domain & RADEON_DOMAIN_GTT)) {
+-      memset(bo->memory.cpu, 0, size);
+-      radv_ps5_cpu_flush(bo->memory.cpu, size);
++      if (radv_ps5_tuning.zero_stream) {
++         /* The same zeroes in memory with none of their lines cached, each
++          * line written once rather than read in, written and flushed; the
++          * mapping is whole aligned pages, so the last whole line fits. */
++         assert(((uintptr_t)bo->memory.cpu & 63) == 0 && align64(size, 64) <= bo->memory.bytes);
++         radv_ps5_stream_zero(bo->memory.cpu, size);
++         __builtin_ia32_mfence();
++      } else {
++         memset(bo->memory.cpu, 0, size);
++         radv_ps5_cpu_flush(bo->memory.cpu, size);
++      }
+    }
+ 
+    p_atomic_add(&radv_ps5_allocated_bytes, bo->memory.bytes);
+diff -ruN a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c	2026-11-30 13:46:16.967379746 +0300
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c	2026-12-01 17:50:01.369717500 +0300
+@@ -369,7 +369,7 @@
+    words[6] = 0;
+    words[7] = 0;
+    uint64_t clock = 0;
+-   if (radv_ps5_submit(words, 8, NULL, 0) == 0) {
++   if (radv_ps5_submit(words, 8, false, NULL, 0) == 0) {
+       const int64_t deadline = os_time_get_nano() + INT64_C(1000000000);
+       do {
+          radv_ps5_cpu_flush((const void *)value, sizeof(*value));
+@@ -486,23 +486,35 @@
+    return words;
+ }
+ 
++/* Words into the ring: streamed (radv_ps5_tuning.submit_stream), or copied
++ * for radv_ps5_submit to flush. */
++static inline void
++radv_ps5_copy_words(uint32_t *at, const uint32_t *words, uint32_t count, bool stream)
++{
++   if (stream)
++      radv_ps5_stream_words(at, words, count);
++   else
++      memcpy(at, words, (size_t)count * sizeof(uint32_t));
++}
++
+ static uint32_t *
+-radv_ps5_copy_streams(uint32_t *at, struct ac_cmdbuf **streams, unsigned count)
++radv_ps5_copy_streams(uint32_t *at, struct ac_cmdbuf **streams, unsigned count, bool stream)
+ {
+    for (unsigned i = 0; i < count; i++) {
+       const struct radv_ps5_cs *const cs = radv_ps5_cs(streams[i]);
+       util_dynarray_foreach (&cs->chunks, struct radv_ps5_cs_chunk, chunk) {
+-         memcpy(at, chunk->words, (size_t)chunk->cdw * sizeof(uint32_t));
++         radv_ps5_copy_words(at, chunk->words, chunk->cdw, stream);
+          at += chunk->cdw;
+       }
+-      memcpy(at, cs->base.buf, (size_t)cs->base.cdw * sizeof(uint32_t));
++      radv_ps5_copy_words(at, cs->base.buf, cs->base.cdw, stream);
+       at += cs->base.cdw;
+    }
+    return at;
+ }
+ 
+ /* Where the submissions' time goes: a line on stderr every 10 s of a queue
+- * that submits (held with the submit lock). */
++ * that submits (held with the submit lock), timed in ticks (radv_ps5_ticks)
++ * and printed in milliseconds; then what the GPU waits did in those 10 s. */
+ static struct {
+    uint64_t window_start, count, words, claim_ns, copy_ns;
+ } radv_ps5_submit_window;
+@@ -510,22 +522,36 @@
+ static void
+ radv_ps5_note_submission(uint32_t words, uint64_t claim_ns, uint64_t copy_ns)
+ {
+-   const uint64_t now = os_time_get_nano();
++   const uint64_t now = radv_ps5_ticks();
++   const uint64_t hz = radv_ps5_ticks_per_second();
+    if (!radv_ps5_submit_window.window_start)
+       radv_ps5_submit_window.window_start = now;
+    radv_ps5_submit_window.count++;
+    radv_ps5_submit_window.words += words;
+    radv_ps5_submit_window.claim_ns += claim_ns;
+    radv_ps5_submit_window.copy_ns += copy_ns;
+-   if (now - radv_ps5_submit_window.window_start < 10ull * 1000 * 1000 * 1000)
++   if (now - radv_ps5_submit_window.window_start < 10 * hz)
+       return;
+    uint64_t times[3];
+    radv_ps5_submit_times(times);
++   const double ms = 1000.0 / (double)hz;
+    fprintf(stderr,
+            "radv/ps5 submissions: window count=%" PRIu64 " kwords=%" PRIu64 " claim_ms=%.1f copy_ms=%.1f flush_ms=%.1f"
+            " agc_ms=%.1f suspend_ms=%.1f\n",
+-           radv_ps5_submit_window.count, radv_ps5_submit_window.words / 1024, radv_ps5_submit_window.claim_ns / 1e6,
+-           radv_ps5_submit_window.copy_ns / 1e6, times[0] / 1e6, times[1] / 1e6, times[2] / 1e6);
++           radv_ps5_submit_window.count, radv_ps5_submit_window.words / 1024, radv_ps5_submit_window.claim_ns * ms,
++           radv_ps5_submit_window.copy_ns * ms, times[0] * ms, times[1] * ms, times[2] * ms);
++   /* waits: GPU waits that had to wait; spun: of them, ended in the spin;
++    * sleeps, and their time past what they asked (the console's sleep
++    * granularity); wait_ms: the waits' time. The stock wait counts none. */
++   if (!radv_ps5_tuning.legacy) {
++      struct radv_ps5_wait_stats waits;
++      radv_ps5_wait_stats_take(&waits);
++      fprintf(stderr,
++              "radv/ps5 waits: window waits=%" PRIu64 " spun=%" PRIu64 " sleeps=%" PRIu64 " wait_ms=%.1f"
++              " oversleep_us_per_sleep=%.1f\n",
++              waits.waits, waits.spun, waits.sleeps, waits.wait_ticks * ms,
++              waits.sleeps ? waits.oversleep_ticks * ms * 1000.0 / (double)waits.sleeps : 0.0);
++   }
+    memset(&radv_ps5_submit_window, 0, sizeof(radv_ps5_submit_window));
+    radv_ps5_submit_window.window_start = now;
+ }
+@@ -624,9 +650,11 @@
+    }
+ 
+    const uint64_t seq = queue->submitted_seq + 1;
+-   const uint64_t claim_start = os_time_get_nano();
++   const bool timed = radv_ps5_tuning.stats;
++   const bool stream = radv_ps5_tuning.submit_stream;
++   const uint64_t claim_start = timed ? radv_ps5_ticks() : 0;
+    uint32_t *const words = too_large ? NULL : radv_ps5_queue_claim(queue, count, seq);
+-   const uint64_t copy_start = os_time_get_nano();
++   const uint64_t copy_start = timed ? radv_ps5_ticks() : 0;
+    if (!words) {
+       simple_mtx_unlock(&queue->submit_lock);
+       util_dynarray_fini(&pieces);
+@@ -639,38 +667,44 @@
+    struct util_dynarray starts;
+    util_dynarray_init(&starts, NULL);
+    util_dynarray_append(&starts, 0u);
+-   uint32_t *at = radv_ps5_copy_streams(words, submit->initial_preamble_cs, submit->initial_preamble_count);
++   uint32_t *at =
++      radv_ps5_copy_streams(words, submit->initial_preamble_cs, submit->initial_preamble_count, stream);
+    for (unsigned u = 0; u < unit_count; u++) {
+       const struct radv_ps5_unit *const unit = util_dynarray_element(&units, struct radv_ps5_unit, u);
+       if (unit->starts_part) {
+          util_dynarray_append(&starts, (uint32_t)(at - words));
+-         at = radv_ps5_copy_streams(at, submit->initial_preamble_cs, submit->initial_preamble_count);
++         at = radv_ps5_copy_streams(at, submit->initial_preamble_cs, submit->initial_preamble_count, stream);
+       }
+       const unsigned end = u + 1 < unit_count ? util_dynarray_element(&units, struct radv_ps5_unit, u + 1)->first_piece
+                                               : util_dynarray_num_elements(&pieces, struct radv_ps5_cs_chunk);
+       for (unsigned p = unit->first_piece; p < end; p++) {
+          const struct radv_ps5_cs_chunk *const piece = util_dynarray_element(&pieces, struct radv_ps5_cs_chunk, p);
+-         memcpy(at, piece->words, (size_t)piece->cdw * sizeof(uint32_t));
++         radv_ps5_copy_words(at, piece->words, piece->cdw, stream);
+          at += piece->cdw;
+       }
+    }
+-   radv_ps5_completion_words(at, (uint64_t)(uintptr_t)queue->marker, (uint32_t)seq);
++   /* The completion is built aside and goes in as the streams did. */
++   uint32_t completion[RADV_PS5_COMPLETION_WORDS];
++   radv_ps5_completion_words(completion, (uint64_t)(uintptr_t)queue->marker, (uint32_t)seq);
++   radv_ps5_copy_words(at, completion, RADV_PS5_COMPLETION_WORDS, stream);
+    at += RADV_PS5_COMPLETION_WORDS;
+    assert((uint32_t)(at - words) == count);
+    util_dynarray_fini(&pieces);
+    util_dynarray_fini(&units);
+ 
+-   const uint64_t copy_end = os_time_get_nano();
++   const uint64_t copy_end = timed ? radv_ps5_ticks() : 0;
+    p_atomic_set(&queue->submitted_seq, seq);
+    int submitted = 0;
+    const unsigned parts = util_dynarray_num_elements(&starts, uint32_t);
+    for (unsigned i = 0; i < parts && submitted == 0; i++) {
+       const uint32_t start = *util_dynarray_element(&starts, uint32_t, i);
+       const uint32_t end = i + 1 < parts ? *util_dynarray_element(&starts, uint32_t, i + 1) : count;
+-      submitted = radv_ps5_submit(words + start, end - start, queue->marker, (uint32_t)seq);
++      submitted = radv_ps5_submit(words + start, end - start, stream, queue->marker, (uint32_t)seq);
+    }
+    util_dynarray_fini(&starts);
+-   radv_ps5_note_submission(count, copy_start - claim_start, copy_end - copy_start);
++   if (timed)
++      radv_ps5_note_submission(count, radv_ps5_ticks_between(claim_start, copy_start),
++                               radv_ps5_ticks_between(copy_start, copy_end));
+    simple_mtx_unlock(&queue->submit_lock);
+    if (submitted != 0) {
+       fprintf(stderr, "radv/ps5: sceAgcDriverSubmitDcb failed: 0x%08x\n", (unsigned)submitted);
+diff -ruN a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c	2026-11-30 13:46:16.967420141 +0300
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c	2026-12-01 17:53:52.120600900 +0300
+@@ -12,6 +12,7 @@
+ #include <stdlib.h>
+ #include <stdio.h>
+ #include <string.h>
++#include <strings.h>
+ #include <time.h>
+ 
+ #include "c11/threads.h"
+@@ -190,6 +191,100 @@
+    __builtin_ia32_mfence();
+ }
+ 
++/* ------------------------------------------------- the tuning (radv-gowa) */
++
++struct radv_ps5_tuning radv_ps5_tuning;
++/* The TSC's rate, 0 where the TSC is not used (the host model). */
++static uint64_t radv_ps5_tsc_hz;
++static uint64_t radv_ps5_tsc_rate(void);
++
++uint64_t
++radv_ps5_ticks(void)
++{
++   return radv_ps5_tuning.tsc ? __builtin_ia32_rdtsc() : (uint64_t)os_time_get_nano();
++}
++
++uint64_t
++radv_ps5_ticks_per_second(void)
++{
++   return radv_ps5_tuning.tsc ? radv_ps5_tsc_hz : UINT64_C(1000000000);
++}
++
++/* Ticks since an earlier reading; 0 should another core's TSC read lower. */
++static UNUSED uint64_t
++radv_ps5_ticks_since(uint64_t from)
++{
++   const uint64_t now = radv_ps5_ticks();
++   return now > from ? now - from : 0;
++}
++
++/* A decimal switch from the environment, or fallback when it is not set or
++ * not a number in [min, max]. */
++static uint32_t
++radv_ps5_env_u32(const char *name, uint32_t fallback, uint32_t min, uint32_t max)
++{
++   const char *const text = getenv(name);
++   if (!text || !*text)
++      return fallback;
++   char *end = NULL;
++   errno = 0;
++   const unsigned long long value = strtoull(text, &end, 10);
++   if (errno != 0 || end == text || *end != '\0' || value < min || value > max) {
++      fprintf(stderr, "radv/ps5: %s=%s is not a number from %u to %u; it stays %u\n", name, text, min, max,
++              fallback);
++      return fallback;
++   }
++   return (uint32_t)value;
++}
++
++/* A yes/no switch, in the words Mesa's own boolean options take (1, y, yes,
++ * t, true; 0, n, no, f, false), and on/off; fallback when not set or not one
++ * of them. */
++static bool
++radv_ps5_env_bool(const char *name, bool fallback)
++{
++   const char *const text = getenv(name);
++   if (!text || !*text)
++      return fallback;
++   static const char *const yes[] = {"1", "y", "yes", "t", "true", "on"};
++   static const char *const no[] = {"0", "n", "no", "f", "false", "off"};
++   for (unsigned i = 0; i < ARRAY_SIZE(yes); i++) {
++      if (!strcasecmp(text, yes[i]))
++         return true;
++      if (!strcasecmp(text, no[i]))
++         return false;
++   }
++   fprintf(stderr, "radv/ps5: %s=%s is not 1 or 0; it stays %d\n", name, text, fallback);
++   return fallback;
++}
++
++static void
++radv_ps5_tuning_read(void)
++{
++   struct radv_ps5_tuning *const t = &radv_ps5_tuning;
++   t->legacy = radv_ps5_env_bool("RADV_PS5_LEGACY", false);
++   const bool tuned = !t->legacy;
++   const bool tsc = radv_ps5_env_bool("RADV_PS5_TSC", tuned);
++   t->stats = radv_ps5_env_bool("RADV_PS5_STATS", true);
++   t->submit_stream = radv_ps5_env_bool("RADV_PS5_SUBMIT_STREAM", tuned);
++   t->zero_stream = radv_ps5_env_bool("RADV_PS5_ZERO_STREAM", tuned);
++   t->marker_flush = radv_ps5_env_bool("RADV_PS5_MARKER_FLUSH", !tuned);
++   t->wait_spin_us = radv_ps5_env_u32("RADV_PS5_WAIT_SPIN_US", tuned ? 20 : 1500, 0, 1000000);
++   t->wait_sleep_min_us = radv_ps5_env_u32("RADV_PS5_WAIT_SLEEP_MIN_US", tuned ? 50 : 1000, 1, 1000000);
++   t->wait_sleep_max_us =
++      radv_ps5_env_u32("RADV_PS5_WAIT_SLEEP_MAX_US", MAX2(1000, t->wait_sleep_min_us), t->wait_sleep_min_us, 1000000);
++   /* The rate is the console's (sceKernelGetTscFrequency); without one the
++    * clock stays os_time_get_nano's. Nothing reads radv_ps5_ticks before the
++    * queue exists, and the queue starts the platform, and this, first. */
++   radv_ps5_tsc_hz = tsc ? radv_ps5_tsc_rate() : 0;
++   t->tsc = radv_ps5_tsc_hz != 0;
++   fprintf(stderr,
++           "radv/ps5: God of War tuning (radv-gowa): legacy=%d tsc=%d (%" PRIu64 " Hz) stats=%d submit_stream=%d "
++           "zero_stream=%d marker_flush=%d wait_spin_us=%u wait_sleep_us=%u-%u\n",
++           t->legacy, t->tsc, radv_ps5_tsc_hz, t->stats, t->submit_stream, t->zero_stream, t->marker_flush,
++           t->wait_spin_us, t->wait_sleep_min_us, t->wait_sleep_max_us);
++}
++
+ static bool
+ radv_ps5_window_contains(uint64_t address, uint64_t bytes)
+ {
+@@ -268,6 +363,15 @@
+    return true;
+ }
+ 
++/* The TSC ticks at a fixed rate (1,596,300,232 Hz measured, PS5_Vulkan
++ * HARDWARE_FINDINGS.md R34), and rdtsc runs in a title: the game's own kit
++ * times its calls with it (ps5_kit.c, call_costs: ~11 ns). */
++static uint64_t
++radv_ps5_tsc_rate(void)
++{
++   return sceKernelGetTscFrequency();
++}
++
+ uint64_t
+ radv_ps5_memory_pool_bytes(void)
+ {
+@@ -648,8 +752,8 @@
+    *memory = (struct radv_ps5_memory){.physical = -1};
+ }
+ 
+-/* Where radv_ps5_submit's time went (radv_ps5_submit_times); [2] is the kick
+- * thread's. */
++/* Where radv_ps5_submit's time went (radv_ps5_submit_times), in ticks
++ * (radv_ps5_ticks); [2] is the kick thread's. */
+ static uint64_t radv_ps5_submit_ns[3];
+ 
+ /* Without a suspend point after it the console starts a submission up to a
+@@ -672,9 +776,11 @@
+          cnd_wait(&radv_ps5_kick_wanted, &radv_ps5_kick_lock);
+       radv_ps5_kick_pending = false;
+       mtx_unlock(&radv_ps5_kick_lock);
+-      const uint64_t started = os_time_get_nano();
++      const bool timed = radv_ps5_tuning.stats;
++      const uint64_t started = timed ? radv_ps5_ticks() : 0;
+       const int32_t result = sceAgcSuspendPoint();
+-      p_atomic_add(&radv_ps5_submit_ns[2], os_time_get_nano() - started);
++      if (timed)
++         p_atomic_add(&radv_ps5_submit_ns[2], radv_ps5_ticks_since(started));
+       if (result != 0)
+          fprintf(stderr, "radv/ps5: sceAgcSuspendPoint failed: 0x%08x\n", (unsigned)result);
+       mtx_lock(&radv_ps5_kick_lock);
+@@ -693,21 +799,32 @@
+ }
+ 
+ int
+-radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint32_t marker_value)
++radv_ps5_submit(uint32_t *words, uint32_t count, bool streamed, volatile uint32_t *marker, uint32_t marker_value)
+ {
+    (void)marker;
+    (void)marker_value;
+-   const uint64_t started = os_time_get_nano();
+-   radv_ps5_cpu_flush(words, (size_t)count * sizeof(uint32_t));
+-   const uint64_t flushed = os_time_get_nano();
++   const bool timed = radv_ps5_tuning.stats;
++   const uint64_t started = timed ? radv_ps5_ticks() : 0;
++   if (streamed) {
++      /* The words went out as non-temporal stores (radv_ps5_stream_words)
++       * from this thread: the fence makes every one of them globally visible,
++       * in memory with no line of theirs in a CPU cache, before anything
++       * after it, the submission included -- what the flush's closing MFENCE
++       * guarantees for flushed words. */
++      __builtin_ia32_mfence();
++   } else {
++      radv_ps5_cpu_flush(words, (size_t)count * sizeof(uint32_t));
++   }
++   const uint64_t flushed = timed ? radv_ps5_ticks() : 0;
+    struct ps5_agc_submit_description description = {
+       .words = words,
+       .word_count = count,
+    };
+    int32_t result = sceAgcDriverSubmitDcb(&description);
+-   const uint64_t submitted = os_time_get_nano();
+-   radv_ps5_submit_ns[0] += flushed - started;
+-   radv_ps5_submit_ns[1] += submitted - flushed;
++   if (timed) {
++      radv_ps5_submit_ns[0] += flushed > started ? flushed - started : 0;
++      radv_ps5_submit_ns[1] += radv_ps5_ticks_since(flushed);
++   }
+    if (result != 0)
+       return result;
+    call_once(&radv_ps5_kick_once, radv_ps5_kick_start);
+@@ -818,6 +935,13 @@
+    return false;
+ }
+ 
++/* The model keeps os_time_get_nano's clock: a PC's TSC rate is not known. */
++static uint64_t
++radv_ps5_tsc_rate(void)
++{
++   return 0;
++}
++
+ uint64_t
+ radv_ps5_memory_pool_bytes(void)
+ {
+@@ -975,10 +1099,11 @@
+ }
+ 
+ int
+-radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint32_t marker_value)
++radv_ps5_submit(uint32_t *words, uint32_t count, bool streamed, volatile uint32_t *marker, uint32_t marker_value)
+ {
+    (void)words;
+    (void)count;
++   (void)streamed;
+    /* Nothing runs the words on a PC; the submission completes at once. */
+    if (marker)
+       *marker = marker_value;
+@@ -1026,9 +1151,17 @@
+ 
+ #endif
+ 
++/* The tuning first: everything after the platform starts reads it. */
++static void
++radv_ps5_platform_start(void)
++{
++   radv_ps5_tuning_read();
++   radv_ps5_platform_once();
++}
++
+ bool
+ radv_ps5_platform_init(void)
+ {
+-   call_once(&radv_ps5_once, radv_ps5_platform_once);
++   call_once(&radv_ps5_once, radv_ps5_platform_start);
+    return radv_ps5_ready;
+ }
+diff -ruN a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h	2026-11-30 13:46:16.967504605 +0300
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h	2026-12-01 17:45:32.762264600 +0300
+@@ -11,6 +11,8 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ 
++#include <emmintrin.h>
++
+ /* What the PS5 winsys needs from the console: direct memory the CPU and the GPU
+  * share at one address, submission of PM4 words, and the CPU cache control the
+  * GPU's view of that memory requires. On the console these are the exported
+@@ -98,14 +100,69 @@
+  * evictions before what follows. */
+ void radv_ps5_cpu_flush(const void *address, size_t bytes);
+ 
+-/* Submits count PM4 words at words (GPU-visible memory whose CPU lines have
+- * been flushed). The words end with a packet that writes marker_value to
+- * marker once they have run; the host model writes it at once. */
+-int radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint32_t marker_value);
+-
+-/* The nanoseconds radv_ps5_submit spent since the last call, in the cache
+- * flush, in sceAgcDriverSubmitDcb and in sceAgcSuspendPoint (called with the
+- * submit lock held, as radv_ps5_submit is). */
++/* Copies count words into GPU-visible memory with non-temporal stores (MOVNTI,
++ * MOVNTDQ). On write-back memory those write the data to memory through the
++ * write-combining buffers and evict any cached copy of the lines they touch,
++ * so once a fence has ordered them (radv_ps5_submit's, for streamed words) the
++ * words are in memory and no CPU cache holds their lines -- where a memcpy
++ * followed by radv_ps5_cpu_flush leaves them -- without the lines being read
++ * in first or flushed after. dst needs 4-byte alignment only. */
++static inline void
++radv_ps5_stream_words(uint32_t *dst, const uint32_t *src, size_t count)
++{
++   while (count && ((uintptr_t)dst & 15)) {
++      _mm_stream_si32((int *)dst, (int)*src);
++      dst++;
++      src++;
++      count--;
++   }
++   /* A whole line a turn when dst is line-aligned, as a stream's start in the
++    * ring is. */
++   for (; count >= 16; count -= 16, dst += 16, src += 16) {
++      const __m128i a = _mm_loadu_si128((const __m128i *)src);
++      const __m128i b = _mm_loadu_si128((const __m128i *)(src + 4));
++      const __m128i c = _mm_loadu_si128((const __m128i *)(src + 8));
++      const __m128i d = _mm_loadu_si128((const __m128i *)(src + 12));
++      _mm_stream_si128((__m128i *)dst, a);
++      _mm_stream_si128((__m128i *)(dst + 4), b);
++      _mm_stream_si128((__m128i *)(dst + 8), c);
++      _mm_stream_si128((__m128i *)(dst + 12), d);
++   }
++   for (; count >= 4; count -= 4, dst += 4, src += 4)
++      _mm_stream_si128((__m128i *)dst, _mm_loadu_si128((const __m128i *)src));
++   for (; count; count--, dst++, src++)
++      _mm_stream_si32((int *)dst, (int)*src);
++}
++
++/* Zeroes bytes at dst, a 64-byte aligned address, in whole 64-byte lines --
++ * up to 63 bytes past bytes, which the mapping must hold -- with non-temporal
++ * stores: once fenced, the zeroes are where radv_ps5_stream_words leaves its
++ * words. */
++static inline void
++radv_ps5_stream_zero(void *dst, size_t bytes)
++{
++   __m128i *at = (__m128i *)dst;
++   const __m128i zero = _mm_setzero_si128();
++   for (size_t lines = (bytes + 63) / 64; lines; lines--, at += 4) {
++      _mm_stream_si128(at, zero);
++      _mm_stream_si128(at + 1, zero);
++      _mm_stream_si128(at + 2, zero);
++      _mm_stream_si128(at + 3, zero);
++   }
++}
++
++/* Submits count PM4 words at words (GPU-visible memory). Their CPU lines are
++ * flushed first, or, when streamed is set, the words were written with
++ * radv_ps5_stream_words and are fenced instead. The words end with a packet
++ * that writes marker_value to marker once they have run; the host model
++ * writes it at once. */
++int radv_ps5_submit(uint32_t *words, uint32_t count, bool streamed, volatile uint32_t *marker,
++                    uint32_t marker_value);
++
++/* The ticks (radv_ps5_ticks) radv_ps5_submit spent since the last call, in
++ * the cache flush, in sceAgcDriverSubmitDcb and in sceAgcSuspendPoint (called
++ * with the submit lock held, as radv_ps5_submit is); counted only while
++ * radv_ps5_tuning.stats is set. */
+ void radv_ps5_submit_times(uint64_t times[3]);
+ /* The tessellation factor ring the GPU uses from the next submission on (AGC
+  * owns its registers); 0 or the system software's error. */
+@@ -123,4 +180,52 @@
+ uint64_t radv_ps5_now_ns(void);
+ void radv_ps5_sleep_us(unsigned microseconds);
+ 
++/* How the winsys spends CPU time, tuned for God of War: Ascension's title
++ * (PPSA98200, radv-gowa.patch), where the CPU is the limit and the GPU idles
++ * most of a frame. Read once from the environment when the platform starts
++ * (radv_ps5_platform_init); the game sets it from /data/GOWA/env.txt before
++ * its renderer starts. Each item names its switch, its default and the stock
++ * winsys's behaviour; RADV_PS5_LEGACY=1 makes every default the stock one
++ * (a switch set as well still wins) and takes the stock wait loop. */
++struct radv_ps5_tuning {
++   /* RADV_PS5_LEGACY, default 0. */
++   bool legacy;
++   /* RADV_PS5_TSC, default 1: waits time their spins and stall checks, and
++    * the statistics time the submissions, with the TSC (one instruction, ~11
++    * ns here) rather than os_time_get_nano, whose clock_gettime is a system
++    * call of ~0.9 us on the console. Stock: 0. */
++   bool tsc;
++   /* RADV_PS5_STATS, default 1: the "radv/ps5 submissions:" line every 10 s
++    * and a "radv/ps5 waits:" line after it; 0 times nothing and prints
++    * neither. Stock: the submissions line, always. */
++   bool stats;
++   /* RADV_PS5_SUBMIT_STREAM, default 1: a submission's words go into the
++    * ring with radv_ps5_stream_words and no CLFLUSHOPT pass follows. Stock: 0
++    * (memcpy, then CLFLUSHOPT over every word). */
++   bool submit_stream;
++   /* RADV_PS5_ZERO_STREAM, default 1: a new buffer that must start zeroed
++    * (GTT, or ZERO_VRAM) is zeroed with radv_ps5_stream_zero. Stock: 0
++    * (memset, then CLFLUSHOPT over it). */
++   bool zero_stream;
++   /* RADV_PS5_MARKER_FLUSH, default 0: a wait's spin reads the marker without
++    * evicting its line first (the memory is coherent both ways: PS5_Vulkan
++    * docs/HARDWARE_FINDINGS.md, 2026-09-27); every other read of it, and the
++    * one after each of the wait's sleeps, still evicts it. Stock: 1. */
++   bool marker_flush;
++   /* RADV_PS5_WAIT_SPIN_US, default 20: how long a GPU wait polls the marker
++    * before it sleeps. Stock: 1500. */
++   uint32_t wait_spin_us;
++   /* RADV_PS5_WAIT_SLEEP_MIN_US and RADV_PS5_WAIT_SLEEP_MAX_US, defaults 50
++    * and 1000: the wait's first sleep, doubled after each one up to the
++    * longest. Stock: 1000 each. */
++   uint32_t wait_sleep_min_us;
++   uint32_t wait_sleep_max_us;
++};
++extern struct radv_ps5_tuning radv_ps5_tuning;
++
++/* A cheap monotonic clock for spins and statistics, and its rate: the TSC
++ * (radv_ps5_tuning.tsc), or os_time_get_nano's nanoseconds. */
++uint64_t radv_ps5_ticks(void);
++uint64_t radv_ps5_ticks_per_second(void);
++
+ #endif /* RADV_PS5_PLATFORM_H */
+diff -ruN a/src/amd/vulkan/winsys/ps5/radv_ps5_wait.h b/src/amd/vulkan/winsys/ps5/radv_ps5_wait.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_wait.h	1970-01-01 03:00:00.000000000 +0300
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_wait.h	2026-12-01 17:35:55.164729900 +0300
+@@ -0,0 +1,161 @@
++/*
++ * Copyright © 2026 Mihawk
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef RADV_PS5_WAIT_H
++#define RADV_PS5_WAIT_H
++
++/* How a thread waits for the GPU to pass a sequence number
++ * (radv_ps5_queue_wait_seq), kept apart from the queue so that a program on a
++ * PC can run this same code against a simulated GPU.
++ *
++ * The stock wait polled the marker for 1.5 ms, reading the clock every turn,
++ * then slept 1 ms at a time. On the console the clock is a system call (~0.9
++ * us), so every turn cost one, and a wait for a frame's GPU work -- vkd3d's
++ * fence worker waits once a frame, for several milliseconds of it in God of
++ * War: Ascension -- burnt the whole 1.5 ms: ~6% of a hardware thread in the
++ * v00.34 profile, 71% of it in clock_gettime. This wait polls for a short
++ * while (radv_ps5_tuning.wait_spin_us) timed with radv_ps5_ticks, then sleeps,
++ * the first sleep short (wait_sleep_min_us) and each next one twice as long,
++ * up to wait_sleep_max_us. It reads the clock a timeout is given in only for
++ * a finite timeout, once before the spin and once before each sleep. */
++
++#include <inttypes.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++
++#include "radv_ps5_platform.h"
++
++/* The sequence the GPU has completed, read from the marker; flush evicts the
++ * marker's CPU cache line before the read. */
++typedef uint64_t (*radv_ps5_wait_poll_fn)(void *data, bool flush);
++
++/* What waits did, summed for the statistics line; any thread adds to it. */
++struct radv_ps5_wait_stats {
++   /* Waits that found their sequence not reached yet. */
++   uint64_t waits;
++   /* Of them, those that ended within the spin. */
++   uint64_t spun;
++   /* The sleeps they took. */
++   uint64_t sleeps;
++   /* Their time, from the first poll to the end, in ticks. */
++   uint64_t wait_ticks;
++   /* The sleeps' time past what each asked for, in ticks. */
++   uint64_t oversleep_ticks;
++};
++
++static inline uint64_t
++radv_ps5_ns_to_ticks(uint64_t ns, uint64_t ticks_per_second)
++{
++   const unsigned __int128 ticks = (unsigned __int128)ns * ticks_per_second / 1000000000u;
++   return ticks > UINT64_MAX / 4 ? UINT64_MAX / 4 : (uint64_t)ticks;
++}
++
++static inline void
++radv_ps5_wait_count(uint64_t *counter, uint64_t value)
++{
++   __atomic_fetch_add(counter, value, __ATOMIC_RELAXED);
++}
++
++/* Ticks from one reading to a later one: 0 if the later reads lower, which
++ * two cores' TSCs could do by a few ticks, so no wrap ever reads as a stall. */
++static inline uint64_t
++radv_ps5_ticks_between(uint64_t from, uint64_t to)
++{
++   return to > from ? to - from : 0;
++}
++
++/* Waits until poll reports seq or later: true then. False once
++ * radv_ps5_now_ns (CLOCK_MONOTONIC, os_time_get_nano's clock) reaches
++ * abs_timeout_ns (OS_TIMEOUT_INFINITE, or anything past INT64_MAX, never
++ * does), or once the GPU has passed no submission for stall_ns, which it
++ * reports. stats may be NULL. */
++static inline bool
++radv_ps5_wait_for_seq(radv_ps5_wait_poll_fn poll, void *data, uint64_t seq, uint64_t abs_timeout_ns,
++                      uint64_t stall_ns, struct radv_ps5_wait_stats *stats)
++{
++   uint64_t completed = poll(data, true);
++   if (completed >= seq)
++      return true;
++
++   const struct radv_ps5_tuning *const tuning = &radv_ps5_tuning;
++   const uint64_t hz = radv_ps5_ticks_per_second();
++   const bool finite = abs_timeout_ns < (uint64_t)INT64_MAX;
++   uint64_t spin_ticks = radv_ps5_ns_to_ticks((uint64_t)tuning->wait_spin_us * 1000u, hz);
++   if (finite) {
++      const uint64_t now_ns = radv_ps5_now_ns();
++      if (now_ns >= abs_timeout_ns)
++         return false;
++      const uint64_t left = radv_ps5_ns_to_ticks(abs_timeout_ns - now_ns, hz);
++      if (left < spin_ticks)
++         spin_ticks = left;
++   }
++   const uint64_t start = radv_ps5_ticks();
++   if (stats)
++      radv_ps5_wait_count(&stats->waits, 1);
++
++   /* The spin reads the marker without evicting its line (unless
++    * marker_flush): the GPU's write reaches a cached line, the memory being
++    * coherent both ways; were it not, the read after each sleep evicts it. */
++   for (uint64_t now = start; radv_ps5_ticks_between(start, now) < spin_ticks; now = radv_ps5_ticks()) {
++      __builtin_ia32_pause();
++      completed = poll(data, tuning->marker_flush);
++      if (completed >= seq) {
++         if (stats) {
++            radv_ps5_wait_count(&stats->spun, 1);
++            radv_ps5_wait_count(&stats->wait_ticks, radv_ps5_ticks_between(start, radv_ps5_ticks()));
++         }
++         return true;
++      }
++   }
++
++   const uint64_t stall_ticks = radv_ps5_ns_to_ticks(stall_ns, hz);
++   uint64_t last = completed;
++   uint64_t progress_at = start;
++   uint32_t sleep_us = tuning->wait_sleep_min_us;
++   for (;;) {
++      uint32_t us = sleep_us;
++      if (finite) {
++         const uint64_t now_ns = radv_ps5_now_ns();
++         if (now_ns >= abs_timeout_ns) {
++            if (stats)
++               radv_ps5_wait_count(&stats->wait_ticks, radv_ps5_ticks_between(start, radv_ps5_ticks()));
++            return false;
++         }
++         const uint64_t left_us = (abs_timeout_ns - now_ns + 999) / 1000;
++         if (left_us < us)
++            us = (uint32_t)left_us;
++      }
++      const uint64_t asleep = radv_ps5_ticks();
++      radv_ps5_sleep_us(us);
++      const uint64_t now = radv_ps5_ticks();
++      if (stats) {
++         const uint64_t slept = radv_ps5_ticks_between(asleep, now);
++         const uint64_t asked = radv_ps5_ns_to_ticks((uint64_t)us * 1000u, hz);
++         radv_ps5_wait_count(&stats->sleeps, 1);
++         if (slept > asked)
++            radv_ps5_wait_count(&stats->oversleep_ticks, slept - asked);
++      }
++      completed = poll(data, true);
++      if (completed >= seq) {
++         if (stats)
++            radv_ps5_wait_count(&stats->wait_ticks, radv_ps5_ticks_between(start, now));
++         return true;
++      }
++      if (completed != last) {
++         last = completed;
++         progress_at = now;
++      } else if (radv_ps5_ticks_between(progress_at, now) > stall_ticks) {
++         fprintf(stderr, "radv/ps5: the GPU has not reached submission %" PRIu64 " (at %" PRIu64 ") in %u s\n", seq,
++                 completed, (unsigned)(stall_ns / 1000000000u));
++         return false;
++      }
++      if (sleep_us < tuning->wait_sleep_max_us)
++         sleep_us = sleep_us > tuning->wait_sleep_max_us / 2 ? tuning->wait_sleep_max_us : sleep_us * 2;
++   }
++}
++
++#endif /* RADV_PS5_WAIT_H */
+diff -ruN a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c	2026-11-30 13:46:16.967533150 +0300
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c	2026-12-01 17:36:34.442133300 +0300
+@@ -56,14 +56,18 @@
+    return radv_ps5_queue_instance;
+ }
+ 
+-uint64_t
+-radv_ps5_queue_poll(struct radv_ps5_queue *queue)
++/* The poll, with or without the eviction. A stale marker can only be an older
++ * value, which reads as less completed: a read that skips the eviction may
++ * see completion late, never early. */
++static uint64_t
++radv_ps5_queue_poll_marker(struct radv_ps5_queue *queue, bool flush)
+ {
+    const uint64_t submitted = p_atomic_read(&queue->submitted_seq);
+    /* The marker holds the low 32 bits of the newest sequence the GPU has run.
+     * Its CPU cache line may hold an older value, so it is evicted before the
+     * read, as ps5vk's marker poll does. */
+-   radv_ps5_cpu_flush((const void *)queue->marker, sizeof(*queue->marker));
++   if (flush)
++      radv_ps5_cpu_flush((const void *)queue->marker, sizeof(*queue->marker));
+    const uint32_t marker = *queue->marker;
+    /* The GPU never lags the CPU by 2^32 submissions, so the newest sequence
+     * with these low bits that is not past the submitted one is the one. */
+@@ -80,6 +84,12 @@
+    return known;
+ }
+ 
++uint64_t
++radv_ps5_queue_poll(struct radv_ps5_queue *queue)
++{
++   return radv_ps5_queue_poll_marker(queue, true);
++}
++
+ /* A marker that makes no progress for this long while work is outstanding
+  * means the GPU is not running it: the device is lost (ps5vk gives up after 2 s;
+  * a conformance run's heaviest cases need more). */
+@@ -88,8 +98,9 @@
+  * end well inside a millisecond (PS5_Vulkan R36). */
+ #define RADV_PS5_SPIN_NS UINT64_C(1500000)
+ 
+-bool
+-radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs_timeout_ns)
++/* The stock wait (RADV_PS5_LEGACY=1), as it was. */
++static bool
++radv_ps5_queue_wait_seq_stock(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs_timeout_ns)
+ {
+    uint64_t completed = radv_ps5_queue_poll(queue);
+    if (completed >= seq)
+@@ -120,6 +131,34 @@
+    }
+ }
+ 
++/* What the waits did, for the statistics line (radv_ps5_note_submission). */
++static struct radv_ps5_wait_stats radv_ps5_wait_stats;
++
++void
++radv_ps5_wait_stats_take(struct radv_ps5_wait_stats *stats)
++{
++   stats->waits = p_atomic_xchg(&radv_ps5_wait_stats.waits, 0);
++   stats->spun = p_atomic_xchg(&radv_ps5_wait_stats.spun, 0);
++   stats->sleeps = p_atomic_xchg(&radv_ps5_wait_stats.sleeps, 0);
++   stats->wait_ticks = p_atomic_xchg(&radv_ps5_wait_stats.wait_ticks, 0);
++   stats->oversleep_ticks = p_atomic_xchg(&radv_ps5_wait_stats.oversleep_ticks, 0);
++}
++
++static uint64_t
++radv_ps5_queue_wait_poll(void *queue, bool flush)
++{
++   return radv_ps5_queue_poll_marker(queue, flush);
++}
++
++bool
++radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs_timeout_ns)
++{
++   if (radv_ps5_tuning.legacy)
++      return radv_ps5_queue_wait_seq_stock(queue, seq, abs_timeout_ns);
++   return radv_ps5_wait_for_seq(radv_ps5_queue_wait_poll, queue, seq, abs_timeout_ns, RADV_PS5_STALL_NS,
++                                radv_ps5_tuning.stats ? &radv_ps5_wait_stats : NULL);
++}
++
+ /* ----------------------------------------------------------- the GPU itself */
+ 
+ /* The console's GPU as the winsys describes it to RADV, in the form the amdgpu
+diff -ruN a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h	2026-11-30 13:46:16.967583487 +0300
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h	2026-12-01 17:36:12.864737800 +0300
+@@ -8,6 +8,7 @@
+ #define RADV_PS5_WINSYS_H
+ 
+ #include "radv_ps5_platform.h"
++#include "radv_ps5_wait.h"
+ #include "radv_ps5_winsys_public.h"
+ 
+ #include "c11/threads.h"
+@@ -165,6 +166,8 @@
+ /* Waits until the GPU has run seq, or until abs_timeout_ns (os_time_get_nano's
+  * clock); false on timeout. */
+ bool radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs_timeout_ns);
++/* What the waits did since the last call (radv_ps5_tuning.stats). */
++void radv_ps5_wait_stats_take(struct radv_ps5_wait_stats *stats);
+ 
+ /* The sync object type: binary, signalled by a submission's sequence number or
+  * by the host. The physical device builds timelines over it

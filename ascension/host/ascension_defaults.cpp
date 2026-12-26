@@ -167,7 +167,7 @@ struct AscensionDefaults {
         // controls not counting as changes. Combat 2026-10-23: 71% of draws
         // reuse (19.5% before), get_pso 0.78 -> 0.52 us a draw; verify mode
         // (LD_PSO_SAME_VERIFY=1) found 0 mismatches in ~1.1M checked draws.
-        // 2026-10-24: the user's next-stage enemies (pigs, harpy) once drew
+        // 2026-10-24: a next stage's enemies (pigs, harpy) once drew
         // without their colours; it looked tied to this, but the user then
         // saw it happens only sometimes after an area load (and once on an
         // older build), and LD_PSO_SAME_VERIFY=1 found 0 mismatches while
@@ -204,12 +204,21 @@ struct AscensionDefaults {
         // colour pass finds the depth pass's depth on that GPU (the AMD
         // missing-floor question). The reference table is this title's, so it
         // is off in ps3kit. LD_EQ_CHECK=0 turns it off, =1 every frame (slow).
+        // v01.02: off on the consoles, one GPU that is known to be right: its variants were 9,875 of the 11,828
+        // pipelines a 40-minute session built (5 for each depth-EQUAL one), and it kept a copy of their shader texts.
+#if defined(__ORBIS__) || defined(__PROSPERO__)
+        set_default("LD_EQ_CHECK", "0");
+#else
         set_default("LD_EQ_CHECK", "2");
+#endif
         // A 1:1 blit the GPU copied between live surfaces into VRAM skips its
         // guest-memory copy (the renderer reads the GPU copy; copies into main
         // memory keep it). Heavy fight 2026-10-30: walker -2.9% a draw, 28.9 vs
         // 28.2 fps (EXPERIMENTS row 50).
         set_default("LD_BLIT_GUEST_SKIP", "1");
+        // v01.02: the same for the frame's copy into main memory, the SPU anti-aliasing's input: only while the patch
+        // that switches that anti-aliasing off is on, nothing reads it then. 0: copy as before; 2: copy and compare.
+        if (ascension_patch_on("Disable SPU MLAA - God of War: Ascension (01)")) set_default("LD_BLIT_MAIN_SKIP", "1");
         // Native EDGE job front end (host/spu/edge_hle.h, edge_hle_merged.c made by
         // tools/edge_hle_gen.py): module 218's functions with their lifted pieces
         // merged, the drain's round trips left out (the same writes, channel
@@ -232,6 +241,9 @@ struct AscensionDefaults {
         // 2026-10-31): stress test 0 violations, 6 clean soak runs, heavy-fight SPU
         // time -1.5..-2.8% in-run. SPU_LL_STRIPE=0: the single global lock.
         set_default("SPU_LL_STRIPE", "1");
+        // v01.00: with the stripes, reservations go by a version of the line: GETLLAR
+        // takes no lock and a write only counts. SPU_LL_SEQ=0: as before (lab: sw llseq 0).
+        set_default("SPU_LL_SEQ", "1");
         // The stale-surface check only counts unless set to 2; at 1 it read the
         // write watch over whole surfaces every frame (row 51).
         set_default("LD_SURF_GUEST_NEWER", "0");
@@ -297,7 +309,7 @@ struct AscensionDefaults {
         // (PPU_VRAM_FAULT=300) the flood came back without the guard (3374
         // lines) and not with it (4 runs); 5 classic runs with it on, 0 hangs,
         // 58.3-59.1 fps. PPU_VRAM_GUARD=0: the old behaviour.
-        // OFF (2026-10-24 08:00): in the user's real hit (user13, lean) the
+        // OFF (2026-10-24 08:00): in a real play hit the
         // skipped moves were "past the end of VRAM" compactions of 16 MB of
         // textures; skipping them left the textures where the manager no
         // longer looks -- garbled textures everywhere -- and a guest thread
@@ -438,9 +450,20 @@ extern "C" int spu_fnrec_replay_main(void);
 extern "C" int ascension_patch_list_main(void);   // PS3_PATCH_LIST=1 (host/ascension_patches.cpp)
 extern "C" uint32_t ppu_hle_inject_base;   // ps3kit libs/video/cellGcmSys.c (vm.h VM_HLE_INJECT_BASE)
 extern "C" void edge_hle_install(void);    // host/spu/edge_hle.c: EDGE_HLE's stubs, before any SPU code runs
+// v00.99 (cellGcmSys.c GOWA_PARK_NOTICE): the EDGE job's only entry (module 218, LS 0xAD98), one call a job from the job
+// manager. When a job starts, the SPU thread's job before it is complete (DMA is done inline here), so a segment that job
+// filled may be walked now; the last job of a run is covered at the run's end (cellGcm_park_kick_flush).
+struct spu_context;
+typedef void (*gowa_spu_fn)(struct spu_context*);
+extern "C" gowa_spu_fn spu_replace_function(int image_id, uint32_t addr, gowa_spu_fn fn);
+extern "C" void cellGcm_park_job_end(void);
+static gowa_spu_fn s_edge_job_entry;
+static void edge_job_entry_notice(struct spu_context* c) { cellGcm_park_job_end(); s_edge_job_entry(c); cellGcm_park_job_end(); }
 extern "C" int ascension_pre_main(void)
 {
     edge_hle_install();
+    s_edge_job_entry = spu_replace_function(218, 0xAD98u, edge_job_entry_notice);
+    if (!s_edge_job_entry) fprintf(stderr, "[park] the EDGE job's entry was not found: a filled segment is seen at the SPURS run's end\n");
     // The runtime's GCM label / control / offset-table window (0x8000 bytes) sat at 0x20000000, right above the
     // title's mmapper heap (0x11000000 up): a tester's session mapped 0x1E200000..0x20100000 after ~12 min, the
     // title's own data landed on the labels and the walker waited forever on label 0x10 (picture frozen, sound on;

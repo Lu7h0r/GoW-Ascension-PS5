@@ -1,6 +1,7 @@
 MIT License
 
 Copyright (c) 2026 BilalReloaded
+Copyright (c) 2026 iHaiDeeZ (the PS5 port)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -28,6 +29,10 @@ of this repository). Other parts keep their own licences:
   ascension/launcher/app/unself.py     GPL-2.0, derived from RPCS3 (licenses/GPL-2.0.txt)
   ascension/tools/decrypt_self.py      MIT, from sp00nznet/twistedmetal
   ascension/launcher/Cinzel-Black.ttf  SIL Open Font License 1.1
+  ps5/cmake/ps5-pie-tls.ld, ps5-link.sh, ps5-toolchain.cmake, scripts/ps5/build-radv-gowa.sh
+                                       GPL-3.0-or-later, after mihawk-99/PS5_Vulkan (licenses/GPL-3.0.txt)
+  ps5/patches/                         the licence of the project each patch is for
+  ps5/pgo/compiler-rt/                 Apache-2.0 with LLVM exceptions
   third-party code inside ps3kit/      see licenses/README.md
 
 This repository contains no code or data from God of War: Ascension.

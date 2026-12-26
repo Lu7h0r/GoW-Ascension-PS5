@@ -39,7 +39,7 @@ endif()
 option(GOWA_PS5 "Build the PS5 title (the God of War project's ps5/)" OFF)
 if(GOWA_PS5)
     if(NOT DEFINED GOWA_PS5_CMAKE)
-        message(FATAL_ERROR "GOWA_PS5: pass -DGOWA_PS5_CMAKE=<the PS5 kit's ps5.cmake> (the PS5 kit is not part of this repository)")
+        set(GOWA_PS5_CMAKE "${CMAKE_CURRENT_SOURCE_DIR}/../ps5/cmake/ps5.cmake")
     endif()
     include("${GOWA_PS5_CMAKE}")
 endif()
@@ -97,6 +97,26 @@ if(ASCENSION_PPU_WB)
         message(FATAL_ERROR "ASCENSION_PPU_WB needs ASCENSION_PPU_LEAN_STORES=ON (the lean runtime words)")
     endif()
     set(RECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/recomp-wb")
+endif()
+# ASCENSION_PPU_IPRA (with ASCENSION_PPU_WB): src/recomp-ipra, made from src/recomp-wb by tools/ipra_patch.py: no
+# register goes through ctx or the guest stack that nobody reads there (whole-program liveness of the lifted code).
+#   python3 tools/ipra_patch.py --src src/recomp-wb --out src/recomp-ipra --elf <EBOOT.ELF>
+# To be made again after every change of src/recomp-wb. Another control flow: a PGO profile of recomp-wb does not fit.
+# ASCENSION_PPU_IPRA_POISON: the checking build, what was dropped is filled with recognisable values (tools/ppu_ipra.h).
+option(ASCENSION_PPU_IPRA "Lifted PPU code from src/recomp-ipra (tools/ipra_patch.py; needs ASCENSION_PPU_WB)" OFF)
+option(ASCENSION_PPU_IPRA_POISON "src/recomp-ipra with poison for every dropped store" OFF)
+if(ASCENSION_PPU_IPRA)
+    if(NOT ASCENSION_PPU_WB)
+        message(FATAL_ERROR "ASCENSION_PPU_IPRA needs ASCENSION_PPU_WB=ON (it is made from src/recomp-wb)")
+    endif()
+    file(GLOB _ipra_wb "${CMAKE_CURRENT_SOURCE_DIR}/src/recomp-wb/*.cpp")
+    foreach(_f IN LISTS _ipra_wb)
+        get_filename_component(_n "${_f}" NAME)
+        if("${_f}" IS_NEWER_THAN "${CMAKE_CURRENT_SOURCE_DIR}/src/recomp-ipra/${_n}")
+            message(FATAL_ERROR "src/recomp-ipra/${_n} is missing or older than src/recomp-wb's: run tools/ipra_patch.py")
+        endif()
+    endforeach()
+    set(RECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/recomp-ipra")
 endif()
 get_filename_component(RECOMP_DIR "${RECOMP_DIR}" ABSOLUTE)
 
@@ -168,14 +188,11 @@ set(ASCENSION_PGO_PROFILE "" CACHE FILEPATH "Merged .profdata for ASCENSION_PGO=
 # indirect-call targets and memcpy sizes; less slow-down than the front end's) and the title's own profile runtime
 # (ps5.cmake: ps5/pgo/, the SDK has no compiler-rt profile library), written to /data/GOWA/pgo by the lab's
 # "pgo dump" and every GOWA_PGO_AUTO seconds. USE is -fprofile-use (it reads either kind of profile).
-# The PS4 eboot (GOWA_PS4, PS4 v00.22) the same way: the same runtime (GOWA_PGO_RT_DIR, below at the PS4 target) and
-# the same lab command; its counters go to /data/GOWA/pgo on the PS4. GOWA_PS5_PGO_GEN names the instrumented build
-# on either console.
-if((GOWA_PS5 OR GOWA_PS4) AND ASCENSION_PGO STREQUAL "GEN")
+if(GOWA_PS5 AND ASCENSION_PGO STREQUAL "GEN")
     add_compile_options(-fprofile-generate)
     add_compile_definitions(GOWA_PS5_PGO_GEN=1)
-    message(STATUS "PGO: instrumented console build (ps5/pgo runtime)")
-elseif((GOWA_PS5 OR GOWA_PS4) AND ASCENSION_PGO STREQUAL "CSGEN")
+    message(STATUS "PGO: instrumented PS5 build (ps5/pgo runtime)")
+elseif(GOWA_PS5 AND ASCENSION_PGO STREQUAL "CSGEN")
     # Context-sensitive PGO's second training build (optional): optimised with ASCENSION_PGO_PROFILE, then
     # instrumented again after inlining; its .profraw files merge with that profile into the final one.
     if(NOT EXISTS "${ASCENSION_PGO_PROFILE}")
@@ -184,15 +201,15 @@ elseif((GOWA_PS5 OR GOWA_PS4) AND ASCENSION_PGO STREQUAL "CSGEN")
     add_compile_options("-fprofile-use=${ASCENSION_PGO_PROFILE}" -fcs-profile-generate -Wno-backend-plugin
                         -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-profile-instr-missing)
     add_compile_definitions(GOWA_PS5_PGO_GEN=1)
-    message(STATUS "PGO: context-sensitive instrumented console build on ${ASCENSION_PGO_PROFILE}")
-elseif((GOWA_PS5 OR GOWA_PS4) AND ASCENSION_PGO STREQUAL "USE")
+    message(STATUS "PGO: context-sensitive instrumented PS5 build on ${ASCENSION_PGO_PROFILE}")
+elseif(GOWA_PS5 AND ASCENSION_PGO STREQUAL "USE")
     if(NOT EXISTS "${ASCENSION_PGO_PROFILE}")
         message(FATAL_ERROR "ASCENSION_PGO=USE needs ASCENSION_PGO_PROFILE (a merged .profdata)")
     endif()
     # -Wno-backend-plugin: IR PGO's word for a function whose shape changed since the profile
     add_compile_options("-fprofile-use=${ASCENSION_PGO_PROFILE}" -Wno-backend-plugin
                         -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-profile-instr-missing)
-    message(STATUS "PGO: optimising the console build with ${ASCENSION_PGO_PROFILE}")
+    message(STATUS "PGO: optimising the PS5 build with ${ASCENSION_PGO_PROFILE}")
 elseif(CMAKE_C_COMPILER_ID MATCHES "Clang" AND ASCENSION_PGO STREQUAL "GEN")
     add_compile_options(-fprofile-instr-generate)
     add_compile_definitions(PS3_PGO_GEN=1)
@@ -270,28 +287,6 @@ set(PS3RECOMP_SCAFFOLD
 set(SPU_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/spu" CACHE PATH
     "Directory holding the lifted SPU images (<SPU_DIR>/<image>/spu_recomp.c)")
 option(PORT_ENABLE_SPU "Compile and register the title's lifted SPU images" ON)
-# ASCENSION_SPU_WB: the write-back SPU lift made by scripts/relift-spu-wb.sh into src/spu-wb (plain lift -> hooks ->
-# ps3kit/tools/spu_regpass.py --mode wbl): a lifted function's registers reach ctx->gpr only where ctx is handed out
-# (calls, channel ops, hooks), at its exits and at the interrupt exit of its back edges. Same results as src/spu.
-# The tree is checked here (spu_regpass.py --check): a hook added after its register pass is a configure error.
-option(ASCENSION_SPU_WB "Lifted SPU code from src/spu-wb (scripts/relift-spu-wb.sh)" OFF)
-set(_edge_hle_merged "edge_hle_merged.c")
-if(ASCENSION_SPU_WB AND PORT_ENABLE_SPU)
-    set(SPU_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/spu-wb")
-    set(_edge_hle_merged "edge_hle_merged_wb.c")
-    if(NOT EXISTS "${SPU_DIR}/jobmod_7868e9b847d1_e6D98/spu_recomp.c")
-        message(FATAL_ERROR "ASCENSION_SPU_WB: no lift in ${SPU_DIR} (run scripts/relift-spu-wb.sh)")
-    endif()
-    find_package(Python3 COMPONENTS Interpreter REQUIRED)
-    execute_process(
-        COMMAND "${Python3_EXECUTABLE}" "${PS3RECOMP_DIR}/tools/spu_regpass.py" --check "${SPU_DIR}"
-        RESULT_VARIABLE _spuwb_rc OUTPUT_VARIABLE _spuwb_out ERROR_VARIABLE _spuwb_out
-        OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
-    if(NOT _spuwb_rc EQUAL 0)
-        message(FATAL_ERROR "ASCENSION_SPU_WB: ${SPU_DIR} fails spu_regpass.py --check (relift it):\n${_spuwb_out}")
-    endif()
-    message(STATUS "Lifted SPU (wb): ${_spuwb_out}")
-endif()
 
 set(SPU_SOURCES "")
 if(PORT_ENABLE_SPU)
@@ -309,53 +304,6 @@ if(PORT_ENABLE_SPU)
         # Native replacements of lifted SPU functions and their recorder
         # (host/spu/spu_fnrec.h, tools/spu_wrap.py): built like lifted code.
         file(GLOB SPU_HOST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/host/spu/*.c")
-        # one EDGE_HLE merged copy: edge_hle_merged.c from src/spu, edge_hle_merged_wb.c from src/spu-wb
-        list(FILTER SPU_HOST_SOURCES EXCLUDE REGEX "/edge_hle_merged(_wb)?\\.c$")
-        # The lift-derived files below are made from YOUR lift at configure and are git-ignored: nothing translated
-        # from the game is kept in this repository.
-        find_package(Python3 COMPONENTS Interpreter QUIET)
-        # The SCREAM audio modules' indirect-branch loops (edge_gowa/ibl_*.h) and General6's noise body
-        # (edge_gowa/nz_0be5cb89a80c_gen.h): native code generated from the lifted functions
-        # (host/spu/edge_gowa/tests/gen_ibloop.py, gen_nz.py; tests/run_ibloops.sh and run_nz.sh check them).
-        set(_eg "${CMAKE_CURRENT_SOURCE_DIR}/host/spu/edge_gowa")
-        set(_plain_spu "${CMAKE_CURRENT_SOURCE_DIR}/src/spu")
-        set(_ibl_sa_mod "jobmod_31107645db58_e16A80")
-        set(_ibl_sm_mod "jobmod_3a88c1cb87a9_e11A08")
-        set(_ibl_sa_fn 00019E80 0001A300 0001F000 0001F140 0001A100 0001A740 00019340 0001EE40 00019500 000196C0)
-        set(_ibl_sm_fn 00014500 00014080 00014E40 00013F00 0001A1C0 0001A080 00014B80 00014280 00019EC0)
-        foreach(_ibl sa sm)
-            if(_ibl STREQUAL "sa")
-                set(_m "${_ibl_sa_mod}")
-                set(_fns ${_ibl_sa_fn})
-                set(_h "ibl_31107645db58.h")
-            else()
-                set(_m "${_ibl_sm_mod}")
-                set(_fns ${_ibl_sm_fn})
-                set(_h "ibl_3a88c1cb87a9.h")
-            endif()
-            if(EXISTS "${_plain_spu}/${_m}/spu_recomp.c" AND Python3_Interpreter_FOUND)
-                execute_process(
-                    COMMAND "${Python3_EXECUTABLE}" "${_eg}/tests/gen_ibloop.py" header "${_plain_spu}/${_m}/spu_recomp.c"
-                            "${_m}" "ibl_${_ibl}" ${_fns}
-                    OUTPUT_FILE "${_eg}/${_h}.tmp" RESULT_VARIABLE _ibl_rc ERROR_VARIABLE _ibl_err)
-                if(NOT _ibl_rc EQUAL 0)
-                    message(FATAL_ERROR "edge_gowa/${_h} could not be made from the lift: ${_ibl_err}")
-                endif()
-                configure_file("${_eg}/${_h}.tmp" "${_eg}/${_h}" COPYONLY)
-                file(REMOVE "${_eg}/${_h}.tmp")
-            endif()
-        endforeach()
-        if(EXISTS "${_plain_spu}/jobmod_0be5cb89a80c_e41E8/spu_recomp.c" AND Python3_Interpreter_FOUND)
-            execute_process(
-                COMMAND "${Python3_EXECUTABLE}" "${_eg}/tests/gen_nz.py"
-                        "${_plain_spu}/jobmod_0be5cb89a80c_e41E8/spu_recomp.c" "${_eg}/nz_0be5cb89a80c_gen.h.tmp"
-                RESULT_VARIABLE _nz_rc OUTPUT_QUIET ERROR_VARIABLE _nz_err)
-            if(NOT _nz_rc EQUAL 0)
-                message(FATAL_ERROR "edge_gowa/nz_0be5cb89a80c_gen.h could not be made from the lift: ${_nz_err}")
-            endif()
-            configure_file("${_eg}/nz_0be5cb89a80c_gen.h.tmp" "${_eg}/nz_0be5cb89a80c_gen.h" COPYONLY)
-            file(REMOVE "${_eg}/nz_0be5cb89a80c_gen.h.tmp")
-        endif()
         list(APPEND SPU_SOURCES ${SPU_HOST_SOURCES})
         # EDGE_HLE (host/spu/edge_hle.h): host/spu/edge_hle_merged.c is a copy of module 218's lift, hooks included,
         # made by tools/edge_hle_gen.py. Made again here at every configure, so a lift changed since (relifted, or
@@ -369,7 +317,6 @@ if(PORT_ENABLE_SPU)
             if(Python3_Interpreter_FOUND)
                 execute_process(
                     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/edge_hle_gen.py" "${SPU_DIR}"
-                            -o "host/spu/${_edge_hle_merged}"
                     RESULT_VARIABLE _ehg_rc OUTPUT_VARIABLE _ehg_out ERROR_VARIABLE _ehg_out
                     OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
             endif()
@@ -381,20 +328,6 @@ if(PORT_ENABLE_SPU)
                 set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/host/spu/edge_hle.c"
                              APPEND PROPERTY COMPILE_DEFINITIONS EDGE_HLE_STALE=1)
             endif()
-        endif()
-        # No merged copy at all (no lift of module 218, no python3): an empty table, EDGE_HLE stays off.
-        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/host/spu/edge_hle.c")
-            if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/host/spu/${_edge_hle_merged}")
-                file(WRITE "${CMAKE_CURRENT_SOURCE_DIR}/host/spu/${_edge_hle_merged}"
-                     "/* Made by CMakeLists.txt: no lift to merge (EDGE_HLE stays off). */\n"
-                     "#include \"edge_hle.h\"\n"
-                     "const edge_hle_stub g_edge_hle_stubs[] = { { 0, 0, 0 } };\n"
-                     "const int g_edge_hle_nstubs = 0;\nconst int g_edge_hle_nfuncs = 0;\n"
-                     "const char g_edge_hle_src_hash[] = \"none\";\n")
-                set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/host/spu/edge_hle.c"
-                             APPEND PROPERTY COMPILE_DEFINITIONS EDGE_HLE_STALE=1)
-            endif()
-            list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/host/spu/${_edge_hle_merged}")
         endif()
         # Extra native SPU sources for a private build (;-separated full paths).
         set(ASCENSION_EXTRA_SPU_SOURCES "" CACHE STRING "Extra native SPU sources (;-separated)")
@@ -716,6 +649,25 @@ if(ASCENSION_PPU_VM_FAST)
     endif()
     string(APPEND PPU_OLD_MEM ";-DPPU_VM_FAST=1")
 endif()
+# ASCENSION_PPU_VM_BARE (with ASCENSION_PPU_VM_FAST, v00.95): no address tests on the lifted code's guest accesses (ppu_vm_fast.h).
+option(ASCENSION_PPU_VM_BARE "Lifted PPU code's guest loads as one MOVBE each (needs ASCENSION_PPU_VM_FAST)" OFF)
+if(ASCENSION_PPU_VM_BARE)
+    if(NOT ASCENSION_PPU_VM_FAST)
+        message(FATAL_ERROR "ASCENSION_PPU_VM_BARE needs ASCENSION_PPU_VM_FAST=ON")
+    endif()
+    string(APPEND PPU_OLD_MEM ";-DPPU_VM_BARE=1")
+endif()
+# ASCENSION_PPU_ICALL_INLINE (with ASCENSION_PPU_VM_FAST, v01.01): each indirect call of the lifted code probes the
+# dispatcher's table and makes its own call (ps3kit/runtime/ppu/ppu_icall_inline.h) instead of the one jump in
+# ps3_indirect_call. Same calls. It changes the control flow of every function with an indirect call, so a PGO profile
+# recorded without it does not fit them (and the other way round): switch it together with a new recording.
+option(ASCENSION_PPU_ICALL_INLINE "Lifted PPU code: indirect calls at their sites (new PGO recording needed)" ${_ppu_tls_default})
+if(ASCENSION_PPU_ICALL_INLINE AND ASCENSION_PPU_VM_FAST AND ASCENSION_PPU_TRAMP_CTX AND ASCENSION_PPU_DISPATCH_TLS1)
+    string(APPEND PPU_OLD_MEM ";-DPPU_ICALL_INLINE=1")
+endif()
+if(ASCENSION_PPU_IPRA AND ASCENSION_PPU_IPRA_POISON)
+    string(APPEND PPU_OLD_MEM ";-DPPU_IPRA_POISON=1")
+endif()
 # The register-cached lift needs clang's loop peeling off: with the PGO
 # profile, clang 19's LoopUnrollPass never finishes peeling some of its loops
 # (func_00461AF0: >15 min, 2.6 GB, 1 s without -fprofile-instr-use or with this).
@@ -764,34 +716,6 @@ if(GOWA_PS4)
     # The live renderer's D3D12: vkd3d on RADV, DXGI on VideoOut (ps4-kit gpu/ps4_d3d12.c)
     if(PS3RECOMP_VKD3D)
         ps4_kit_link_vkd3d(${PROJECT_NAME})
-    endif()
-    # ASCENSION_PGO=GEN/CSGEN (PS4 v00.22): the PS5's profile runtime (compiler-rt's core + gowa_pgo.c, not
-    # instrumented itself; -U__ORBIS__: compiler-rt would shim getenv/setenv/fork for Sony's PS4 SDK, which the kit's
-    # libc has). The kit's link script leaves every section it does not name to lld, which puts it past the data
-    # segment's file image: the profile's data, counters and names go into .data instead, with the __start_/__stop_
-    # bounds the runtime reads (lld makes those only for sections it places itself).
-    if(ASCENSION_PGO STREQUAL "GEN" OR ASCENSION_PGO STREQUAL "CSGEN")
-        set(GOWA_PGO_RT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../pgo" CACHE PATH "The profile runtime (the repository's pgo/)")
-        file(GLOB _pgo_rt "${GOWA_PGO_RT_DIR}/compiler-rt/*.c")
-        if(NOT _pgo_rt OR NOT EXISTS "${GOWA_PGO_RT_DIR}/gowa_pgo.c")
-            message(FATAL_ERROR "ASCENSION_PGO=${ASCENSION_PGO}: no profile runtime in GOWA_PGO_RT_DIR=${GOWA_PGO_RT_DIR}")
-        endif()
-        list(APPEND _pgo_rt "${GOWA_PGO_RT_DIR}/gowa_pgo.c")
-        target_sources(${PROJECT_NAME} PRIVATE ${_pgo_rt})
-        set_source_files_properties(${_pgo_rt} PROPERTIES
-            COMPILE_OPTIONS "-std=gnu11;-U__ORBIS__;-fno-profile-generate;-fno-profile-use;-w"
-            INCLUDE_DIRECTORIES "${GOWA_PGO_RT_DIR}/compiler-rt")
-        file(READ "${PS4_LINK_SCRIPT}" _pgo_ld)
-        if(NOT _pgo_ld MATCHES "__llvm_prf_cnts")
-            set(_pgo_secs "")
-            foreach(sec __llvm_prf_data __llvm_prf_cnts __llvm_prf_names __llvm_prf_bits __llvm_prf_vns
-                        __llvm_prf_vtab __llvm_prf_vnds __llvm_covinit)
-                string(APPEND _pgo_secs "\n\t\t. = ALIGN(8); __start_${sec} = .; KEEP(*(${sec})) __stop_${sec} = .;")
-            endforeach()
-            string(REPLACE "*(.data .data.*)" "*(.data .data.*)${_pgo_secs}" _pgo_ld "${_pgo_ld}")
-            file(WRITE "${PS4_LINK_SCRIPT}" "${_pgo_ld}")
-        endif()
-        message(STATUS "PGO: PS4 profile runtime from ${GOWA_PGO_RT_DIR}, its sections in .data (${PS4_LINK_SCRIPT})")
     endif()
     ps4_kit_app(${PROJECT_NAME})
 endif()

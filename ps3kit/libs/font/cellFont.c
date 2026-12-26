@@ -8,6 +8,7 @@
 
 #include "cellFont.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_read/vm_write: guest EA -> host */
+#include "../../runtime/spu/tex_swatch.h"   /* tex_swatch_wrote: a write through a host pointer (LD_TEX_SWATCH) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -589,6 +590,8 @@ s32 cellFontRenderCharGlyphImage(CellFont* font, u32 code,
                 }
             }
         }
+        if (hs.widthByte > 0 && hs.height > 0)   /* LD_TEX_SWATCH: the surface the glyph is in */
+            tex_swatch_wrote((u32)(hs.buffer - vm_base), (uint64_t)hs.widthByte * (u32)hs.height);
 
         stbtt_FreeBitmap(bitmap, NULL);
 

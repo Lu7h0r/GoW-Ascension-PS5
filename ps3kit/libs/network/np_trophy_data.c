@@ -28,6 +28,7 @@
 extern const char* ppu_vfs_root;
 
 void (*g_np_trophy_sound_hook)(int id, char grade) = 0;
+void (*g_np_trophy_state_hook)(int count, const char* grade, const unsigned char* hidden, const unsigned long long* unix_time) = 0;
 
 static struct {
     int tried, n, plat;

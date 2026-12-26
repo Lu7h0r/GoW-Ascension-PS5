@@ -18,14 +18,13 @@
  * Words of the planes and boxes nothing depends on (word 0, fsm's mask, and the rest) can be anything. Stops too at a
  * pending SPU interrupt and after 0x10000 passes.
  * tests/test_bf_4048.c checks it against the lifted function (copied out of the lift by tests/gen_ref_r2.py), every
- * register and the whole local store (tests/run_bf_4048.sh). At the user's save (v00.34) the loop was 70 of 0x4048's 78
+ * register and the whole local store (tests/run_bf_4048.sh). At the test save (v00.34) the loop was 70 of 0x4048's 78
  * samples. */
 #ifndef GOWA_BF_00004048_H
 #define GOWA_BF_00004048_H
-#include "../gowa_avx2_emu.h"   /* PS4 v00.22: GOWA_AVX2/GOWA_FMA, the AVX2/FMA intrinsics on the Jaguar */
 #include <stdint.h>
 
-#if defined(GOWA_AVX2) && defined(SPU_ASSUME_SPU_FP) && defined(SPU_XFLOAT_RESULT_CHECK) && \
+#if defined(__AVX2__) && defined(SPU_ASSUME_SPU_FP) && defined(SPU_XFLOAT_RESULT_CHECK) && \
     !defined(SPU_XFLOAT_APPROX) && SPU_H2
 #include <immintrin.h>
 #ifndef BF_4048_CAP

@@ -326,6 +326,7 @@ extern "C" int  rsx_null_backend_pump_messages(void);
 #endif
 extern "C" void cellGcm_rsx_process_fifo(void);   /* cellGcmSys.c: drain get->put */
 extern "C" void cellGcm_fifo_kick_wait(unsigned ms); /* idle wait, woken by a kick */
+extern "C" int  cellGcm_park_notice_wait(double max_us); /* GOWA_PARK_NOTICE: standing on a park, watch its word */
 extern "C" int  cellGcm_fifo_pace_wait(double w_us, double tick_us); /* GCM_PACE_PRECISE: a capped flip due first */
 extern "C" void cellGcm_pace_note_tick_past(double past_us, int precise); /* [pace]: a wait that ran past its vblank tick */
 extern "C" unsigned cellGcm_flip_request_count(void);
@@ -580,10 +581,15 @@ static DWORD WINAPI vblank_ticker(LPVOID)
            * not moved), and the walker below lets the flip go on time. */
           wait_precise = cellGcm_fifo_pace_wait(w_us, tick_us);
           if (wait_precise) {}
-          else if (w_us >= 1000.0) cellGcm_fifo_kick_wait((unsigned)(w_us / 1000.0));
+          else if (cellGcm_park_notice_wait(s_poll_us < 4000.0 ? w_us : tick_us)) {}
           else {
-              const double end = t_us + (w_us > 0.0 ? w_us : 0.0);
-              do { cellGcm_fifo_kick_wait(0); SwitchToThread(); } while ((double)ps3_qpc_us() < end);
+              const double n_us = (double)ps3_qpc_us(), left = next_tick_us - n_us;   /* the notice wait has used some of it */
+              if (w_us > left) w_us = left;
+              if (w_us >= 1000.0) cellGcm_fifo_kick_wait((unsigned)(w_us / 1000.0));
+              else {
+                  const double end = n_us + (w_us > 0.0 ? w_us : 0.0);
+                  do { cellGcm_fifo_kick_wait(0); SwitchToThread(); } while ((double)ps3_qpc_us() < end);
+              }
           } }
         ULONGLONG now = GetTickCount64();
         /* LD_PSO_PRECOMPILE: the building screen, ten times a second, while

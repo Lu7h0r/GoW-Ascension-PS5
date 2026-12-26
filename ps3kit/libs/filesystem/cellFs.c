@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <errno.h>
 #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_write*: guest EA -> host */
+#include "../../runtime/spu/tex_swatch.h"   /* tex_swatch_wrote: a write through a host pointer (LD_TEX_SWATCH) */
 
 /* glibc's <sys/stat.h> exposes st_atime/st_mtime/st_ctime as macros that expand
  * to st_atim.tv_sec etc.  They collide with the identically named members of the
@@ -526,6 +527,7 @@ s32 cellFsRead(CellFsFd fd, void* buf, u64 nbytes, u64* nread)
          * which made this look handled -- but the file contents were being read
          * to a raw guest address interpreted as a host one, so nothing the
          * title loaded ever landed in guest memory. */
+        tex_swatch_wrote((uint32_t)(uintptr_t)buf, nbytes);   /* LD_TEX_SWATCH: on both sides of the read */
 #if defined(__ORBIS__)
         { /* LD_TEX_WATCH (ps4_vm.c): no page of the buffer write-protected while the kernel writes it */
           extern void ps4_vm_watch_io(uint32_t addr, uint64_t size, int begin);
@@ -536,9 +538,10 @@ s32 cellFsRead(CellFsFd fd, void* buf, u64 nbytes, u64* nread)
 #else
         bytes_read = (u64)fread(gptr(buf), 1, (size_t)nbytes, s_files[fd].host_fp);
 #endif
+        tex_swatch_wrote((uint32_t)(uintptr_t)buf, nbytes);
     }
 
-    { static int _n = 0;
+    { static unsigned _n = 0;
       if (_n++ < 32)
           { printf("[cellFs] Read(fd=%d, buf=0x%08X, %llu bytes) -> %llu", fd,
                    (uint32_t)(uintptr_t)buf,

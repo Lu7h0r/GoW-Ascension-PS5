@@ -24,6 +24,7 @@
 #include <time.h>
 #include "spu_context.h"
 #include "spu_iojrn.h"
+#include "occl_rdiag.h"
 #include "edge_hle.h"
 
 /* ---- what the runtime wants from the rest of the port (stubs) ---- */
@@ -32,7 +33,7 @@ uint32_t ppu_hle_inject_base = 0x2F000000u;
 uint8_t g_vm_page_bitmap[65536 / 8];
 uint32_t g_barrier_sync_watch;
 int g_cri_video_dma;
-void (*volatile g_occl_rdiag_fn)(uint32_t, uint32_t, int, uint32_t, uint32_t);
+occl_rdiag_line g_occl_rdiag_line;   /* g_occl_rdiag_fn */
 uint32_t g_spu_image_ls_start, g_spu_image_span, g_spu_image_src_ea;
 const spu_iojrn_rt* g_spu_iojrn_rt;
 __thread volatile unsigned g_spurs_pm_exited, g_spurs_pm_polls, g_wws_batch_gets;
@@ -46,6 +47,11 @@ static uint32_t s_park;
 const volatile uint32_t* cellGcm_park_ea_ptr(void) { return &s_park; }
 int edge_gpu_light_73e0(spu_context* ctx) { (void)ctx; return 0; }
 int edge_gpu_bin_a928(spu_context* ctx) { (void)ctx; return 0; }   /* hook A880/GPU (edge_gpu_light.c): the loop runs */
+int edge_gpu_nt_51d0(spu_context* ctx) { (void)ctx; return 0; }   /* and the hooks of edge_gpu_nt.c */
+int edge_gpu_nt_9080(spu_context* ctx) { (void)ctx; return 0; }
+int edge_gpu_nt_f538(spu_context* ctx) { (void)ctx; return 0; }
+int edge_gpu_nt_bbc8(spu_context* ctx) { (void)ctx; return 0; }
+volatile int g_ps3_tr_on; void ps3_tr_set_ovl(int o) { (void)o; }
 unsigned long long ps3_ms_now(void) { return 0; }
 unsigned long long ps3_qpc_us(void) { return 0; }
 uint16_t spu_ef_bits_take(uint32_t a) { (void)a; return 0; }

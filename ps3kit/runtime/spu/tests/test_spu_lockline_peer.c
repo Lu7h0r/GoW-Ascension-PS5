@@ -145,6 +145,11 @@ static int mem_is(uint32_t ea, uint8_t tag, uint32_t len)
     return 1;
 }
 
+/* The reservation and the pending event of a context whose event is masked are worked out when asked for
+ * (SPU_LL_SEQ, spu_coherency.c); with SPU_LL_SEQ=0 spu_coh_settle does nothing. */
+static int resv_held(spu_context* c) { spu_coh_settle(c); return c->resv_valid != 0; }
+static uint32_t events(spu_context* c) { spu_coh_settle(c); return c->event_status; }
+
 /* A context is reset rather than re-created: spu_coherency.c's table of
  * reserving contexts keys on the address and is never emptied, so reusing the
  * two keeps the test inside the eight slots it holds. */
@@ -172,8 +177,8 @@ static void test_putllc_breaks_peer(void)
     /* Both SPUs take the same line, exactly as five SPURS kernels do. */
     spu_atomic(&g_a, LSA_A, LINE_A, MFC_GETLLAR_CMD);
     spu_atomic(&g_b, LSA_B, LINE_A, MFC_GETLLAR_CMD);
-    CHECK(g_a.resv_valid == 1);
-    CHECK(g_b.resv_valid == 1);
+    CHECK(resv_held(&g_a));
+    CHECK(resv_held(&g_b));
 
     stage(&g_b, LSA_B, 0xB0, 128);
     spu_atomic(&g_b, LSA_B, LINE_A, MFC_PUTLLC_CMD);
@@ -183,17 +188,17 @@ static void test_putllc_breaks_peer(void)
     CHECK(mem_is(LINE_A, 0xB0, 128));
 
     TEST("...and raises SPU_EVENT_LR on the peer holding the line");
-    CHECK_EQ_U32(g_a.event_status & SPU_EVENT_LR, SPU_EVENT_LR);
+    CHECK_EQ_U32(events(&g_a) & SPU_EVENT_LR, SPU_EVENT_LR);
     CHECK(g_spu_lr_raise == raised + 1);
 
     TEST("...and drops the peer's reservation");
-    CHECK(g_a.resv_valid == 0);
+    CHECK(!resv_held(&g_a));
 
     /* The committer consumed its reservation; hardware does not report that as
      * a loss, so it takes no event of its own. */
     TEST("...and does not raise a self-LR on the committer");
-    CHECK_EQ_U32(g_b.event_status & SPU_EVENT_LR, 0);
-    CHECK(g_b.resv_valid == 0);
+    CHECK_EQ_U32(events(&g_b) & SPU_EVENT_LR, 0);
+    CHECK(!resv_held(&g_b));
 
     /* The whole point of the event: the peer's own commit has to lose. */
     TEST("the peer's PUTLLC then fails and writes nothing");
@@ -218,8 +223,8 @@ static void test_failed_putllc_is_quiet(void)
     stage(&g_b, LSA_B, 0xB0, 128);
     spu_atomic(&g_b, LSA_B, LINE_A, MFC_PUTLLC_CMD);
     CHECK_EQ_U32(g_b.atomic_stat, 1);
-    CHECK_EQ_U32(g_a.event_status, 0);
-    CHECK(g_a.resv_valid == 1);
+    CHECK_EQ_U32(events(&g_a), 0);
+    CHECK(resv_held(&g_a));
     CHECK(g_spu_lr_raise == raised);
     CHECK_EQ_U32(g_guest_mem[LINE_A + 8], 0x5A);   /* nothing was committed */
 }
@@ -237,8 +242,8 @@ static void test_putlluc_breaks_peer(void)
     TEST("a peer's PUTLLUC raises SPU_EVENT_LR and drops the reservation");
     stage(&g_b, LSA_B, 0xB0, 128);
     spu_atomic(&g_b, LSA_B, LINE_A, MFC_PUTLLUC_CMD);
-    CHECK_EQ_U32(g_a.event_status & SPU_EVENT_LR, SPU_EVENT_LR);
-    CHECK(g_a.resv_valid == 0);
+    CHECK_EQ_U32(events(&g_a) & SPU_EVENT_LR, SPU_EVENT_LR);
+    CHECK(!resv_held(&g_a));
     CHECK(g_spu_lr_raise == raised + 1);
     CHECK(mem_is(LINE_A, 0xB0, 128));
 
@@ -258,8 +263,8 @@ static void test_putlluc_breaks_peer(void)
     TEST("a PUTLLUC over the issuer's own reservation reports it lost");
     stage(&g_b, LSA_B, 0xB0, 128);
     spu_atomic(&g_b, LSA_B, LINE_A, MFC_PUTLLUC_CMD);
-    CHECK_EQ_U32(g_b.event_status & SPU_EVENT_LR, SPU_EVENT_LR);
-    CHECK(g_b.resv_valid == 0);
+    CHECK_EQ_U32(events(&g_b) & SPU_EVENT_LR, SPU_EVENT_LR);
+    CHECK(!resv_held(&g_b));
     CHECK(g_spu_lr_raise == raised + 1);
 }
 
@@ -276,8 +281,8 @@ static void test_plain_put_breaks_peer(void)
     TEST("a peer's plain PUT into the reserved line raises SPU_EVENT_LR");
     stage(&g_b, LSA_B, 0xB0, 128);
     spu_put(&g_b, LSA_B, LINE_A, 128);
-    CHECK_EQ_U32(g_a.event_status & SPU_EVENT_LR, SPU_EVENT_LR);
-    CHECK(g_a.resv_valid == 0);
+    CHECK_EQ_U32(events(&g_a) & SPU_EVENT_LR, SPU_EVENT_LR);
+    CHECK(!resv_held(&g_a));
     CHECK(g_spu_lr_raise == raised + 1);
 
     TEST("...and the transfer itself still lands");
@@ -298,8 +303,8 @@ static void test_plain_put_breaks_peer(void)
     TEST("a 16-byte PUT into the tail of the reserved line raises it too");
     stage(&g_b, LSA_B, 0xC0, 16);
     spu_put(&g_b, LSA_B, LINE_A + 112, 16);
-    CHECK_EQ_U32(g_a.event_status & SPU_EVENT_LR, SPU_EVENT_LR);
-    CHECK(g_a.resv_valid == 0);
+    CHECK_EQ_U32(events(&g_a) & SPU_EVENT_LR, SPU_EVENT_LR);
+    CHECK(!resv_held(&g_a));
     CHECK(g_spu_lr_raise == raised + 1);
 }
 
@@ -313,16 +318,16 @@ static void test_plain_put_elsewhere_is_quiet(void)
     TEST("a PUT into a different line leaves the reservation alone");
     stage(&g_b, LSA_B, 0xB0, 128);
     spu_put(&g_b, LSA_B, LINE_B, 128);
-    CHECK_EQ_U32(g_a.event_status, 0);
-    CHECK(g_a.resv_valid == 1);
+    CHECK_EQ_U32(events(&g_a), 0);
+    CHECK(resv_held(&g_a));
     CHECK(g_spu_lr_raise == raised);
     CHECK(mem_is(LINE_B, 0xB0, 128));
 
     TEST("...and a PUT ending one byte short of it does too");
     stage(&g_b, LSA_B, 0xC0, 128);
     spu_put(&g_b, LSA_B, LINE_A - 128, 128);
-    CHECK_EQ_U32(g_a.event_status, 0);
-    CHECK(g_a.resv_valid == 1);
+    CHECK_EQ_U32(events(&g_a), 0);
+    CHECK(resv_held(&g_a));
     CHECK(g_spu_lr_raise == raised);
 }
 
@@ -339,8 +344,8 @@ static void test_wide_put_finds_the_reserved_line(void)
     TEST("a PUT spanning four lines raises once, for the reserved one");
     stage(&g_b, LSA_B, 0xB0, 0x200);
     spu_put(&g_b, LSA_B, LINE_D, 0x200);
-    CHECK_EQ_U32(g_a.event_status & SPU_EVENT_LR, SPU_EVENT_LR);
-    CHECK(g_a.resv_valid == 0);
+    CHECK_EQ_U32(events(&g_a) & SPU_EVENT_LR, SPU_EVENT_LR);
+    CHECK(!resv_held(&g_a));
     CHECK(g_spu_lr_raise == raised + 1);
 
     TEST("...and the whole span landed");
@@ -400,19 +405,19 @@ static void test_ack_keeps_a_concurrent_raise(void)
 
     TEST("the acknowledge cannot complete while the lock-line lock is held");
     CHECK(g_ack_done == 0);
-    CHECK_EQ_U32(g_a.event_status, ACK_TAG_EVENT);
+    CHECK_EQ_U32(events(&g_a), ACK_TAG_EVENT);
 
     /* The raise a peer's commit would make, under the lock that peer holds. */
     spu_coh_notify_write(LINE_A);
-    CHECK_EQ_U32(g_a.event_status, ACK_TAG_EVENT | SPU_EVENT_LR);
+    CHECK_EQ_U32(events(&g_a), ACK_TAG_EVENT | SPU_EVENT_LR);
 
     spu_lockline_unlock();
     pthread_join(t, NULL);
 
     TEST("the acknowledge clears what it asked for and keeps the raise");
     CHECK(g_ack_done == 1);
-    CHECK_EQ_U32(g_a.event_status, SPU_EVENT_LR);
-    CHECK(g_a.resv_valid == 0);
+    CHECK_EQ_U32(events(&g_a), SPU_EVENT_LR);
+    CHECK(!resv_held(&g_a));
 }
 
 /* ===========================================================================

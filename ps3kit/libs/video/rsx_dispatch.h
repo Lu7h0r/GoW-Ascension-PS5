@@ -213,6 +213,18 @@ static inline void rsx_dispatch_method_w2_inl(rsx_dispatch* rsx, u32 method, u32
     }
     rsx_dispatch_method_w2(rsx, method, arg);
 }
+/* W2_FRUN (rsx_fifo_run.h): what rsx_dispatch_method_w2 does with the first n registers, as tables. kind[i]: its
+ * rsx_dsp_kind_p entry (0 = PLAIN). note[i]: which counters move when the register's value changes, RSX_DSP_NOTE_*
+ * (all 0 while rsx_dsp_pso_epoch_on is 0). Returns 1 when rsx_dispatch_w2_nop_run / _const_run / _prog_run would take
+ * a packet of their form, 0 when they would not. The tables hold until rsx_dsp_table_rev moves: every function above
+ * that changes one of their sources moves it. */
+#define RSX_DSP_NOTE_PSO     1u   /* g_rsx_dsp_pso_epoch, g_rsx_dsp_pso_last */
+#define RSX_DSP_NOTE_STABLE  2u   /* g_rsx_dsp_pso_stable */
+#define RSX_DSP_NOTE_BIND    4u   /* g_rsx_dsp_bind_epoch, g_rsx_dsp_bind_last */
+#define RSX_DSP_NOTE_RASTER  8u   /* g_rsx_dsp_raster_epoch */
+#define RSX_DSP_NOTE_VPGEN  16u   /* g_rsx_dsp_vp_gen */
+extern unsigned rsx_dsp_table_rev;
+int rsx_dispatch_w2_export(u8* kind, u8* note, u32 n);
 
 
 /* ---- decoded state getters -------------------------------------------- */

@@ -217,7 +217,7 @@ def decrypt_disc_eboot(bin_, iso=''):
 
 def original_eboot_candidates(root, usrdir):
     """Where a copy of the disc may keep the ORIGINAL EBOOT.BIN when PS3_GAME\\USRDIR\\EBOOT.BIN
-    is not it. Scene releases for old firmware (e.g. DUPLEX) put a small loader SELF (key
+    is not it. Some copies for old firmware put a small loader SELF (key
     revision 0x4, ~130 KB once decrypted) in USRDIR and the disc's own EBOOT.BIN in ORIG\\
     next to PS3_GAME (a player's copy, 2026-11-08). Only files that exist."""
     names = (root / 'ORIG' / 'EBOOT.BIN', root / 'ORIG' / 'PS3_GAME' / 'USRDIR' / 'EBOOT.BIN',
