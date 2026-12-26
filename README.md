@@ -225,17 +225,51 @@ the title with `ftp-deploy.py`, or run `scripts/ps5/ftp-chmod.py`.
 
 ## Thanks
 
-- **[BilalReloaded](https://github.com/bc160201983/GoW-Ascension-Recomp)** for the PC port that this is
-  built on, and **[sp00nznet](https://github.com/sp00nznet/ps3recomp)** for ps3recomp underneath it.
-- **[mihawk-99](https://github.com/mihawk-99/PS5_Vulkan)** for PS5_Vulkan, PS5_Mesa and the SDK fork: the
-  PS5's graphics driver.
-- **otavix010** (gow-ascension-pc) and **rigaz29** (Ascension-R) for native SPU routines that parts of this
-  port adapt.
-- **[ps5-payload-dev](https://github.com/ps5-payload-dev/sdk)** for the SDK, **WineHQ** for vkd3d, **Mesa** for
-  RADV, **AMD** for FidelityFX, and the **SMAA**, **FFmpeg** and **RPCS3** projects.
-- Everyone who keeps PS5 homebrew going.
+This port stands on the work of many people. Thank you to all of them.
 
-PS5 port by **iHaiDeeZ**.
+**The game's port**
+
+- **[BilalReloaded](https://github.com/bc160201983/GoW-Ascension-Recomp)** for the PC port that this one is built on.
+- **[otavix010](https://github.com/otavix010/gow-ascension-pc)** and **[arnaldolima1](https://github.com/arnaldolima1/gow-ascension-pc)**
+  for gow-ascension-pc, whose native geometry routines parts of this port adapt.
+- **[rigaz29](https://github.com/rigaz29/Ascension-R)**, [ESp3cter](https://github.com/ESp3cter) and [Xarishark](https://github.com/Xarishark) for Ascension-R and its native SPU routines.
+- **ZEROx** and **illusion** for the RPCS3 patches of the game, and **[FelipePrado0](https://github.com/FelipePrado0/SpartanPort)** for the look of the
+  PC launcher.
+
+**ps3recomp, the recompiler and runtime underneath**
+
+- **[Ned Heller (sp00nznet)](https://github.com/sp00nznet)**, who made [ps3recomp](https://github.com/sp00nznet/ps3recomp).
+- Its contributors: [Caner Saka](https://github.com/canersaka), [Jonathan Del Corpo](https://github.com/JonathanDC64), [sagemono](https://github.com/sagemono), [Paulo Adriano Alves](https://github.com/pauloadrianoalves), [gnome41](https://github.com/gnome41), [Lucas Picoli](https://github.com/LucasPicoli), [slushiimusic](https://github.com/slushiimusic), [lilbeefaroni](https://github.com/lilbeefaroni), [tomspilman](https://github.com/tomspilman), [Filedownloader-tech](https://github.com/Filedownloader-tech), [gabryboy12-ai](https://github.com/gabryboy12-ai), [André Brum](https://github.com/andrebrumdev), [Kurtisone](https://github.com/Kurtisone), [undecuple](https://github.com/undecuple), [robbe1912](https://github.com/robbe1912), [tekulvw](https://github.com/tekulvw), [Noah Peterson](https://github.com/NoahBPeterson), [erikomis](https://github.com/erikomis), [deucebucket](https://github.com/deucebucket), [bojogon7](https://github.com/bojogon7).
+  What each of them did is in [CONTRIBUTORS.md](ps3kit/CONTRIBUTORS.md).
+
+**PlayStation 5**
+
+- **[mihawk-99](https://github.com/mihawk-99/PS5_Vulkan)** for PS5_Vulkan and PS5_Mesa: the PS5's graphics driver.
+- **[John Törnblom](https://github.com/john-tornblom)** for the [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk), its ELF loader and its FTP server, and
+  the people who work on them too: [EchoStretch](https://github.com/EchoStretch), [LightningMods](https://github.com/LightningMods), [Cryptogenic](https://github.com/Cryptogenic), [buzzer-re](https://github.com/buzzer-re), [illusionyy](https://github.com/illusionyy), [flatz](https://github.com/flatz), [Gezine](https://github.com/Gezine).
+- **[drakmor](https://github.com/drakmor/ShadowMountPlus)** for ShadowMountPlus, and **[cptlamarca](https://github.com/cptlamarca/RecompTrophy)** for
+  RecompTrophy, which showed that a homebrew title can have its own trophies.
+
+**Graphics**
+
+- **Mesa** and its RADV driver: [Dave Airlie](https://github.com/airlied), Bas Nieuwenhuizen, [Samuel Pitoiset](https://github.com/hakzsam) and everyone at Mesa.
+- **WineHQ** for [vkd3d](https://gitlab.winehq.org/wine/vkd3d): Józef Kucia, Henri Verbeet, Conor McCarthy, Giovanni Mascellani, Francisco Casas and the
+  rest of its authors.
+- **AMD GPUOpen** for FidelityFX Super Resolution.
+- **SMAA**: [Jorge Jimenez](https://github.com/iryoku), Jose I. Echevarria, Belen Masia, Fernando Navarro and Diego Gutierrez.
+
+**Knowledge, sound, video and text**
+
+- **[RPCS3](https://github.com/RPCS3/rpcs3)**, the reference for how a PS3 behaves: [Nekotekina](https://github.com/Nekotekina), [kd-11](https://github.com/kd-11), [elad335](https://github.com/elad335), [Megamouse](https://github.com/Megamouse), [vlj](https://github.com/vlj), [RipleyTom](https://github.com/RipleyTom), [AniLeo](https://github.com/AniLeo), [DHrpcs3](https://github.com/DHrpcs3), [AlexAltea](https://github.com/AlexAltea)
+  and all its contributors. The **PS3 Developer wiki** for the rest.
+- **FFmpeg**, with Maxim Poliakovski and Benjamin Larsson for the ATRAC3 and ATRAC3+ decoders, and [Henrik Rydgård](https://github.com/hrydgard) and the
+  **PPSSPP** project for the standalone version used here.
+- [Sean Barrett](https://github.com/nothings) for the stb libraries, Sam Lantinga for SDL, Łukasz Dziedzic for the Lato font and Natanael Gama for Cinzel.
+- The **LLVM** project for the compiler.
+
+And everyone who plays, tests and reports problems, and who keeps PS5 homebrew going. Is a name missing or wrong? Please open an issue.
+
+PS5 port by **[iHaiDeeZ](https://github.com/iHaiDeeZ)**.
 
 ## License and disclaimer
 
