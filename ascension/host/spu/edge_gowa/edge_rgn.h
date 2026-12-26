@@ -35,11 +35,87 @@
 /* the stage driver (edge_gpu_light.c), GOWA_EDGE_NT */
 int edge_gpu_nt_51d0(spu_context* ctx);
 int edge_gpu_nt_9080(spu_context* ctx);
+/* the lab's joblog: when a job came to these places of the region (kind 9 of ps3_trace.h) */
+#ifndef RGN_TEST
+extern volatile int g_ps3_jl_on __attribute__((weak));
+static struct { const spu_context* ctx; uint32_t n, w[192]; } s_jm[8];   /* by context: the SPUs' numbers are not each their own */
+static uint32_t edge_rgn_slot(const spu_context* ctx)
+{
+    for (uint32_t i = 0; i < 8u; i++) if (__atomic_load_n(&s_jm[i].ctx, __ATOMIC_RELAXED) == ctx) return i;
+    for (uint32_t i = 0; i < 8u; i++) { const spu_context* z = 0; if (__atomic_compare_exchange_n(&s_jm[i].ctx, &z, ctx, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return i; }
+    return 8u;
+}
+static __attribute__((noinline, cold)) void edge_rgn_mark(const spu_context* ctx, uint32_t pc)
+{ const uint32_t i = edge_rgn_slot(ctx); if (i < 8u && s_jm[i].n < 96u) { uint32_t* w = &s_jm[i].w[2u * s_jm[i].n++]; w[0] = pc; w[1] = (uint32_t)__rdtsc(); } }
+#define EDGE_MARK_PC(p) ((p) == 0x4568 || (p) == 0x45AC || (p) == 0x4690 || (p) == 0x471C || (p) == 0x4838 || (p) == 0x8DA0 || (p) == 0x4928 || (p) == 0x496C || (p) == 0x4A30 || (p) == 0x4A5C \
+    || (p) == 0x4AA0 || (p) == 0x4F14 || (p) == 0x4F90 || (p) == 0x5328 || (p) == 0x533C || (p) == 0x5390 || (p) == 0x53B8 || (p) == 0xE4D0 || (p) == 0xE538 || (p) == 0x67C0 \
+    || (p) == 0x6858 || (p) == 0x6948 || (p) == 0x6A54 || (p) == 0x6A8C || (p) == 0x53E4 || (p) == 0x5418 || (p) == 0x54A0 || (p) == 0x5500 || (p) == 0x5538 || (p) == 0x5570 \
+    || (p) == 0x55C0 || (p) == 0x4B18 || (p) == 0x9128 || (p) == 0x91F8 || (p) == 0x9228 || (p) == 0xBB38 || (p) == 0xC628 || (p) == 0xC340 || (p) == 0xD158 || (p) == 0xC490 \
+    || (p) == 0xC9A8 || (p) == 0x5D68 || (p) == 0x84C0 || (p) == 0x9318 || (p) == 0x9360 || (p) == 0xB3D0 || (p) == 0xB2D0 || (p) == 0xB1A8 || (p) == 0x9458 || (p) == 0x9560 \
+    || (p) == 0x95B8 || (p) == 0x9678 || (p) == 0x9698 || (p) == 0x971C || (p) == 0x9758 || (p) == 0x9768 || (p) == 0x97CC || (p) == 0x9190 || (p) == 0x462C)
+#undef RGN_COV
+#define RGN_COV(pc) do { if (EDGE_MARK_PC(pc) && __builtin_expect(&g_ps3_jl_on && g_ps3_jl_on, 0)) edge_rgn_mark(ctx, pc); } while (0)
+#endif
+/* the index decompression: edge_idx.h, else the lifted function */
+#include "edge_idx.h"
+#ifdef EDGE_IDX
+#ifdef RGN_TEST
+static void (*edge_idx_seen)(const spu_context*);   /* the tests: what comes here */
+#endif
+static __attribute__((noinline)) void edge_idx_dcb0(spu_context* ctx)
+{
+#ifdef RGN_TEST
+    if (edge_idx_seen) edge_idx_seen(ctx);
+#endif
+    if (edge_idx_on() && edge_idx_run(ctx->ls, ctx->gpr[3]._u32[0] & SPU_LS_MASK, ctx->gpr[4]._u32[0])) { ctx->pc = ctx->gpr[0]._u32[0]; return; }
+    jobmod_7868e9b847d1_e6D98_spu_func_0000DCB0(ctx);
+}
+#define jobmod_7868e9b847d1_e6D98_spu_func_0000DCB0 edge_idx_dcb0
+#endif
 #include "edge_rgn_gen.h"
+#undef jobmod_7868e9b847d1_e6D98_spu_func_0000DCB0
 #if EDGE_NATIVE_CHECK
 #define EDGE_RGN_COMPARING() (g_edge_mode == 2)
 #else
 #define EDGE_RGN_COMPARING() 0
 #endif
-static int edge_rgn_44e0(spu_context* ctx) { return EDGE_RGN_COMPARING() ? 0 : ergn_run(ctx); }
+/* the lab's joblog (ps3_trace.h): what a job was given and how long it took. Its inputs' list is the last 176 bytes of its
+ * buffer set (0x11000 to 0x1CFFF or 0x1D000 to 0x28FFF, the one its matrixes are in). */
+extern volatile int g_ps3_jl_on __attribute__((weak));
+extern void ps3_jl_put(int kind, const uint32_t* w, uint32_t n) __attribute__((weak));
+extern uint8_t* vm_base;
+static __attribute__((noinline, cold)) int edge_rgn_logged(spu_context* ctx)
+{
+    uint32_t w[160]; uint32_t n = 0; const uint8_t* const ls = ctx->ls;
+#define JL_BE(p) __builtin_bswap32(*(const uint32_t*)(p))
+    const uint32_t mx = JL_BE(ls + 0x106F8) & SPU_LS_MASK, my = JL_BE(ls + 0x106FC) & SPU_LS_MASK, vb = JL_BE(ls + 0x106F4) & SPU_LS_MASK;
+    const uint32_t list = mx >= 0x1D000u ? 0x28F50u : 0x1CF50u, hole = JL_BE(ls + 0x10654);
+    w[n++] = ctx->spu_id; w[n++] = 0; w[n++] = 0; w[n++] = 0;   /* 1 its cycles, 2 its draw's index address, 3 the record's count */
+    for (uint32_t i = 14; i < 40; i++) w[n++] = JL_BE(ls + 0x10610 + 4 * i);
+    for (uint32_t i = 0; i < 44; i++) w[n++] = JL_BE(ls + list + 4 * i);
+    for (uint32_t i = 0; i < 16; i++) w[n++] = mx ? JL_BE(ls + mx + 4 * i) : 0;
+    for (uint32_t i = 0; i < 16; i++) w[n++] = my ? JL_BE(ls + my + 4 * i) : 0;
+    for (uint32_t i = 0; i < 40; i++) w[n++] = vb ? JL_BE(ls + (vb & 0x3FFF0u) + 4 * i) : 0;
+    w[n++] = mx; w[n++] = my; w[n++] = vb;
+#ifndef RGN_TEST
+    const uint32_t me = edge_rgn_slot(ctx); if (me < 8u) s_jm[me].n = 0; edge_rgn_mark(ctx, 0x44E0);
+#endif
+    const unsigned long long t0 = __rdtsc();
+    const int r = ergn_run(ctx);
+    w[1] = (uint32_t)(__rdtsc() - t0);
+    if (hole && vm_base) for (uint32_t i = 0; i < 116; i++) if (JL_BE(vm_base + hole + 4 * i) == 0x0008181Cu) { w[2] = JL_BE(vm_base + hole + 4 * i + 4); break; }
+    w[3] = w[4 + 22 - 14] ? JL_BE(ctx->ls + 0x10718) : 0xFFFFFFFFu;
+    ps3_jl_put(1, w, n);
+#ifndef RGN_TEST
+    edge_rgn_mark(ctx, 0xFFFF);
+    if (me < 8u) {
+    uint32_t m[6 + 192]; m[0] = ctx->spu_id; m[1] = w[1]; m[2] = w[4 + 19 - 14]; m[3] = w[4 + 34 - 14]; m[4] = w[3]; m[5] = w[4 + 22 - 14]; const uint32_t k = s_jm[me].n; memcpy(m + 6, s_jm[me].w, 8u * k); ps3_jl_put(9, m, 6u + 2u * k); __atomic_store_n(&s_jm[me].ctx, 0, __ATOMIC_RELEASE); }
+#endif
+    return r;
+}
+static int edge_rgn_44e0(spu_context* ctx)
+{
+    if (__builtin_expect(&g_ps3_jl_on && g_ps3_jl_on, 0) && ps3_jl_put) return edge_rgn_logged(ctx);
+    return EDGE_RGN_COMPARING() ? 0 : ergn_run(ctx);
+}
 #endif

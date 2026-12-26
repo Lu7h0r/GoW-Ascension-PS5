@@ -162,7 +162,10 @@ static struct {
 #define s_lookup_memo_shift (s_rm.lookup_memo_shift)
 #define s_lookup_memo_mask  (s_rm.lookup_memo_mask)
 #define s_ib_fast           (s_rm.ib_fast)
-#define s_ib_irq_fast       (s_rm.ib_irq_fast)
+/* SPU_IB_IRQ_FAST, the lab's "sw ibirq 0|1" (v01.05); read all the time, written never: a line of its own */
+struct spu_ib_sw { int irq; char pad[60]; };
+struct spu_ib_sw g_spu_ib_sw __attribute__((aligned(64)));
+#define s_ib_irq_fast       (g_spu_ib_sw.irq)
 #define s_ib_memo_reval     (s_rm.ib_memo_reval)
 #define s_wrch_tagupd       (s_rm.wrch_tagupd)
 #define s_dma_act_overflow  (s_rm.dma_act_overflow)
@@ -5736,7 +5739,7 @@ typedef struct {
     uint32_t gbucket;                                /* spu_rc_gen_bucket(ctx): the generation it holds for */
 } spu_ib_memo_ent;
 _Static_assert(sizeof(spu_ib_memo_ent) == 64, "one memo entry per cache line");
-#define SPU_IB_MEMO_SLOTS 256u                       /* power of two */
+#define SPU_IB_MEMO_SLOTS 256u                       /* power of two (1024: no faster, v01.05) */
 static SPU_TLS spu_ib_memo_ent t_ib_memo[SPU_IB_MEMO_SLOTS];
 /* s_ib_fast, s_ib_irq_fast (SPU_IB_IRQ_FAST, read by spu_ib_fast_init): s_rm */
 
@@ -5751,14 +5754,14 @@ static __attribute__((noinline)) int spu_ib_fast_init(void)
                    !getenv("SPU_IBCOV") && !getenv("SPU_POLLTRACE") && !getenv("YDKJ_POLTRACE") &&
                    !getenv("SPU_JOBTRACE") && !getenv("LBP_HLE_JOBDONE") && !getenv("SPU_JOBEXEC");
     s_ib_fast = on;
-    /* SPU_IB_IRQ_FAST=1 (default off; my-changes/spu-cg2, T4): the fast path
+    /* SPU_IB_IRQ_FAST (default on since v01.05, -0.09 ms a frame where the SPUs set it; =0: off): the fast path
      * also takes branches made while an interrupt's registers are saved
      * (irq_saved) with interrupts disabled -- the Wws job manager's handler
      * body, its command-dispatch jump tables. There the full resolver's only
      * extra step, spu_irq_regs_maybe_restore, returns 0 and changes nothing
      * (it acts only with int_enable set), so the answer is the same. An iret
      * (interrupts enabled again) still takes the full resolver. */
-    { const char* q = getenv("SPU_IB_IRQ_FAST"); s_ib_irq_fast = q && q[0] == '1'; }
+    { const char* q = getenv("SPU_IB_IRQ_FAST"); s_ib_irq_fast = !(q && q[0] == '0'); }
     return on;
 }
 

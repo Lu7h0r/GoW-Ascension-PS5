@@ -103,6 +103,9 @@ void rsx_live_draw_flush(void);
  * (labels, reports, references, flips, user commands, 2D writes, the end of
  * a pass). Returns at once when the queue is off or empty. */
 void rsx_live_draw_vtx_join(void);
+/* LD_VTX_HELP (rsx_vtx_help.h): a label the walker releases, written once the conversions before it are done. 1: it will
+ * be; 0: nothing is pending (any more), the caller writes it now. */
+int rsx_live_draw_label_later(uint32_t addr, uint32_t val);
 
 /* Present the given display buffer id (called from the flip path). */
 void rsx_live_draw_present(u32 buffer_id);

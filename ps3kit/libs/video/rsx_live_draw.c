@@ -97,6 +97,7 @@ volatile int g_w2_pkstats;
 volatile int g_w2_fifo, g_w2_fifo_verify, g_w2_fifo_act;
 int  ld_blit_ab(void) { return 0; }
 void rsx_live_draw_vtx_join(void) {}
+int rsx_live_draw_label_later(uint32_t addr, uint32_t val) { (void)addr; (void)val; return 0; }
 int  rsx_live_draw_w2_packet(u32 cls, u32 type, u32 method, u32 count, u32 dea0)
 { (void)cls; (void)type; (void)method; (void)count; (void)dea0; return 0; }
 int  rsx_live_draw_w2_nop(u32 count, u32 last_arg) { (void)count; (void)last_arg; return 0; }
@@ -644,6 +645,9 @@ typedef struct {
     u32 tw_gen;                /* LD_TEX_WATCH: watch generation when its pages were armed just before its last
                                 * hash; 0 = its last hash had no arming before it (no skip on the watch) */
     u32 tw_strikes;            /* LD_TEX_WATCH: checks that found its pages written but its content the same */
+    u32 bind_frame;            /* LD_TEX_BACK: the last frame it was bound in */
+    u32 born_frame;            /* the frame it was first decoded in */
+    u32 seen_frame;            /* the frame its source was last hashed in */
     u32 sw_ok, sw_sum, sw_frame;   /* LD_TEX_SWATCH: its last hash (made in sw_frame) is a baseline; its blocks'
                                     * written counts then */
 } texcache_t;
@@ -4165,6 +4169,7 @@ static void ld_fd_submitted(u64 v);                     /* they (and the current
 static void ld_hole_draw(u32 target, const u32* mrt, u32 n_mrt);   /* LD_HOLE_FILL */
 static void ld_ao_draw(u32 target, u32 zslot, const rsx_dsp_viewport* vp);   /* LD_AO (rsx_ao.inc) */
 static void ld_vx_join(void);
+static void ld_vh_join(void);         /* LD_VTX_HELP (rsx_vtx_help.h) */
 static int g_ld_oc_in_draw;           /* OCCL_MEASURE: a ZPASS query box is being translated */
 static volatile long g_ld_oc_tick;    /* OCCL_MEASURE: a [draws] window ended ([occl] follows it) */
 static void ld_oc_flush_hook(int present);   /* OCCL_MEASURE: ends/resolves the open query before Close */
@@ -4183,12 +4188,14 @@ void rsx_live_draw_vtx_join(void)
         g_ld_wb_sync_pending = 0;   /* first: ld_flush calls back in here */
         ld_flush(LD_FLUSH_READBACK);
     }
+    ld_vh_join();                      /* LD_VTX_HELP: its jobs do */
     if (!ld_vx_snap()) ld_vx_join();   /* LD_VTX_SNAP: the jobs no longer read guest memory */
     lrs_publish_pending();   /* LD_SPLIT: what is recorded goes to the recorder now (the walker may stop here) */
 }
 
 static void ld_vx_join(void)
 {
+    ld_vh_join();   /* LD_VTX_HELP */
     if (g_vx.workers <= 0) return;
     if (GetCurrentThreadId() != g_vx.producer) {
         /* A flush from another thread (a movie or debug path): wait for
@@ -4696,8 +4703,10 @@ static void ld_gt_begin(void)
     s_gt.open = 1;
 }
 /* Before the list's Close: its last timestamp and the pair's resolve; v = the value the flush will signal. */
+static void ld_jl_submit(u64 v);
 static void ld_gt_end(u64 v)
 {
+    if (__builtin_expect(g_ps3_jl_on, 0)) ld_jl_submit(v);   /* the lab's joblog */
     if (s_gp.on) ld_gp_end(v);   /* LD_GPU_PASS */
     if (s_gt.state <= 0 || !s_gt.open) return;
     const u32 p = s_gt.head % LD_GT_PAIRS;
@@ -4706,6 +4715,26 @@ static void ld_gt_end(u64 v)
     s_gt.fence[p] = v;
     s_gt.head++;
     s_gt.open = 0;
+}
+/* the lab's joblog: 5 a list handed over (its fence value), 6 its GPU start and end (ticks), 7 the fence seen at a value (a
+ * thread that looks every ~50 us, only while a log is taken), 8 the recorder's submit of it. */
+static DWORD WINAPI ld_jl_fence_thread(LPVOID u)
+{
+    (void)u; u64 last = 0;
+    for (;;) {
+        if (!g_ps3_jl_on || !g.fence) { Sleep(50); continue; }
+        const u64 v = g.fence->lpVtbl->GetCompletedValue(g.fence);
+        if (v != last) { const uint32_t w[1] = { (uint32_t)v }; ps3_jl_put(7, w, 1); last = v; }
+        const u64 t0 = ps3_qpc_us(); while (ps3_qpc_us() - t0 < 20u) _mm_pause();
+        Sleep(0);
+    }
+    return 0;
+}
+static void ld_jl_submit(u64 v)
+{
+    static volatile LONG started;
+    if (InterlockedCompareExchange(&started, 1, 0) == 0) { HANDLE t = CreateThread(NULL, 128u * 1024u, ld_jl_fence_thread, NULL, 0, NULL); if (t) CloseHandle(t); }
+    const uint32_t w[2] = { (uint32_t)v, g_ld_frames }; ps3_jl_put(5, w, 2);
 }
 /* The pairs whose fence has passed, oldest first, into busy_us. */
 static void ld_gt_collect(void)
@@ -4716,6 +4745,10 @@ static void ld_gt_collect(void)
         const u32 p = s_gt.tail % LD_GT_PAIRS;
         if (!s_gt.fence[p] || s_gt.fence[p] > done) break;
         const u64 t0 = s_gt.mapped[2u * p], t1 = s_gt.mapped[2u * p + 1u];
+        if (__builtin_expect(g_ps3_jl_on, 0)) {
+            const uint32_t w[5] = { (uint32_t)s_gt.fence[p], (uint32_t)t0, (uint32_t)(t0 >> 32), (uint32_t)t1, (uint32_t)(t1 >> 32) };
+            ps3_jl_put(6, w, 5);
+        }
         if (t1 > t0 && t1 - t0 < (u64)(1e6 / s_gt.us_per_tick)) s_gt.busy_us += (double)(t1 - t0) * s_gt.us_per_tick;
         s_gt.tail++;
     }
@@ -5924,6 +5957,17 @@ static int ld_tw_on(void)
     return s_ld_tw;
 }
 #include "rsx_tex_swatch.h"   /* LD_TEX_SWATCH: the same skip from the stores' own line marks, without page faults */
+/* v01.05, LD_TEX_BACK (default 1; the lab's "sw texback 0|1"): a texture that was not bound in the frame before is looked at
+ * at once, whatever LD_TEX_HASH_EVERY's turn says. An area that is loaded puts new pictures where old ones were: the first bind of
+ * a new one with the old one's address, size and format showed the old picture for up to LD_TEX_HASH_EVERY - 1 frames. The fog's
+ * volume (64x32x32, three copies in turn) was worse off: each copy is bound every third frame, so its turn came every 24th, and when
+ * the fog began to move one frame in three showed the old one for up to 0.4 s: a flicker.
+ * The colour-grading table is one of those (0x01AE6880 / 0x01B06880, two copies used in turn): its check could always fall
+ * on a frame that used the other copy, and one of the two stayed old for as long as that went on -- the whole picture
+ * then changed between two gradings from frame to frame. The fog volume's three copies had the same. */
+volatile int g_ld_tex_back = -1;
+unsigned long long g_ld_tex_young_changed;   /* changed within 60 frames of the first decode */
+unsigned long long g_ld_tex_back_n, g_ld_tex_back_changed;   /* such binds; those that found another picture */
 volatile long long g_ld_tex_audits, g_ld_tex_audit_changed;   /* LD_TEX_AUDIT rehashes; those that found new content */
 volatile long long g_ld_tex_verify_binds, g_ld_tex_verify_stale;   /* LD_TEX_VERIFY */
 volatile long long g_ld_tex_intraframe;   /* LD_TEX_INTRAFRAME rehashes forced within a frame */
@@ -6982,7 +7026,27 @@ static int ld_tex_dedup_on(void)
  * look into s_dd were for nothing: not made there. 0: made, as before; 2: made, and a match, which the above says
  * cannot be, is counted ([tex-swatch]'s window prints [tex-miss-crc]). Hosts with a write watch are as they were. */
 volatile int g_ld_tex_miss_crc = -1;
+/* v01.05, LD_TEX_DEDUP_POST (default 1; the lab's "sw texdup 0|1"): sharing (LD_TEX_DEDUP) on hosts without a write watch. What the
+ * watch told -- nothing wrote the source while it was decoded -- is asked of the source itself: its CRC once more after the
+ * decode. The same as before it: the picture is whole and may be shared from. Another: written meanwhile, never shared from,
+ * and the texture counts as one that changes, so its next bind looks at it again instead of LD_TEX_HASH_EVERY's turn. Chapter 20
+ * after its load: 11,658 new textures in two minutes, 10,655 of them pictures the cache held at another address. */
+volatile int g_ld_tex_dd_post = -1;
+static int ld_tex_dd_post(void)
+{
+    int m = g_ld_tex_dd_post;
+    if (m < 0) { const char* e = getenv("LD_TEX_DEDUP_POST"); g_ld_tex_dd_post = m = !(e && *e == '0'); }
+    return m;
+}
 static long long s_miss_crc_no, s_miss_crc_made, s_miss_crc_match;
+/* Once, at the device's creation: the CRC of every new texture is made (LD_TEX_MISS_CRC=0's way). Decided there and the rest in
+ * functions that are never inlined, so that texture_srv_slot keeps the shape its speed profile was recorded with. */
+static void ld_dd_post_init(void)
+{
+    if (ld_tex_dd_post() && !getenv("LD_TEX_MISS_CRC")) g_ld_tex_miss_crc = 0;
+    fprintf(stderr, "[tex-dedup] textures that moved are shared without a write watch (LD_TEX_DEDUP_POST): %s%c",
+            g_ld_tex_dd_post && g_ld_tex_miss_crc != 1 ? "on" : "off", 10);
+}
 static int ld_tex_miss_crc(void)   /* 1: make it */
 {
     int m = g_ld_tex_miss_crc;
@@ -6999,15 +7063,21 @@ static int ld_tex_dedup_verify_on(void)
     return on;
 }
 #include <nmmintrin.h>
-__attribute__((target("sse4.2"))) static u32 ld_crc32c(const u8* p, u32 n)
-{
-    unsigned long long c = 0xFFFFFFFFull;
-    u32 i = 0;
-    for (; i + 8 <= n; i += 8) { unsigned long long w; memcpy(&w, p + i, 8); c = _mm_crc32_u64(c, w); }
-    u32 c32 = (u32)c;
-    for (; i < n; i++) c32 = _mm_crc32_u8(c32, p[i]);
-    return ~c32;
-}
+/* LD_TEX_DEDUP's own check value: three CRC-32C chains over every third word (the instruction takes 3 cycles and one can
+ * start each cycle), made into one at the end. Only ever compared with its own values. Twice the same body: the one that is
+ * used once goes into texture_srv_slot, in the two-loop shape its speed profile was recorded with. */
+#define LD_DD_CRC_BODY                                                                                       \
+    unsigned long long a = 0xFFFFFFFFull, b = 0x9E3779B9ull, c = 0x7F4A7C15ull;                              \
+    u32 i = 0;                                                                                               \
+    for (; i + 24 <= n; i += 24) {                                                                           \
+        unsigned long long w[3]; memcpy(w, p + i, 24);                                                       \
+        a = _mm_crc32_u64(a, w[0]); b = _mm_crc32_u64(b, w[1]); c = _mm_crc32_u64(c, w[2]);                  \
+    }                                                                                                        \
+    u32 d = (u32)_mm_crc32_u64(_mm_crc32_u64(a, b | c << 32), n);                                            \
+    for (; i < n; i++) d = _mm_crc32_u8(d, p[i]);                                                            \
+    return ~d;
+__attribute__((target("sse4.2"))) static u32 ld_crc32c(const u8* p, u32 n) { LD_DD_CRC_BODY }
+__attribute__((target("sse4.2"), noinline)) static u32 ld_dd_crc(const u8* p, u32 n) { LD_DD_CRC_BODY }
 #define LD_DD_BITS 13u
 static u16 s_dd[1u << LD_DD_BITS];          /* description+content key -> entry index + 1 (checked on use) */
 static u8* s_dd_copy[MAX_TEXTURES];          /* LD_TEX_DEDUP_VERIFY: each entry's source bytes */
@@ -7020,6 +7090,28 @@ static u32 ld_dd_slot(const texcache_t* e)
     for (int i = 0; i < 9; i++) h = (h ^ f[i]) * 0x100000001B3ull;
     h ^= h >> 29; h *= 0xBF58476D1CE4E5B9ull; h ^= h >> 32;
     return (u32)(h >> (64u - LD_DD_BITS));
+}
+/* LD_TEX_DEDUP_POST: just decoded; the source once more. */
+__attribute__((noinline)) static void ld_dd_post_check(const rsx_dsp_texture* t, texcache_t* e)
+{
+    const u32 span = ld_tex_dd_post() ? texture_source_span(t) : 0u;
+    const u8* src = span ? guest_ptr(t->location, t->offset, span) : NULL;
+    if (src && ld_dd_crc(src, span) == e->content_crc) return;
+    e->crc_valid = 0;
+    if (!src) return;
+    s_dd_torn++;
+    e->dynamic_frame = g_ld_frames ? g_ld_frames : 1u;   /* looked at again at its next bind */
+}
+/* The five-second line. */
+__attribute__((noinline)) static void ld_dd_report(void)
+{
+    if (ld_tex_dd_post()) s_miss_crc_match = 0;   /* as it should be: no [tex-miss-crc] line */
+    { static long long bs, bt; static u32 bn2;   /* LD_TEX_DEDUP_POST */
+      if (s_dd_shared != bs || s_dd_torn != bt || s_dd_verify_bad)
+          if (bn2++ < 400) fprintf(stderr, "[tex-dedup] per 5s: %lld new textures shared with one at another address, %lld written "
+                                   "during their decode; in all %lld shares checked byte for byte, %lld wrong%c", s_dd_shared - bs,
+                                   s_dd_torn - bt, s_dd_verified, s_dd_verify_bad, 10);
+      bs = s_dd_shared; bt = s_dd_torn; }
 }
 static int ld_dd_same(const texcache_t* a, const texcache_t* b)
 {
@@ -7135,9 +7227,21 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
          * hash reads them whole from memory). There a texture whose content has not changed for 60 frames is
          * hashed only every n-th frame, staggered by its unit; a texture that changed in the last 60 frames is
          * hashed every frame as before. A write to a static texture is seen within n frames. */
+        if (g_ld_tex_back < 0) { const char* e = getenv("LD_TEX_BACK"); g_ld_tex_back = !(e && e[0] == '0'); }
+        const int tex_back = entry->bind_frame != g_ld_frames && g_ld_frames - entry->bind_frame > 1u;   /* LD_TEX_BACK */
+        entry->bind_frame = g_ld_frames;
+        /* ... and so is one first decoded less than 16 frames ago: an area that is still loading fills its textures after
+         * their first draw. Up to 4 MB of them a frame; past that they wait for their turn as the others do. */
+        int tex_young = 0;
+        if (g_ld_tex_back && refresh_enabled && entry->tex && entry->last_hash_frame != g_ld_frames && g_ld_frames - entry->born_frame < 16u) {
+            static u32 yf, yb;
+            if (yf != g_ld_frames) { yf = g_ld_frames; yb = 0; }
+            const u32 span = texture_source_span(t);
+            if (span <= 4u << 20 && yb + span <= 4u << 20) { yb += span; tex_young = 1; }
+        }
         { static int hev = -1;
           if (hev < 0) { const char* e = getenv("LD_TEX_HASH_EVERY"); hev = e ? atoi(e) : 1; if (hev < 1) hev = 1; }
-          if (hev > 1 && refresh_enabled && entry->tex && entry->last_hash_frame != g_ld_frames &&
+          if (hev > 1 && !((tex_back || tex_young) && g_ld_tex_back) && refresh_enabled && entry->tex && entry->last_hash_frame != g_ld_frames &&
               !ld_dirty_enabled() && (!entry->dynamic_frame || g_ld_frames - entry->dynamic_frame > 60u) &&
               ((g_ld_frames + i) % (u32)hev) != 0u) {
               entry->last_hash_frame = g_ld_frames;
@@ -7276,6 +7380,18 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
                                 texture_source_span(t), 10);
                 }
             }
+            if (tex_back) g_ld_tex_back_n++;
+            if (readable && hash != entry->content_hash) {   /* what changed, for [tex-back]: after a gap; soon after its first decode */
+                const u32 age = g_ld_frames - entry->born_frame;
+                if (tex_back) g_ld_tex_back_changed++;
+                if (age < 60u) g_ld_tex_young_changed++;
+                static unsigned said;
+                if ((tex_back || (age < 60u && !entry->dynamic_frame)) && (!entry->dynamic_frame || said < 60) && said++ < 200)
+                    fprintf(stderr, "[tex-back] frame %u: %u:0x%08X fmt 0x%02X %ux%u span %u: another picture %s (first decoded %u frames ago, last looked at %u ago)%c",
+                            g_ld_frames, t->location, t->offset, t->format & 0xFF, t->width, t->height, texture_source_span(t),
+                            tex_back ? "after a gap" : "while in use", age, g_ld_frames - entry->seen_frame, 10);
+            }
+            entry->seen_frame = g_ld_frames;
             if (readable && hash != entry->content_hash) {
                 g_ld_volume_reuse = t->dimension == 3 && ld_vol_reuse_enabled() ? entry->tex : NULL;
                 g_lds_tex_chg++;   /* LD_LOAD_STATS */
@@ -7429,6 +7545,7 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
     replacement.depth = t->depth;
     replacement.mipmaps = t->mipmaps;
     replacement.last_hash_frame = g_ld_frames;
+    replacement.bind_frame = replacement.born_frame = replacement.seen_frame = g_ld_frames;   /* LD_TEX_BACK */
     replacement.last_use_serial = ++g_ld_texture_use_serial;
     /* The IO generation its content is read under, taken before the hash: a
      * re-map during the decode still makes the next bind look again. */
@@ -7489,7 +7606,7 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
                                             t->location, t->offset, t->format & 0xFF, t->width, t->height, k - 1u, 10);
                             }
                         }
-                        if (!ld_dirty_enabled()) s_miss_crc_match++;   /* LD_TEX_MISS_CRC: cannot be */
+                        if (!ld_dirty_enabled()) s_miss_crc_match++;   /* LD_TEX_MISS_CRC: cannot be (but for LD_TEX_DEDUP_POST) */
                         if (ok) { o->tex->lpVtbl->AddRef(o->tex); dedup_tex = o->tex; }
                     }
                 }
@@ -7510,7 +7627,7 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
            * are newer than dirty_gen), but a key sharing it would keep the torn
            * picture. Without the write watch there is nothing to tell by. */
           if (replacement.crc_valid) {
-              if (!ld_dirty_enabled()) replacement.crc_valid = 0;
+              if (!ld_dirty_enabled()) ld_dd_post_check(t, &replacement);   /* LD_TEX_DEDUP_POST */
               else {
                   const u32 span = texture_source_span(t);
                   const u32 gnow = ld_dirty_sync(span ? guest_ptr(t->location, t->offset, span) : NULL, span);
@@ -16158,12 +16275,14 @@ static struct {
     ID3D12CommandAllocator* cur;                     /* the pool allocator g.list records on; NULL: g.alloc */
     u32 stamp;
     u64 lists_made, allocs_made;
+    int fresh;                                       /* v01.05: the allocator just handed out is new: no Reset of it in the ring */
 } s_fd;
 /* This frame's (graphics thread). */
 static struct {
     u64 parked, drawn, lost_cap, lost_closed, lost_fail, park_fail, gaveup;
     u64 wait_us, waits, max_wait_us, t0, ab0, ab1;
     u64 pipes, dups, retries, caps;
+    u64 make_us;                                     /* v01.05: spent getting allocators and lists for the parked draws */
 } s_fdf;
 static volatile LONG64 s_fd_helper_builds, s_fd_prog;   /* builds by the waiting flush's helper; one-off builds done */
 static volatile LONG s_fd_resolving;
@@ -16171,8 +16290,22 @@ static HANDLE s_fd_help_ev;
 /* PSO-HOLD: this frame's waits, what the builders did meanwhile (the [floor-zero] defer line's "builds" part) */
 static struct { u64 age_min, age_max, age_n, bn, ps_n, ps_us, vs_n, vs_us, cr_n, cr_us, help; } s_fdh;
 
+/* v01.05: the pool stays at this many allocators and lists, and is filled to it at the start (LD_FD_KEEP=<n>, 64-4096; 64: as
+ * before, nothing made ahead). A view seen for the first time parks 270-370 draws in each of two frames; with 64 kept, most of
+ * their lists were made there and then, one wait for the recording thread each. */
+static u32 ld_fd_keep(void)
+{
+    static u32 keep;
+    if (!keep) {
+        const char* e = getenv("LD_FD_KEEP");
+        const int v = e && *e ? atoi(e) : 640;
+        keep = v < 64 ? 64u : v > (int)LD_FD_MAX ? LD_FD_MAX : (u32)v;
+    }
+    return keep;
+}
 static ID3D12CommandAllocator* ld_fd_alloc_get(void)
 {
+    s_fd.fresh = 0;
     const u64 done = g.fence->lpVtbl->GetCompletedValue(g.fence);
     for (u32 k = 0; k < s_fd.n_pa; k++) {
         const u32 i = (s_fd.pa_next + k) % s_fd.n_pa;
@@ -16190,6 +16323,7 @@ static ID3D12CommandAllocator* ld_fd_alloc_get(void)
     s_fd.pa[s_fd.n_pa].a = a; s_fd.pa[s_fd.n_pa].fence = 0; s_fd.pa[s_fd.n_pa].busy = 1;
     s_fd.n_pa++;
     s_fd.allocs_made++;
+    s_fd.fresh = 1;
     return a;
 }
 static ID3D12GraphicsCommandList* ld_fd_list_get(ID3D12CommandAllocator* a)
@@ -16201,7 +16335,7 @@ static ID3D12GraphicsCommandList* ld_fd_list_get(ID3D12CommandAllocator* a)
         l->lpVtbl->Release(l);
     }
     l = NULL;
-    lrs_before_create_list();   /* LD_SPLIT: a list opens on a now; a's Reset may still be in the ring */
+    if (!s_fd.fresh) lrs_before_create_list();   /* LD_SPLIT: a list opens on a now; a's Reset may still be in the ring */
     if (FAILED(g.dev->lpVtbl->CreateCommandList(g.dev, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, a, NULL,
                                                 &IID_ID3D12GraphicsCommandList, (void**)&l)) || !l)
         return NULL;
@@ -16214,8 +16348,10 @@ static ID3D12GraphicsCommandList* ld_fd_list_get(ID3D12CommandAllocator* a)
 static int ld_fd_park(u32 slot, int indexed, u32 n, int ub_ok)   /* UBER2: + ub_ok */
 {
     if (s_fd.n >= LD_FD_MAX) { s_fdf.park_fail++; ld_oc_draw_lost(); return 0; }   /* (cannot happen: sink_end_impl flushes first) */
+    const u64 make0 = ld_pso_now_us();
     ID3D12CommandAllocator* a = ld_fd_alloc_get();
     ID3D12GraphicsCommandList* l = a ? ld_fd_list_get(a) : NULL;
+    s_fdf.make_us += ld_pso_now_us() - make0;
     if (!l) {
         for (u32 k = 0; a && k < s_fd.n_pa; k++) if (s_fd.pa[k].a == a) s_fd.pa[k].busy = 0;
         static unsigned said;
@@ -16239,29 +16375,68 @@ static int ld_fd_park(u32 slot, int indexed, u32 n, int ub_ok)   /* UBER2: + ub_
     return 1;
 }
 static ID3D12CommandList** ld_fd_lists(void) { return s_fd.sub; }
+/* v01.05: the pool made whole at the first submission, while the game still starts. A list opens on its new allocator and is
+ * closed at once; the allocator is reset when it is handed out, in order with that. */
+static void __attribute__((noinline)) ld_fd_fill(void)
+{
+    const u32 keep = ld_fd_keep();
+    if (keep <= 64u) return;
+    const u64 t0 = ld_pso_now_us();
+    u32 n = 0;
+    while (s_fd.n_pa < keep && s_fd.n_free_l < keep) {
+        ID3D12CommandAllocator* a = NULL;
+        ID3D12GraphicsCommandList* l = NULL;
+        if (FAILED(g.dev->lpVtbl->CreateCommandAllocator(g.dev, D3D12_COMMAND_LIST_TYPE_DIRECT, &IID_ID3D12CommandAllocator,
+                                                         (void**)&a)) || !a) break;
+        if (FAILED(g.dev->lpVtbl->CreateCommandList(g.dev, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, a, NULL,
+                                                    &IID_ID3D12GraphicsCommandList, (void**)&l)) || !l) { a->lpVtbl->Release(a); break; }
+        l = lrs_wrap_list(l);
+        l->lpVtbl->Close(l);
+        s_fd.pa[s_fd.n_pa].a = a; s_fd.pa[s_fd.n_pa].fence = 0; s_fd.pa[s_fd.n_pa].busy = 0; s_fd.n_pa++;
+        s_fd.free_l[s_fd.n_free_l++] = l;
+        s_fd.allocs_made++; s_fd.lists_made++; n++;
+    }
+    fprintf(stderr, "[floor-zero] defer: %u command lists made ahead in %.0f ms (LD_FD_KEEP=%u)\n", n,
+            (double)(ld_pso_now_us() - t0) / 1000.0, keep);
+}
 static void ld_fd_submitted(u64 v)
 {
+    static int filled;
+    if (!filled) { filled = 1; ld_fd_fill(); }
+    const u32 pool = ld_fd_keep();
     /* The pool keeps what the biggest burst needed (one allocator and list a
      * parked draw: 1,631 for an area's first frame in a stress run); after
-     * 600 frames without a parked draw it goes back to 64 of each. */
-    static u32 last_park_frame;
+     * 600 frames without a parked draw it goes back to LD_FD_KEEP of each.
+     * v01.05: two of each a frame (LD_FD_TRIM=<n>; 0: all at once, as before). Freeing one takes ~45 us: 1,780 in one frame
+     * were an 80 ms stop in the middle of play, 1,264 one of 53 ms. */
+    static u32 last_park_frame, trim_frame, trim_all;
+    static int s_trim = -1;
+    if (s_trim < 0) { const char* e = getenv("LD_FD_TRIM"); s_trim = e && *e ? atoi(e) : 2; if (s_trim < 0) s_trim = 2; }
     if (s_fd.n) last_park_frame = g_ld_frames;
-    else if ((s_fd.n_pa > 64u || s_fd.n_free_l > 64u) && g_ld_frames - last_park_frame > 600u && !s_fd.cur) {
+    else if ((s_fd.n_pa > pool || s_fd.n_free_l > pool) && g_ld_frames - last_park_frame > 600u && !s_fd.cur &&
+             (!s_trim || trim_frame != g_ld_frames)) {
+        const u32 most = s_trim ? (u32)s_trim : ~0u;
+        trim_frame = g_ld_frames;
         const u64 done = g.fence->lpVtbl->GetCompletedValue(g.fence);
         u32 keep = 0, kept_free = 0, released = 0;
         for (u32 k = 0; k < s_fd.n_pa; k++) {
             const int free_now = !s_fd.pa[k].busy && s_fd.pa[k].fence <= done;
-            if (free_now && kept_free >= 64u) { ld_obj_release((IUnknown*)s_fd.pa[k].a); released++; continue; }   /* LD_SPLIT: after its records */
+            if (free_now && kept_free >= pool && released < most) { ld_obj_release((IUnknown*)s_fd.pa[k].a); released++; continue; }   /* LD_SPLIT: after its records */
             if (free_now) kept_free++;
             s_fd.pa[keep++] = s_fd.pa[k];
         }
         s_fd.n_pa = keep;
         s_fd.pa_next = 0;
-        while (s_fd.n_free_l > 64u) { ID3D12GraphicsCommandList* l = s_fd.free_l[--s_fd.n_free_l]; l->lpVtbl->Release(l); released++; }
-        static unsigned said;
-        if (said++ < 8) fprintf(stderr, "[floor-zero] defer: pool trimmed to %u allocators and %u lists (%u released)\n",
-                                s_fd.n_pa, s_fd.n_free_l, released);
-        last_park_frame = g_ld_frames;
+        u32 lists = 0;
+        while (s_fd.n_free_l > pool && lists < most) { ID3D12GraphicsCommandList* l = s_fd.free_l[--s_fd.n_free_l]; l->lpVtbl->Release(l); lists++; }
+        trim_all += released + lists;
+        /* finished: at LD_FD_KEEP of each, or nothing more is free (allocators whose GPU work is not over: 600 frames later again) */
+        if (!s_trim || (s_fd.n_pa <= pool && s_fd.n_free_l <= pool) || !(released + lists)) {
+            static unsigned said;
+            if (said++ < 8) fprintf(stderr, "[floor-zero] defer: pool trimmed to %u allocators and %u lists (%u released)\n",
+                                    s_fd.n_pa, s_fd.n_free_l, trim_all);
+            last_park_frame = g_ld_frames; trim_all = 0;
+        }
     }
     for (u32 i = 0; i < s_fd.n; i++) {
         if (s_fd.n_free_l < LD_FD_MAX + 2u) s_fd.free_l[s_fd.n_free_l++] = s_fd.h[i].list;
@@ -16683,12 +16858,12 @@ static void ld_fd_frame(void)
         if (lines < 400u || s_fdf.wait_us >= 100000u) {
             lines++;
             fprintf(stderr, "[floor-zero] defer: frame %u waited %.0f ms (%llu flush%s) for %llu pipelines; %llu draws "
-                            "deferred, %llu drawn in it, %llu lost; %s (t=%.3f s, audio blocks %llu..%llu)\n",
+                            "deferred, %llu drawn in it, %llu lost; lists got in %.1f ms; %s (t=%.3f s, audio blocks %llu..%llu)\n",
                     g_ld_frames, (double)s_fdf.wait_us / 1000.0, (unsigned long long)s_fdf.waits,
                     s_fdf.waits == 1 ? "" : "es", (unsigned long long)s_fdf.pipes, (unsigned long long)s_fdf.parked,
                     (unsigned long long)s_fdf.drawn,
                     (unsigned long long)(s_fdf.lost_cap + s_fdf.lost_fail + s_fdf.lost_closed + s_fdf.park_fail),
-                    s_fz_kind_name[kind], (double)s_fdf.t0 / 1e6, (unsigned long long)s_fdf.ab0,
+                    (double)s_fdf.make_us / 1000.0, s_fz_kind_name[kind], (double)s_fdf.t0 / 1e6, (unsigned long long)s_fdf.ab0,
                     (unsigned long long)s_fdf.ab1);
             /* PSO-HOLD: what was built while it waited, and how early its pipelines had been asked for */
             fprintf(stderr, "[pso-hold] frame %u: %.0f ms; finished in the wait %llu builds (helpers %llu): fxc ps %llu/%.0f ms, "
@@ -17860,9 +18035,9 @@ static ld_fps_t* ld_fps_put(const ld_fp_memo_t* f)
  * program, kept by program and parameters. A pipeline key also holds blend, target format, cull ..., so entering an area asked
  * for the same program's text again and again: a play session had 184 new keys in one frame, 82 ms of text on the walker with
  * every pipeline already there. Only the decompilers' own output is kept; the per-key rewrites after it run as before.
- * The walker only. Above LD_HLSL_MEMO_MB (48) everything is dropped and it starts over. */
+ * The walker only. Above LD_HLSL_MEMO_MB (160) everything is dropped and it starts over. */
 typedef struct { u64 k0, k1; char* text; u32 len; int ret; u32 extra; } ld_hm_t;
-#define LD_HM_SLOTS 8192u
+#define LD_HM_SLOTS 65536u
 static ld_hm_t s_hm[LD_HM_SLOTS];
 static u32 s_hm_n; static u64 s_hm_bytes, s_hm_hit, s_hm_miss, s_hm_bad;
 static int ld_hm_mode(void)
@@ -17871,6 +18046,7 @@ static int ld_hm_mode(void)
     if (m < 0) { const char* e = getenv("LD_HLSL_MEMO"); m = e && e[0] ? atoi(e) : 1; }
     return m;
 }
+static void ld_hm_file_add(const ld_hm_t* e);   /* LD_HLSL_MEMO_FILE, below */
 static ld_hm_t* ld_hm_find(u64 k0, u64 k1)
 {
     if (!k0) return NULL;
@@ -17883,7 +18059,7 @@ static ld_hm_t* ld_hm_find(u64 k0, u64 k1)
 static void ld_hm_put(u64 k0, u64 k1, const char* text, int ret, u32 extra)
 {
     static u64 cap;
-    if (!cap) { const char* e = getenv("LD_HLSL_MEMO_MB"); cap = (u64)(e && atoi(e) > 0 ? atoi(e) : 48) << 20; }
+    if (!cap) { const char* e = getenv("LD_HLSL_MEMO_MB"); cap = (u64)(e && atoi(e) > 0 ? atoi(e) : 160) << 20; }
     const u32 len = (u32)strlen(text);
     if (!k0 || ret <= 0) return;
     if (s_hm_bytes + len + 1u > cap || s_hm_n >= LD_HM_SLOTS / 2u) {
@@ -17898,6 +18074,110 @@ static void ld_hm_put(u64 k0, u64 k1, const char* text, int ret, u32 extra)
     while (s_hm[i & (LD_HM_SLOTS - 1u)].text) i++;
     s_hm[i & (LD_HM_SLOTS - 1u)] = (ld_hm_t){ k0, k1, copy, len, ret, extra };
     s_hm_n++; s_hm_bytes += len + 1u;
+    ld_hm_file_add(&s_hm[i & (LD_HM_SLOTS - 1u)]);
+}
+/* LD_HLSL_MEMO_FILE=<file> (v01.05; unset, empty or 0: none): the kept texts from one session to the next. A view seen for the
+ * first time in a session had its programs' texts made on the walker, ~55 ms for 145 pipelines, although every compiled shader
+ * was there. The file belongs to the decompilers' sources (LD_HLSL_SRC_HASH, from CMake) and to their switches: another build of
+ * them starts a new one. Records are appended by a thread of its own; a record cut short by the console going off ends the
+ * loading there and is written over. LD_HLSL_MEMO=2 makes every text again and compares, those from the file as well. */
+#if !defined(LD_HLSL_SRC_HASH)
+#define LD_HLSL_SRC_HASH ""
+#endif
+#define LD_HMF_MAX (144u << 20)   /* ~3 MB an area: the whole game */
+typedef struct { u32 magic, len; u64 k0, k1, sum; int ret; u32 extra; } ld_hmf_t;
+typedef struct { size_t n, cap; u8 b[]; } ld_hmf_buf;
+static struct { FILE* f; u64 at; ld_hmf_buf* volatile pend; int on, loading; } s_hmf;
+static u64 ld_hmf_sum(const ld_hmf_t* h, const char* text)
+{
+    const u64 par[4] = { h->k0, h->k1, ((u64)h->len << 32) | h->extra, (u64)(u32)h->ret };
+    return fnv1a(text, h->len, fnv1a(par, sizeof par, 0x48544D4Full));
+}
+static DWORD WINAPI ld_hmf_thread(void* arg)
+{
+    (void)arg;
+    ps3_host_thread_name("text saver");
+    for (;;) {
+        Sleep(4000);
+        ld_hmf_buf* p = (ld_hmf_buf*)InterlockedExchangePointer((void* volatile*)&s_hmf.pend, NULL);
+        if (!p) continue;
+        if (s_hmf.at + p->n <= LD_HMF_MAX && fseek(s_hmf.f, (long)s_hmf.at, SEEK_SET) == 0 &&
+            fwrite(p->b, 1, p->n, s_hmf.f) == p->n && fflush(s_hmf.f) == 0) s_hmf.at += p->n;
+        free(p);
+    }
+    return 0;
+}
+/* The walker: one more record for the thread. It alone puts a buffer there, so the place it took it from is still empty. */
+static void ld_hm_file_add(const ld_hm_t* e)
+{
+    if (!s_hmf.on || s_hmf.loading) return;
+    ld_hmf_t h = { 0x54584548u, e->len, e->k0, e->k1, 0, e->ret, e->extra };
+    h.sum = ld_hmf_sum(&h, e->text);
+    ld_hmf_buf* p = (ld_hmf_buf*)InterlockedExchangePointer((void* volatile*)&s_hmf.pend, NULL);
+    const size_t n = p ? p->n : 0, want = n + sizeof h + e->len;
+    if (!p || want > p->cap) {
+        const size_t cap = want + want / 2u + 65536u;
+        ld_hmf_buf* q = (ld_hmf_buf*)realloc(p, sizeof *q + cap);
+        if (!q) { InterlockedExchangePointer((void* volatile*)&s_hmf.pend, p); return; }
+        q->n = n; q->cap = cap; p = q;
+    }
+    memcpy(p->b + n, &h, sizeof h);
+    memcpy(p->b + n + sizeof h, e->text, e->len);
+    p->n = want;
+    InterlockedExchangePointer((void* volatile*)&s_hmf.pend, p);
+}
+/* At the renderer's start, before the first draw. */
+static void ld_hm_file_open(void)
+{
+    static int once;
+    const char* path = getenv("LD_HLSL_MEMO_FILE");
+    if (once++ || !ld_hm_mode() || !path || !*path || !strcmp(path, "0") || !LD_HLSL_SRC_HASH[0]) return;
+    static const char* const sw[] = { "LD_WPOS_SNAP", "LD_FP_PREC", "LD_FP_SRC2ABS", "LD_FP_FACE", "LD_FP_NRM_SAFE", "LD_FP_DP3_PRECISE",
+        "LD_FP_BRANCH_ANY", "LD_FP_CC_PRED", "LD_FP_EXPORT_GATHER", "LD_FP_ALIAS_SYNC", "LD_EXP_TEX", "LD_FP_NO_PERSP_CORR", "LD_VP_CC_EITHER" };
+    u64 ver = fnv1a(LD_HLSL_SRC_HASH, sizeof LD_HLSL_SRC_HASH, 0x31545848ull);
+    for (u32 i = 0; i < sizeof sw / sizeof *sw; i++) {
+        const char* v = getenv(sw[i]);
+        ver = fnv1a(&i, sizeof i, ver);
+        if (v && *v) ver = fnv1a(v, strlen(v), ver);
+    }
+    const u64 head[2] = { 0x3130545854584C48ull, ver };
+    const u64 t0 = ld_pso_now_us();
+    u32 n = 0; const char* why = "new";
+    s_hmf.loading = 1;
+    FILE* f = fopen(path, "r+b");
+    if (f) {
+        u8* b = NULL; long size = 0;
+        if (fseek(f, 0, SEEK_END) == 0) size = ftell(f);
+        why = "of another build, started over";
+        if (size >= (long)sizeof head && size <= (long)LD_HMF_MAX + (1 << 20) && fseek(f, 0, SEEK_SET) == 0 && (b = (u8*)malloc((size_t)size)) != NULL &&
+            fread(b, 1, (size_t)size, f) == (size_t)size && !memcmp(b, head, sizeof head)) {
+            size_t at = sizeof head;
+            char* t = (char*)malloc(256u * 1024u);
+            why = "whole";
+            while (t && at + sizeof(ld_hmf_t) <= (size_t)size) {
+                ld_hmf_t h; memcpy(&h, b + at, sizeof h);
+                if (h.magic != 0x54584548u || h.len >= 256u * 1024u || !h.k0 || h.ret <= 0 || at + sizeof h + h.len > (size_t)size) { why = "up to a cut record"; break; }
+                memcpy(t, b + at + sizeof h, h.len); t[h.len] = 0;
+                if (h.sum != ld_hmf_sum(&h, t) || strlen(t) != h.len) { why = "up to a damaged record"; break; }
+                if (!ld_hm_find(h.k0, h.k1)) { ld_hm_put(h.k0, h.k1, t, h.ret, h.extra); n++; }
+                at += sizeof h + h.len;
+            }
+            free(t);
+            s_hmf.at = at;
+        }
+        free(b);
+        if (!s_hmf.at) { fclose(f); f = NULL; }
+    }
+    if (!f && (f = fopen(path, "w+b")) != NULL) {
+        s_hmf.at = fwrite(head, 1, sizeof head, f) == sizeof head && fflush(f) == 0 ? sizeof head : 0;
+        if (!s_hmf.at) { fclose(f); f = NULL; }
+    }
+    s_hmf.loading = 0;
+    HANDLE th = NULL;
+    if (f) { s_hmf.f = f; th = CreateThread(NULL, 0, ld_hmf_thread, NULL, 0, NULL); }
+    if (th) { CloseHandle(th); s_hmf.on = 1; }
+    fprintf(stderr, "[hlsl-memo] file %s: %u texts of earlier sessions (%llu KiB, %s) in %.0f ms%s%c", path, n,
+            (unsigned long long)(s_hmf.at >> 10), why, (double)(ld_pso_now_us() - t0) / 1000.0, s_hmf.on ? "" : "; new ones are NOT saved", 10);
 }
 /* A hit: the text into out. 0: not kept (or mode 2: make it, then ld_hm_check). */
 static int ld_hm_get(const ld_hm_t* e, char* out, size_t size, int* ret, u32* extra)
@@ -21158,6 +21438,7 @@ static void gp_setup(void)
 /* GOWA_EDGE_GPU (v00.29): EDGE's vertex lighting on the GPU, a compute pass before each batch's draws */
 #include "rsx_edge_light.h"
 /* GOWA_EDGE_GPU_SKIP: what that pass writes over is not converted; and LD_VTX_RUN's other half (v00.99) */
+#include "rsx_vtx_help.h"
 #include "rsx_vtx_late.h"
 
 /* walkfast WF_FPLAN (see edits\e3_fplan.py) */
@@ -23993,6 +24274,7 @@ extern int gcm_occl_cas_value(u32 rea, u32 expect, u32 v);
 volatile int g_occl_apply;     /* OCCL=1 is on: cellGcmSys.c asks rsx_live_draw_occl_get at each type-1 report */
 static volatile long g_occl_dump_req;   /* OCCL_BURST: frames LD_FRAME_DUMP should write next, one after another */
 static volatile LONG64 s_oc_timeouts;   /* OCCL=2: deferred slots the watchdog set to 0xFFFF */
+static volatile LONG64 s_oc_wd_total;
 static volatile LONG64 s_oc_rearm;      /* OCCL=2: slots the game marked pending again after a watchdog answer */
 static volatile LONG64 s_oc_wd_notpend; /* OCCL=2: watchdog claims whose word was no longer pending */
 static volatile LONG64 s_oc_wd_total;   /* OCCL=2: every 0xFFFF answer past OCCL_TIMEOUT_MS (never reset; governor) */
@@ -25428,7 +25710,7 @@ static DWORD WINAPI ld_oc_watchdog(LPVOID arg)
                 }
             }
             if (!landed) { InterlockedIncrement64(&s_oc_wd_notpend); continue; }
-            const LONG64 n = InterlockedIncrement64(&s_oc_timeouts);
+            const LONG64 n = InterlockedIncrement64(&s_oc_timeouts); InterlockedIncrement64(&s_oc_wd_total);
             InterlockedIncrement64(&s_oc_wd_total);
             static volatile LONG tn;
             if (n && InterlockedIncrement(&tn) <= 30)
@@ -25605,6 +25887,7 @@ static void ld_oc_query_draw(void* user, const rsx_dispatch* r)
 /* Every method the walker hands the live engine (rsx_live_draw_method). */
 static void ld_oc_method(u32 c, u32 arg)
 {
+    if (__builtin_expect(g_ps3_jl_on, 0)) { const uint32_t w[2] = { c, arg }; ps3_jl_put(2, w, 2); }
     if (s_oc.on < 0) ld_oc_on();
     const int tr = s_oc.trace_frame >= 0 && (int)g_ld_frames >= s_oc.trace_frame - 1 && (int)g_ld_frames <= s_oc.trace_frame;
     if (tr) {
@@ -26397,6 +26680,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
         g_ld_ring_recycles++;
         ld_rings_reset();   /* LD_ASYNC_RINGS */
     }
+    ld_vh_ring(g.vb_mapped + g.vb_used);   /* LD_VTX_HELP */
     if (dc.raw == 2) {   /* GP_PULL: the guest's bytes, 16-aligned */
         g.vb_used = (g.vb_used + 15u) & ~15u;
         gp_upload(g.vb_mapped + g.vb_used);
@@ -27926,6 +28210,12 @@ static __attribute__((noinline, cold)) void ld_wk_delay(void)
 static void sink_end(void* user, const rsx_dispatch* r)
 {
     if (__builtin_expect(g_ld_wk_delay_ns > 0, 0)) ld_wk_delay();
+    if (__builtin_expect(g_ps3_jl_on, 0)) {   /* the lab's joblog */
+        const uint32_t w[10] = { rsx_dsp_reg(&g.rsx, 0x181Cu), rsx_dsp_reg(&g.rsx, M_COLOR_MASK), rsx_dsp_reg(&g.rsx, 0x0220u), rsx_dsp_reg(&g.rsx, 0x0210u),
+                                 rsx_dsp_reg(&g.rsx, 0x0214u), rsx_dsp_reg(&g.rsx, 0x0200u), rsx_dsp_reg(&g.rsx, 0x0204u), rsx_dsp_reg(&g.rsx, M_DEPTH_WRITE),
+                                 rsx_dsp_reg(&g.rsx, M_DEPTH_FUNC), rsx_dsp_reg(&g.rsx, 0x1680u) };
+        ps3_jl_put(3, w, 10);
+    }
 #if defined(YZ_PERF_PROFILE)
     const LONGLONG begin = ld_profile_qpc();
 #endif
@@ -28727,6 +29017,8 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
         fprintf(stderr, "[rsx] live-draw: no D3D12 device (vkd3d on RADV)\n");
         factory->lpVtbl->Release(factory); return -1;
     }
+    ld_dd_post_init();   /* LD_TEX_DEDUP_POST: here for the consoles, below for Windows */
+    ld_hm_file_open();   /* LD_HLSL_MEMO_FILE */
     printf("[rsx] live-draw GPU: PS4 (vkd3d on RADV)\n");
     g_ld_vram_mb = 2048; g_ld_gpu_vendor = 0x1002;   /* AMD (LD_VS_STRICT's default) */
 #else
@@ -28746,6 +29038,7 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
           }
           if (!g.dev) fprintf(stderr, "[rsx] LD_GPU_WARP=1: no WARP device; the hardware GPU draws\n");
       } }
+    ld_dd_post_init();   /* LD_TEX_DEDUP_POST */
     /* The high-performance adapter, not the system default: on a laptop or a
      * desktop with the iGPU enabled the default is often the integrated one.
      * LD_GPU_LOW_POWER=1 asks for the low-power one instead. Logged, so a run
@@ -31777,6 +32070,10 @@ static void ld_perf_overlay(ID3D12Resource* bb)
                   fprintf(stderr, "[tex-audit] per 5s: %lld audit rehashes, %lld found content the write watch missed; verify: %lld binds, %lld stale; %u sampler states, %lld recycled in all%c",
                           g_ld_tex_audits - la, g_ld_tex_audit_changed - lc, g_ld_tex_verify_binds - lvb,
                           g_ld_tex_verify_stale - lvs, g.n_samplers, g_ld_smp_recycled, 10);
+                  { static unsigned long long bn, bc, by;
+                    fprintf(stderr, "[tex-back] per 5s: %llu textures back after a gap looked at at once, %llu had another picture; %llu changed within 60 frames of their first decode%c",
+                            g_ld_tex_back_n - bn, g_ld_tex_back_changed - bc, g_ld_tex_young_changed - by, 10);
+                    bn = g_ld_tex_back_n; bc = g_ld_tex_back_changed; by = g_ld_tex_young_changed; }
                   la = g_ld_tex_audits; lc = g_ld_tex_audit_changed; lvb = g_ld_tex_verify_binds; lvs = g_ld_tex_verify_stale; }
                 if (s_ld_srvc > 0) {   /* LD_SRV_CACHE */
                     static long long lsc, lsr;
@@ -31799,6 +32096,7 @@ static void ld_perf_overlay(ID3D12Resource* bb)
                 }
 #endif
                 ld_tsw_window();   /* LD_TEX_SWATCH */
+                ld_dd_report();   /* LD_TEX_DEDUP_POST */
                 if (g_ld_tex_miss_crc == 2 || s_miss_crc_match) {   /* LD_TEX_MISS_CRC */
                     static long long lm0, lm1;
                     fprintf(stderr, "[tex-miss-crc] per 5s: %lld CRCs not made, %lld made with no write watch; %lld of them matched "
@@ -32670,6 +32968,7 @@ static void ld_dump_window(ID3D12Resource* bb, const char* dir, unsigned tag)
     ld_pp_barrier(bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
     ld_fgui_dump(dir, tag);   /* ovl3: and the overlay's layer, when frame generation composes it */
 }
+#include "rsx_flash.inc"   /* v01.05: the flash catcher (the lab's "sw flash <level>") */
 /* walkfast (2026-11-21, default off): WF_MEMO=1 turns on LD_MEMO_BIG + LD_FP_MEMO_CONST (both exact: every hit is
  * checked byte for byte / instruction for instruction) and makes them follow g_gw_on (GW_AB=1: every other 15 s window). */
 static int s_wf_init, s_wf_memo;
@@ -32705,6 +33004,7 @@ static void wf_present(void)
 }
 void rsx_live_draw_present(u32 buffer_id)
 {
+    if (__builtin_expect(g_ps3_jl_on, 0)) { const uint32_t w[1] = { (uint32_t)buffer_id }; ps3_jl_put(4, w, 1); }
     if (__builtin_expect(g_ps3_tr_on, 0)) { extern unsigned long long ps3_qpc_us(void); const unsigned long long tn = ps3_qpc_us(); ps3_tr_span(PS3_TR_FLIP, 0, buffer_id, tn, tn); }
     ld_vtx_recheck_flip();   /* LD_VTX_RECHECK */
     if (g_ld_texoff_n) ld_texoff_recheck();
@@ -33055,6 +33355,7 @@ void rsx_live_draw_present(u32 buffer_id)
     if (dump_now) ld_dump_window(bb, dump_dir, dump_tag);   /* LD_FRAME_DUMP: what the window shows, on this path too */
     }
 presented:
+    ld_flash_frame(bb, g.bb_w, g.bb_h);
     fsr3_ppms_end(g.list, s_fsr3.scale_on ? (s_fsr3.native ? "FSR native AA" : "FSR upscaling") : "SMAA / present pass");
     if (ld_eq_on()) { ld_eq_resolve(); ld_eq_next_frame(); }   /* LD_EQ_CHECK: this frame's counts; sampled: the next frame? */
     ld_ub2t_resolve();   /* UBER2: the twin draws' timestamps */

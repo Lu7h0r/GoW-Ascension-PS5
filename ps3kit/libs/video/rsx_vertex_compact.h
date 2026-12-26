@@ -157,6 +157,14 @@ int rsx_vertex_fetch_run(
     const rsx_vertex_fetch_plan* plan, u32 first_vertex, u32 base_index,
     u32 count, u8* out);
 
+/* LD_VTX_POS (v01.05): a run whose layout is one attribute of three floats (the depth passes: positions only), converted
+ * straight to `out` with streaming stores, a whole 64-byte line (four vertices) at a time: for a write-combined ring, which
+ * it fills without a scratch copy. The bytes _run would write. `ahead`: how many bytes in front it asks memory for the
+ * source (0: not). Returns 0 with nothing written when the run is not that case. The caller needs no SFENCE: it ends with one. */
+int rsx_vertex_fetch_pos_nt(
+    const rsx_vertex_fetch_plan* plan, u32 first_vertex, u32 base_index,
+    u32 count, u8* out, u32 ahead);
+
 /* The batch fetch's SSE4.1 loops (LD_VTX_SIMD, default on): -1 until the
  * first batch reads the environment; set 0/1 to override (tests). */
 extern int rsx_vertex_fetch_simd;

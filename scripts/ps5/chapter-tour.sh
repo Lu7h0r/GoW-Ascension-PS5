@@ -18,6 +18,7 @@ P
   bash scripts/ps5/boot-to.sh $SV 700 "ch$c" GOWA_START_SHORTCUT=$n $TOUR_ENV | cut -c1-200
   curl -s --max-time 60 ftp://$GOWA_PS5_HOST:2120/data/GOWA/logs/gowa.log -o "$O/ch$c.log"
   grep -aq "\[start-shortcut\]" "$O/ch$c.log" || { echo "  NOT STARTED: New Game was never reached"; timeout 20 py -3 scripts/gowa-lab.py "$GOWA_PS5_HOST" shot > /dev/null 2>&1; continue; }
+  [ -n "$TOUR_NOPLAY" ] && { grep -a "start-shortcut" "$O/ch$c.log" | tail -1 | cut -c1-160; continue; }   # chapter-look.sh plays it itself
   timeout $((S+60)) py -3 scripts/ps5/fight.py "$S" 7 "ch$c" > "$O/ch$c-play.txt" 2>&1
   timeout 20 py -3 scripts/gowa-lab.py "$GOWA_PS5_HOST" shot > /dev/null 2>&1
   curl -s --max-time 60 ftp://$GOWA_PS5_HOST:2120/data/GOWA/logs/gowa.log -o "$O/ch$c.log"

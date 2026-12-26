@@ -41,6 +41,42 @@ void ps3_tr_turn(int kind, int id)
     t_turn.kind = kind; t_turn.id = id; t_turn.t0 = t_turn.last = now;
 }
 void ps3_tr_set_ovl(int ovl) { t_ovl = ovl; }
+
+#define JL_N (6u << 20)   /* words: 24 MB, only while a log is taken */
+volatile int g_ps3_jl_on;
+static uint32_t* s_jl; static volatile uint32_t s_jw;
+void ps3_jl_put(int kind, const uint32_t* w, uint32_t n)
+{
+    if (!g_ps3_jl_on || !s_jl) return;
+    const uint32_t i = __atomic_fetch_add(&s_jw, n + 3u, __ATOMIC_RELAXED);
+    if (i + n + 3u > JL_N) return;
+    const unsigned long long t = ps3_qpc_us();
+    s_jl[i + 1] = (uint32_t)t; s_jl[i + 2] = (uint32_t)(t >> 32);
+    memcpy(s_jl + i + 3, w, n * 4u);
+    __atomic_store_n(&s_jl[i], (uint32_t)kind << 16 | (n + 3u), __ATOMIC_RELEASE);
+}
+int ps3_jl_capture(int ms, const char* path, char* out, unsigned long size)
+{
+    const char* e = getenv("PS3_TRACE");
+    if (e && *e == '0') { snprintf(out, size, "joblog: switched off (PS3_TRACE=0)\n"); return 0; }
+    if (ms < 10) ms = 10;
+    if (ms > 1000) ms = 1000;
+    if (g_ps3_jl_on || s_jl) { snprintf(out, size, "joblog: one is running\n"); return 0; }
+    s_jl = (uint32_t*)calloc(JL_N, 4);
+    if (!s_jl) { snprintf(out, size, "joblog: no memory\n"); return 0; }
+    s_jw = 0;
+    __atomic_store_n(&g_ps3_jl_on, 1, __ATOMIC_SEQ_CST);
+    tr_sleep_ms(ms);
+    __atomic_store_n(&g_ps3_jl_on, 0, __ATOMIC_SEQ_CST);
+    tr_sleep_ms(20);
+    const uint32_t n = s_jw < JL_N ? s_jw : JL_N;
+    FILE* f = fopen(path, "wb");
+    size_t wr = 0;
+    if (f) { wr = fwrite(s_jl, 4, n, f); fclose(f); }
+    snprintf(out, size, "joblog: %u words in %d ms%s, %u written to %s\n", (unsigned)s_jw, ms, s_jw > JL_N ? " (full)" : "", (unsigned)wr, path);
+    uint32_t* old = s_jl; s_jl = 0; tr_sleep_ms(20); free(old);
+    return 1;
+}
 int  ps3_tr_ovl(void) { return t_ovl; }
 
 int ps3_tr_capture(int ms, const char* path, char* out, unsigned long size)

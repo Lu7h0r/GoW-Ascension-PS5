@@ -300,6 +300,45 @@ static int copy_test(long rounds)
     return bad != 0;
 }
 static int covered(void) { int n = 0; for (int i = 0; i < 0x10000; i++) n += s_cov[i]; return n; }
+/* ---- idx: the index decompression alone (edge_idx.h) against the lifted 0xDCB0: the jobs' own streams, those with parts of them
+ * changed, and made ones (sizes and bits at random, a mask that fits). The whole local store has to be the same. */
+static spu_context* s_ixs[256]; static int s_nix;
+static void ix_seen(const spu_context* c)
+{
+    const uint32_t a = c->gpr[4]._u32[0]; for (int i = 0; i < s_nix; i++) if (s_ixs[i]->gpr[4]._u32[0] == a && !memcmp(s_ixs[i]->ls + a, c->ls + a, 512)) return;
+    if (s_nix < 256) s_ixs[s_nix++] = keep(c);
+}
+static int f_dcb0(spu_context* c) { rgn_direct(c, (jobmod_7868e9b847d1_e6D98_spu_func_0000DCB0), 0xE528); return 1; }
+static int s_ixr; static int f_idx(spu_context* c) { s_ixr = edge_idx_run(c->ls, c->gpr[3]._u32[0] & SPU_LS_MASK, c->gpr[4]._u32[0]); return 1; }
+static void ix_put(uint8_t* p, uint32_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+static int idx_test(uint32_t seed, long rounds)
+{
+    edge_idx_seen = ix_seen; region(1); for (int i = 0, n = s_nst; i < n; i++) if (s_st[i].e == 0x51D0 || s_st[i].e == 0x44E0) { rt_copy(S, s_st[i].s); if (s_st[i].e == 0x44E0) run_native(S, f_whole, 0, 0); else { for (s_idx = 0; ergn_tests[s_idx].entry != 0x51D0; s_idx++) ; run_native(S, f_table, S->gpr[0]._u32[0] & SPU_LS_MASK, 0); } }
+    edge_idx_seen = 0; if (!s_nix) { printf("no streams seen\n"); return 1; }
+    printf("%d streams seen\n", s_nix); long same = 0, diff = 0, dec = 0; double ta = 0, tb = 0; int shown = 0;
+    rt_rng = 0x9E3779B97F4A7C15ull * (uint64_t)seed;
+    for (long r = -(long)s_nix; r < rounds; r++) {
+        const int i = r < 0 ? (int)(r + s_nix) : (int)(rt_rnd() % (uint32_t)s_nix); const uint32_t a = s_ixs[i]->gpr[4]._u32[0], h = (s_ixs[i]->gpr[3]._u32[0] + 0x190u) & 0x3FFF0u; rt_copy(S, s_ixs[i]); uint8_t* p = S->ls + a;
+        const uint32_t kind = r < 0 ? 9u : rt_rnd() % 4u;
+        if (kind == 0) for (uint32_t k = 0, n = 1 + rt_rnd() % 6; k < n; k++) p[8 + rt_rnd() % 1200u] = (uint8_t)rt_rnd();   /* the stream's own bits */
+        else if (kind == 1) { const uint32_t t = 1 + rt_rnd() % 700u; ix_put(S->ls + h, 3 * t); if (rt_rnd() & 1) ix_put(p + 2, rt_rnd()); }
+        else if (kind != 9) {   /* a made one */
+            const uint32_t big = rt_rnd() % 5u ? 200u : 1024u, t = 1 + rt_rnd() % big, m = 1 + rt_rnd() % ((3 * t + 7) / 8 + 1), n = rt_rnd() % 16u ? 1 + rt_rnd() % (8 * m) : 0, w = rt_rnd() % 17u;
+            ix_put(S->ls + h, rt_rnd() % 32u ? 3 * t : rt_rnd()); for (uint32_t k = 0; k < 6144u; k++) p[k] = (uint8_t)rt_rnd();
+            ix_put(p, n); ix_put(p + 2, rt_rnd() & 1 ? rt_rnd() % 300u : rt_rnd()); ix_put(p + 4, m); p[6] = (uint8_t)w; if (rt_rnd() % 3u == 0) for (uint32_t k = 0; k < m; k++) if (rt_rnd() % 3u) p[8 + k] = rt_rnd() & 1 ? 0 : 0xFF;
+        }
+        double x = 1e30, y = 1e30; const int reps = r < 0 ? 60 : 1; int ha = 0, late = 0;
+        for (int q = 0; q < reps; q++) { rt_copy(A, S); ha = run_native(A, f_dcb0, 0xE528, 1); late |= s_late | s_segv; if (s_dt < x) x = s_dt; rt_copy(B, S); run_native(B, f_idx, 0xE528, 1); late |= (s_late | s_segv) << 1; if (s_dt < y) y = s_dt; }
+        if (!s_ixr) { dec++; if (r < 0) printf("  stream %d declined: tri %u n %u bias %u m %u w %u at %05X\n", i, ix_be16(S->ls + h) / 3, ix_be16(p), ix_be16(p + 2), ix_be16(p + 4), p[6], a); if (memcmp(B->ls, S->ls, SPU_LS_SIZE)) { printf("  declined after a change\n"); diff++; } continue; }
+        if (r < 0) { ta += x; tb += y; if (i < 12) printf("  stream %d: tri %u n %u bias %u m %u w %u: lifted %.0f ns, native %.0f ns\n", i, ix_be16(S->ls + h) / 3, ix_be16(p), ix_be16(p + 2), ix_be16(p + 4), p[6], x, y); }
+        if (late & 1) continue;
+        if (ha == 0 && !late && !memcmp(A->ls, B->ls, SPU_LS_SIZE)) same++;
+        else { diff++; if (shown++ < 8) { printf("  round %ld kind %u stream %d DIFFERENT (halt %d late %d): tri %u n %u bias %u m %u w %u\n", r, kind, i, ha, late, ix_be16(S->ls + h) / 3, ix_be16(p), ix_be16(p + 2), ix_be16(p + 4), p[6]);
+            if (getenv("IXDUMP")) for (int y = 0; y < 3; y++) { const uint8_t* b = (y == 0 ? S : y == 1 ? A : B)->ls + a; printf("    %s", y == 0 ? "in " : y == 1 ? "old" : "new"); for (int g = 0; g < 96; g++) printf("%s%02X", g % 16 ? "" : " ", b[g]); printf("\n"); }
+            int c = 0; for (uint32_t z = 0; z < SPU_LS_SIZE && c < 3; z += 16) if (memcmp(A->ls + z, B->ls + z, 16)) { c++; printf("    +%d: %08X %08X %08X %08X / %08X %08X %08X %08X\n", (int)z - (int)a, rt_be32(A->ls + z), rt_be32(A->ls + z + 4), rt_be32(A->ls + z + 8), rt_be32(A->ls + z + 12), rt_be32(B->ls + z), rt_be32(B->ls + z + 4), rt_be32(B->ls + z + 8), rt_be32(B->ls + z + 12)); } } }
+    }
+    printf("index streams: %ld the same, %ld different, %ld left to the lifted code; the jobs' own: lifted %.2f us, native %.2f us\n", same, diff, dec, ta / 1e3, tb / 1e3); return diff != 0;
+}
 int main(int argc, char** argv)
 {
     if (argc < 4) return 2;
@@ -314,6 +353,7 @@ int main(int argc, char** argv)
     if (getenv("PLAIN")) { char o[4096]; edge_native_lab("disable all", o, sizeof o); }   /* without the natives in the lifted code */
     const char* mode = argv[3]; int fails = 0;
     if (!strcmp(mode, "copy")) fails = copy_test(argc > 4 ? atol(argv[4]) : 100000);
+    else if (!strcmp(mode, "idx")) fails = idx_test(argc > 4 ? (uint32_t)atoi(argv[4]) : 1, argc > 5 ? atol(argv[5]) : 20000);
     else if (!strcmp(mode, "states")) {
         int res[4] = { 0 };
         for (int i = 0; i < s_nst; i++) {

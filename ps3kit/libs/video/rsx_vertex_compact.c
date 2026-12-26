@@ -1264,6 +1264,63 @@ int rsx_vertex_fetch_run(
 #endif
 }
 
+#if defined(RSX_VTX_SIMD_FETCH) && defined(RSX_VTX_AVX2_FETCH)
+/* n vertices of three big-endian floats (stride ss >= 12) as { x, y, z, 1 }, streamed; o is 16-byte aligned. Reads 16
+ * bytes at every vertex but the last, whose 12 it reads as 8 and 4: never past the array. */
+RSX_VTX_T static void rsx_vtx_pos_nt(const u8* s, u32 ss, u8* o, u32 n, u32 ahead)
+{
+    const __m256i sh = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, -1, -1, -1, -1,
+                                        3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, -1, -1, -1, -1);
+    const __m256i one = _mm256_setr_epi32(0, 0, 0, 0x3F800000, 0, 0, 0, 0x3F800000);
+    const __m128i sh1 = _mm256_castsi256_si128(sh), one1 = _mm256_castsi256_si128(one);
+    u32 left = n - 1u;   /* the last one apart */
+    for (; left && ((uintptr_t)o & 63u); left--, s += ss, o += 16)   /* to the first whole line */
+        _mm_stream_si128((__m128i*)o, _mm_or_si128(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)s), sh1), one1));
+    for (; left >= 4u; left -= 4u, s += 4u * (size_t)ss, o += 64) {
+        _mm_prefetch((const char*)s + ahead, _MM_HINT_T0);
+        const __m256i a = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)s)),
+                                                  _mm_loadu_si128((const __m128i*)(s + ss)), 1);
+        const __m256i b = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)(s + 2u * (size_t)ss))),
+                                                  _mm_loadu_si128((const __m128i*)(s + 3u * (size_t)ss)), 1);
+        const __m256i ra = _mm256_or_si256(_mm256_shuffle_epi8(a, sh), one), rb = _mm256_or_si256(_mm256_shuffle_epi8(b, sh), one);
+        _mm256_stream_si256((__m256i*)o, ra);
+        _mm256_stream_si256((__m256i*)(o + 32), rb);
+    }
+    for (; left; left--, s += ss, o += 16)
+        _mm_stream_si128((__m128i*)o, _mm_or_si128(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)s), sh1), one1));
+    u32 z; memcpy(&z, s + 8, 4);
+    const __m128i l = _mm_insert_epi32(_mm_loadl_epi64((const __m128i*)s), (int)z, 2);
+    _mm_stream_si128((__m128i*)o, _mm_or_si128(_mm_shuffle_epi8(l, sh1), one1));
+    _mm_sfence();
+}
+#endif
+
+int rsx_vertex_fetch_pos_nt(
+    const rsx_vertex_fetch_plan* plan, u32 first_vertex, u32 base_index,
+    u32 count, u8* out, u32 ahead)
+{
+#if defined(RSX_VTX_SIMD_FETCH) && defined(RSX_VTX_AVX2_FETCH)
+    if (!plan || !out || ((uintptr_t)out & 15u) || plan->layout.count != 1 || plan->layout.stride != 16u || (plan->skip & 1u) ||
+        !rsx_vertex_run_ok() || !rsx_vertex_run_fits(first_vertex, base_index, count))
+        return 0;
+    const rsx_vertex_fetch_attr* f = &plan->attr[plan->layout.attrs[0]];
+    const u32 e0 = (first_vertex + base_index) & 0x000FFFFFu;
+    if (f->desc.type != RSX_VTX_TYPE_FLOAT || f->desc.size != 3 || f->desc.frequency > 1 || !f->stable_base || f->stride < 12u ||
+        e0 < f->stable_first || e0 + (count - 1u) > f->stable_last)
+        return 0;
+    const u8* s = f->stable_base + (size_t)(e0 - f->stable_first) * f->stride;
+    if (ahead) {   /* its first bytes, before any is read */
+        const size_t bytes = (size_t)count * f->stride;
+        for (size_t o = 0; o < bytes && o < ahead; o += 64) _mm_prefetch((const char*)s + o, _MM_HINT_T0);
+    }
+    rsx_vtx_pos_nt(s, f->stride, out, count, ahead);
+    return 1;
+#else
+    (void)plan; (void)first_vertex; (void)base_index; (void)count; (void)out; (void)ahead;
+    return 0;
+#endif
+}
+
 int rsx_vertex_fetch_many(
     const rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs,
     u32 count, u8* out)

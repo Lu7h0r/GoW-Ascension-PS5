@@ -57,23 +57,28 @@ out to be too slow for this game; the PS5 is not.
 
 ## How fast it runs
 
-Measured on a base PS5 (firmware 13.60) with version 01.04, at 2560 x 1440, with the profile-guided build and
-the whole game's shader pack. Each line is the start of a chapter, played for about 36 seconds with random
-input. "Lowest" is the slowest 6 seconds.
+Measured on a base PS5 (firmware 13.60) with version 01.05, at 2560 x 1440, limited to 60 fps, with the
+profile-guided build and the whole game's shader pack. Each line is one scene, played for 36 to 45 seconds with
+random input. "Lowest" is the slowest 5 to 6 seconds.
 
-| Chapter start | Average | Lowest | Version 01.02 (average / lowest) |
+| Scene | Average | Lowest | Version 01.04 (average / lowest) |
 |---|---|---|---|
-| 10 | 54.2 fps | 44.4 fps | 51.2 / 49.9 |
-| 12 | 59.1 fps | 55.8 fps | 57.1 / 46.7 |
-| 17 | 59.4 fps | 55.7 fps | 44.1 / 37.4 |
-| 20 | 52.5 fps | 47.2 fps | 52.0 / 50.7 |
-| 27 | 58.2 fps | 54.4 fps | 55.9 / 50.7 |
-| 28 | 56.8 fps | 47.3 fps | 52.4 / 34.6 |
-| 30 | 58.2 fps | 51.3 fps | 51.2 / 27.8 |
+| Chapter 10 | 56.7 fps | 48.8 fps | 54.2 / 44.4 |
+| Chapter 12 | 59.8 fps | 58.8 fps | 59.1 / 55.8 |
+| Chapter 17 | 60.0 fps | 59.9 fps | 59.4 / 55.7 |
+| Chapter 18 | 59.0 fps | 55.4 fps | 53.4 / 49.5 |
+| Chapter 20 | 56.8 fps | 54.6 fps | 52.5 / 47.2 |
+| Chapter 21 | 60.0 fps | 59.3 fps | 53.7 / 49.6 |
+| Chapter 27 | 60.0 fps | 59.8 fps | 58.2 / 54.4 |
+| Chapter 28 | 57.0 fps | 48.5 fps | 56.8 / 47.3 |
+| Chapter 30 | 57.4 fps | 53.3 fps | 58.2 / 51.3 |
+| Megaera fight | 59.6 fps | 57.8 fps | 54.4 / 36.9 |
+| Giant fight | 59.8 fps | 59.4 fps | 58.8 / 53.7 |
+| Arena | 59.9 fps | 59.6 fps | 59.4 / 55.3 |
 
-These were the slow ones. With version 01.02, 14 of the 24 chapter starts from 7 to 30 held 60 fps; chapters
-18 (53 fps) and 21 (55 fps) have not been measured again. A build without the profile or without the shader
-pack is slower and stops more often.
+These are the slow ones: with version 01.02, 14 of the 24 chapter starts from 7 to 30 already held 60 fps. It is
+not a steady 60 everywhere, and a large view that appears for the first time can still stop the picture for about
+a tenth of a second. A build without the profile or without the shader pack is slower and stops more often.
 
 ## Getting started
 
@@ -111,7 +116,7 @@ pack is slower and stops more often.
 3. Build the title folder, `out/ps5/PPSA98200`:
 
    ```bash
-   GOWA_VERSION=01.04 bash scripts/ps5/build-gowa-ps5.sh
+   GOWA_VERSION=01.05 bash scripts/ps5/build-gowa-ps5.sh
    ```
 
 4. Copy your disc's `PS3_GAME` folder to `game/PS3_GAME`, put the European `EBOOT.ELF`

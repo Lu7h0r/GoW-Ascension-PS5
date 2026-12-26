@@ -2668,6 +2668,7 @@ static void lrs_exec_special(const lrs_hdr* h, const u8* q)
         if (s_lrs.logging) { lrs_lg_begin(h->op == LRS_OP_Q_SIGNAL ? "Signal" : "Wait", qu); lrs_lg_obj(f); lrs_lg_u64(v); lrs_lg_end(); }
         /* always: a waiter on v must not hang */
         const HRESULT hr = h->op == LRS_OP_Q_SIGNAL ? qu->lpVtbl->Signal(qu, f, v) : qu->lpVtbl->Wait(qu, f, v);
+        if (__builtin_expect(g_ps3_jl_on, 0) && h->op == LRS_OP_Q_SIGNAL) { const uint32_t w[1] = { (uint32_t)v }; ps3_jl_put(8, w, 1); }   /* joblog */
         if (FAILED(hr)) lrs_fail(hr, h->op == LRS_OP_Q_SIGNAL ? "Signal" : "Wait");
         s_lrs.c_signal++;
         break; }
@@ -2727,12 +2728,16 @@ static void lrs_exec_special(const lrs_hdr* h, const u8* q)
         abort();
     }
 }
+/* LD_VTX_HELP (rsx_vtx_help.h): vertex conversions the walker handed over, done by this thread between its records. */
+static int ld_vh_poll(void);          /* 1: one was done */
+static int ld_vh_awake(unsigned long long last);   /* more are likely: the last was a moment ago (__rdtsc) */
 static DWORD WINAPI lrs_main(LPVOID unused)
 {
     (void)unused;
     extern unsigned long long ps3_qpc_us(void);
     ps3_host_thread_name("rsx record");
     u64 r = 0;
+    unsigned long long vh_t = 0;
     for (;;) {
         u64 w = __atomic_load_n(&s_lrs_wpub.v, __ATOMIC_ACQUIRE);
         if (r == w) {
@@ -2741,7 +2746,8 @@ static DWORD WINAPI lrs_main(LPVOID unused)
             for (unsigned k = 0;; k++) {
                 w = __atomic_load_n(&s_lrs_wpub.v, __ATOMIC_ACQUIRE);
                 if (w != r) break;
-                if ((k & 63u) == 63u && ps3_qpc_us() - s0 >= (unsigned long long)s_lrs.spin_us) break;
+                if (ld_vh_poll()) { vh_t = __rdtsc(); continue; }
+                if ((k & 63u) == 63u && !ld_vh_awake(vh_t) && ps3_qpc_us() - s0 >= (unsigned long long)s_lrs.spin_us) break;
                 _mm_pause(); _mm_pause();
             }
             if (w == r) {
@@ -2766,6 +2772,7 @@ static DWORD WINAPI lrs_main(LPVOID unused)
                 s_lrs.c_seq = h->seq;
             }
             if (h->op != LRS_OP_WRAP) lrs_exec(rec);
+            if (ld_vh_poll()) vh_t = __rdtsc();
             r += h->size;
             s_lrs.c_records++;
             __atomic_store_n(&s_lrs_r.v, r, __ATOMIC_RELEASE);

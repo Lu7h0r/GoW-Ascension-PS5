@@ -25,6 +25,16 @@
  * the ring after its slots were left out; segments the pass lost). The lab may change g_ld_eg_skip at any time: it is read
  * once a draw, at the fetch. */
 volatile int g_ld_eg_skip = -1;   /* -1 not read yet, 0 off, 1 on, 2 on and compared */
+/* LD_VTX_POS (v01.05; default on; the lab's "sw vpos <n>"). The depth passes (the shadow maps and the picture's own depth
+ * first; more than half of a heavy scene's draws) read positions only: three floats a vertex, one run. They were converted
+ * into the staging copy and copied from there into the vertex ring. Now such a draw waits, as above, until its place in the
+ * ring is known and is converted right into it, with streaming stores of whole lines (rsx_vertex_fetch_pos_nt). (W_VDIRECT=1
+ * did that with 16-byte stores of the general loop, and was no faster.)
+ * =0: as before. =1: on, asking memory for the bytes 512 in front. =2: also converted the old way and compared (a difference
+ * is counted, printed, and the old bytes used); from 3: the distance in 64-byte lines, to measure. [vtx-pos] every 5 s with =2 or
+ * LD_VTX_POS_STATS=1, or when something differed. */
+volatile int g_ld_vtx_pos = -1;
+static struct { int on; long long draws, verts, plain, n, bad; } s_vp;
 static struct __attribute__((aligned(64))) {
     int defer;                    /* this draw's vertices are not converted yet */
     int chk;                      /* ...and will be compared (=2) */
@@ -145,6 +155,25 @@ static int ld_vtx_convert(void)
 /* ---- GOWA_EDGE_GPU_SKIP ---- */
 #define LD_VL_SLOTS ((1u << 5) | (1u << 8) | (1u << 14) | (1u << 15))
 #define LD_VL_POISON 0xFFC0DEADu
+/* LD_VTX_HELP: any other draw whose conversion cannot fail waits too, for the helper. */
+static __attribute__((noinline)) int ld_vh_defer(const rsx_vertex_layout_plan* L)
+{
+    if (!s_vr.on || !L->stride || L->stride > 256u || !ld_vh_on()) return 0;
+    const rsx_vertex_fetch_plan* fp = &dc.fetch_plan;
+    if (!s_wk_init) wk_setup();
+    if (s_wk_diag || dc.raw || dc.vx_pending || fp->inline_data || g_ld_edge_wait || s_gg_ceil_now || g_w2_noread_all || s_vr.chk ||
+        ld_vtx_recheck_on() || ld_movie_composite_ui_enabled() || g_ld_debug_layer_enabled) return 0;
+    for (u32 slot = 0; slot < L->count; slot++) {
+        const u32 a = L->attrs[slot];
+        const rsx_vertex_fetch_attr* f = &fp->attr[a];
+        if (!f->desc.type || !f->desc.size) continue;
+        if (!f->stable_base || f->desc.frequency > 1) return 0;
+        if (!a && (f->desc.type < RSX_VTX_TYPE_SNORM16 || f->desc.type > RSX_VTX_TYPE_UINT8)) return 0;   /* (LD_VTX_ASYNC's rule) */
+    }
+    s_vl.defer = 1;
+    s_vl.chk = 0;
+    return 1;
+}
 static __attribute__((noinline)) int ld_vl_defer_ok(const rsx_vertex_layout_plan* L)
 {
     if (__builtin_expect(g_ld_eg_skip < 0, 0)) {
@@ -152,9 +181,9 @@ static __attribute__((noinline)) int ld_vl_defer_ok(const rsx_vertex_layout_plan
         g_ld_eg_skip = !e || !*e ? 1 : *e == '0' ? 0 : *e == '2' ? 2 : 1;
     }
     const int m = g_ld_eg_skip;
-    if (m <= 0 || s_eg.state <= 0) return 0;   /* (the first draw of all makes the pass, in ld_eg_note_draw) */
+    if (m <= 0 || s_eg.state <= 0) return ld_vh_defer(L);   /* (the first draw of all makes the pass, in ld_eg_note_draw) */
     const rsx_vertex_fetch_plan* fp = &dc.fetch_plan;
-    if (!(L->mask & LD_VL_SLOTS)) { s_vl.no_slot++; return 0; }   /* a depth pass: positions only */
+    if (!(L->mask & LD_VL_SLOTS)) { s_vl.no_slot++; return ld_vh_defer(L); }   /* nothing to leave out */
     if (!s_wk_init) wk_setup();
     if (s_wk_diag || dc.raw || dc.vx_pending || fp->inline_data || g_ld_edge_wait || s_gg_ceil_now || g_w2_noread_all ||
         ld_vtx_recheck_on() || ld_movie_composite_ui_enabled() || g_ld_debug_layer_enabled) { s_vl.no_diag++; return 0; }
@@ -169,28 +198,75 @@ static __attribute__((noinline)) int ld_vl_defer_ok(const rsx_vertex_layout_plan
     return 1;
 }
 /* At the fetch: 1 = this draw's conversion waits for ld_eg_note_draw. */
+static __attribute__((noinline)) int ld_vp_defer_ok(void)
+{
+    if (__builtin_expect(g_ld_vtx_pos < 0, 0)) { const char* e = getenv("LD_VTX_POS"); g_ld_vtx_pos = e && *e ? atoi(e) & 0x3F : 1; }
+    const rsx_vertex_fetch_plan* fp = &dc.fetch_plan;
+    const rsx_vertex_fetch_attr* f = &fp->attr[fp->layout.attrs[0]];
+    if (!g_ld_vtx_pos || !f->stable_base || f->desc.frequency > 1 || f->desc.type != RSX_VTX_TYPE_FLOAT || f->desc.size != 3) return 0;
+    if (!s_wk_init) wk_setup();
+    if (s_wk_diag || dc.raw || dc.vx_pending || fp->inline_data || g_ld_edge_wait || s_gg_ceil_now || g_w2_noread_all || s_vr.chk ||
+        ld_vtx_recheck_on() || ld_movie_composite_ui_enabled() || g_ld_debug_layer_enabled) return 0;
+    s_vp.on = 1;
+    s_vl.defer = 1;
+    s_vl.chk = 0;
+    return 1;
+}
 static inline int ld_vl_defer(const rsx_vertex_layout_plan* L)
 {
+    if (L->count == 1) return s_vr.on && L->stride == 16u && ld_vp_defer_ok();   /* LD_VTX_POS */
     const rsx_dsp_vertex_attr* a0 = &dc.fetch_plan.attr[0].desc;
-    if (a0->stride != 54 || a0->type != RSX_VTX_TYPE_FLOAT || a0->size != 3) return 0;   /* most draws */
+    if (a0->stride != 54 || a0->type != RSX_VTX_TYPE_FLOAT || a0->size != 3) return ld_vh_defer(L);   /* most draws */
     return ld_vl_defer_ok(L);
 }
 /* Before a draw's fetch: nothing of the last one. */
-static inline void ld_vl_begin(void) { s_vl.defer = 0; s_vl.skipped = 0; s_vr.on = 0; }
+static inline void ld_vl_begin(void) { s_vl.defer = 0; s_vl.skipped = 0; s_vr.on = 0; s_vp.on = 0; }
 /* The rings are recycled before this draw's upload: all of its vertices first, as the fetch would have (then the staging
  * copy is uploaded as any other draw's). */
 static int ld_vl_stage(void)
 {
-    s_vl.defer = 0;
+    s_vl.defer = 0; s_vp.on = 0;
     s_vl.flush++;
     if (g_ldp_on > 0) g_ldp_vverts += dc.n_refs;
     return ld_vtx_convert();
 }
 /* Right after ld_eg_note_draw: the draw's vertices into the ring at g.vb_used (`bytes` of them), without the slots only the
  * pass writes when it takes the draw. 0: they could not be read (cannot happen: ld_vl_defer_ok). */
+static __attribute__((noinline, cold)) void ld_vp_compare(u8* dst, u64 bytes)
+{
+    s_vp.n++;
+    if (!ld_vlc_room(bytes)) return;
+    rsx_vertex_fill_run_refs(dc.refs, s_vr.v0, s_vr.base, dc.n_refs);
+    if (rsx_vertex_fetch_many(&dc.fetch_plan, dc.refs, dc.n_refs, s_vlc.buf) && !memcmp(dst, s_vlc.buf, (size_t)bytes)) return;
+    if (++s_vp.bad <= 12) fprintf(stderr, "[vtx-pos] MISMATCH %lld frame %u: %u vertices from %u, base %u%c", s_vp.bad, g_ld_frames, dc.n_refs, s_vr.v0, s_vr.base, 10);
+    memcpy(dst, s_vlc.buf, (size_t)bytes);
+}
 static int ld_vl_upload(const rsx_vertex_layout_plan* L, u64 bytes)
 {
     s_vl.defer = 0;
+    if (s_vp.on) {   /* LD_VTX_POS */
+        const int m = g_ld_vtx_pos;
+        u8* const dst = g.vb_mapped + g.vb_used;
+        s_vp.on = 0;
+        if (g_ldp_on > 0) g_ldp_vverts += dc.n_refs;
+        if (m != 2 && bytes == (u64)dc.n_refs * 16u && ld_vh_take(1u, 16u, dst, m >= 3 ? (u32)m * 64u : 512u)) {   /* LD_VTX_HELP */
+            s_vp.draws++; s_vp.verts += dc.n_refs;
+            return 1;
+        }
+        LD_NEST_B(t_vp);
+        const int done = bytes == (u64)dc.n_refs * 16u &&
+            rsx_vertex_fetch_pos_nt(&dc.fetch_plan, s_vr.v0, s_vr.base, dc.n_refs, dst, m >= 3 ? (u32)m * 64u : 512u);
+        if (!done) {
+            s_vp.plain++;
+            if (!ld_vtx_convert()) return 0;
+            gg2_vcopy(dst, dc.compact_verts, (size_t)bytes);
+        } else {
+            s_vp.draws++; s_vp.verts += dc.n_refs;
+            if (__builtin_expect(m == 2, 0)) ld_vp_compare(dst, bytes);
+        }
+        LD_NEST_E(8, t_vp);
+        return 1;
+    }
     u32 skip = 0;
     if (s_eg.cur) {
         const int s4 = L->slot_by_attr[4], s5 = L->slot_by_attr[5], s8 = L->slot_by_attr[8];
@@ -209,6 +285,13 @@ static int ld_vl_upload(const rsx_vertex_layout_plan* L, u64 bytes)
     } else
         s_vl.whole++;
     dc.fetch_plan.skip = skip;
+    if (!s_vl.chk && bytes == (u64)dc.n_refs * L->stride && ld_vh_take(2u, L->stride, g.vb_mapped + g.vb_used, 0)) {   /* LD_VTX_HELP */
+        dc.fetch_plan.skip = 0;
+        if (g_ldp_on > 0) { g_ldp_vverts += dc.n_refs; g_ldp_vbytes += (long long)bytes; }
+        s_vl.skipped = skip;
+        s_vl.bytes = (u32)bytes;
+        return 1;
+    }
     LD_NEST_B(t_vf);
     const int fok = ld_vtx_convert();
     LD_NEST_E(8, t_vf);
@@ -238,6 +321,7 @@ static __attribute__((noinline, cold)) void ld_vl_late(void)
     s_vl.skipped = 0;
     s_vl.late++;
     if (s_eg.cur_off != g.vb_used) return;   /* (the rings began again under the draw: not its vertices either way) */
+    ld_vh_join();   /* (LD_VTX_HELP: the half that was left out is still being written) */
     if (ld_vtx_convert()) gg2_vcopy(g.vb_mapped + g.vb_used, dc.compact_verts, s_vl.bytes);
 }
 
@@ -257,6 +341,14 @@ static void ld_vtx_late_report(void)
         const char* e = getenv("GOWA_EDGE_GPU_SKIP_STATS"); st_vl = e && *e && *e != '0';
         e = getenv("LD_VTX_RUN_STATS"); st_vr = e && *e && *e != '0';
     }
+    ld_vh_report();   /* [vtx-help] */
+    static int st_vp = -1;
+    if (st_vp < 0) { const char* e = getenv("LD_VTX_POS_STATS"); st_vp = e && *e && *e != '0'; }
+    static long long p[5];
+    if (st_vp || g_ld_vtx_pos == 2 || s_vp.bad != p[4])
+        fprintf(stderr, "[vtx-pos] per 5s (LD_VTX_POS=%d): %lld draws, %lld vertices straight into the ring, %lld not; compared %lld, mismatches %lld (total %lld)%c",
+                g_ld_vtx_pos, s_vp.draws - p[0], s_vp.verts - p[1], s_vp.plain - p[2], s_vp.n - p[3], s_vp.bad - p[4], s_vp.bad, 10);
+    p[0] = s_vp.draws; p[1] = s_vp.verts; p[2] = s_vp.plain; p[3] = s_vp.n; p[4] = s_vp.bad;
     static long long l[14], r[5];
     const long long lost = s_eg.dropped;
     if (st_vl || g_ld_eg_skip == 2 || s_vlc.vl_bad != l[10] || s_vl.late != l[6] || lost != l[11])

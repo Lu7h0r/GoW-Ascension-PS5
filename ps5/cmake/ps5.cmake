@@ -127,6 +127,7 @@ function(gowa_ps5_title target)
     # kin go through stdout/stderr (the console's libc writes them to its own streams, not the redirected ones)
     # (v00.07: every print to stdout/stderr goes into ps5_kit.c's asynchronous log)
     target_link_options(${target} PRIVATE --wrap=pthread_attr_setstacksize
+                        --wrap=vkd3d_set_thread_name --wrap=sceAgcSuspendPoint --wrap=sceAgcDriverSubmitDcb
                         --wrap=printf --wrap=vprintf --wrap=puts --wrap=putchar --wrap=perror
                         --wrap=fprintf --wrap=vfprintf --wrap=fputs --wrap=fputc --wrap=fwrite
                         # (v00.08: a title may not chdir: the kit keeps the folder and makes relative paths absolute)

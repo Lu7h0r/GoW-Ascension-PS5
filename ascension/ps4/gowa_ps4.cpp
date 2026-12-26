@@ -62,6 +62,8 @@ extern "C" void ps5_kit_kobj_start(void);
 extern "C" void ps5_kit_kobj_report(char* out, size_t size);
 extern "C" void ps3_fast_clock_set(int on);                    // ps3kit win32_compat.c: the TSC clock (v00.10)
 extern "C" void ps5_kit_pin(const char* prefix, uint64_t mask, char* out, size_t size);   // the lab's "pin"
+extern "C" volatile int g_ps5_gpu_threads; extern "C" void ps5_kit_svc_apply(void);   // the driver's threads (v01.05)
+extern "C" int ps5_kit_tprio(const char* prefix, int prio, uint64_t mask, char* out, size_t size);   // any thread by its kernel name (v01.05)
 extern "C" int ps5_kit_place(const char* prefix, uint64_t mask);   // threads moved, no rule kept (v00.95)
 extern "C" unsigned long long cellGcm_park_clock_us(unsigned long long now);
 extern "C" void ps5_kit_pin_reload(void);                     // PS5_PIN read again (after env.txt)
@@ -338,6 +340,9 @@ __attribute__((constructor(200))) void gowa_early() {
     // setup had already read the variable, so the wait was still 10 s: in play of 2026-12-10 the first new
     // shader of the session waited the 10 s on a builder and its 18 draws were skipped meanwhile.
     set_default("PS4_D3DCOMPILE_WAIT_MS", "0");
+    // v01.05: the shaders' texts (what the pack is looked up with) from one session to the next, so that the drawing thread
+    // does not write them again when an area first appears (rsx_live_draw.c). =0: none.
+    set_default("LD_HLSL_MEMO_FILE", dpath("hlsl_texts.bin"));
     // v01.02: the title's pack holds the shaders of every level (docs/shader-pack.md); GOWA_SHADER_PACK=<path>: another
     // one, =0: none.
     // GOWA_D3DCOMPILE_DIR=<folder>: another cache folder (with RSX_SHADER_CACHE_DIR and MESA_SHADER_CACHE_DIR: a test as on
@@ -1176,7 +1181,7 @@ extern "C" int g_ld_prefetch, g_ld_wk_delay_ns;
 extern "C" int g_gcm_park_notice;
 extern "C" volatile int g_spu_ll_seq;   // v01.00: spu_coherency.c, SPU_LL_SEQ
 // v00.99's own switches: rsx_vtx_late.h, rsx_vtx_run.h, rsx_tex_swatch.h, rsx_live_draw.c, rsx_ld_present.h, edge_sw99.h
-extern "C" volatile int g_ld_eg_skip, g_ld_vtx_run, g_ld_tex_swatch, g_ld_tex_miss_crc, g_ld_split_present_want, g_edge_sw99[16];
+extern "C" volatile int g_ld_eg_skip, g_ld_vtx_run, g_ld_vtx_pos, g_ld_vtx_help, g_ld_tex_swatch, g_ld_tex_miss_crc, g_ld_split_present_want, g_edge_sw99[16];
 extern "C" volatile int g_w2_frun, g_gcm_report_fast;   // rsx_fifo_run.h, gcm_walk_fast.h
 extern "C" volatile int g_ld_fps_2way, g_ld_fp1, g_ld_pso_count, g_ld_surf_keys, g_ld_surf_probe_memo;   // rsx_ld_fps2way.h, _fp1pass.h, _psocount.h, _surfkeys.h
 extern "C" void spurs_lane_prio_lab(const char* arg, char* out, size_t size);   // the lab's "spr" (cellSpurs.c)
@@ -1185,12 +1190,16 @@ extern "C" void cellGcm_set_flip_pace(double fps); extern "C" double cellGcm_fli
 // v01.01: poll_kick.inc, ppu_sysprx.cpp, sys_timer.c
 extern "C" volatile int g_ld_vsync;   /* rsx_live_draw.c */
 extern "C" volatile int g_gcm_blit_main;   /* cellGcmSys.c, LD_BLIT_MAIN_SKIP */
+extern "C" volatile int g_ld_flash, g_ld_tex_back;   /* rsx_flash.inc, rsx_live_draw.c (v01.05) */
+extern "C" struct spu_ib_sw { int irq; char pad[60]; } g_spu_ib_sw;   /* spu_channels.c */
+extern "C" volatile int g_ld_tex_dd_post;   /* LD_TEX_DEDUP_POST (rsx_live_draw.c) */
+extern "C" int g_edge_idx;   /* host/spu/edge_gowa/edge_idx.h */
 extern "C" volatile int g_edge6_on, g_edge6_prio, g_edge6_mask;   /* rsx_live_draw.c, cellSpurs.c (host/spu/edge6.c) */
 extern "C" volatile int g_spurs_poll_kick, g_lwm_spin_us, g_sys_usleep_spin_us, g_spurs_pm_fast;
 void lab_sw(int fd, const char* arg)
 {
-    static const struct { const char* name; int* v; } k[] = { { "llseq", (int*)&g_spu_ll_seq }, { "ldpf", &g_ld_prefetch }, { "wkns", &g_ld_wk_delay_ns }, { "pknotice", &g_gcm_park_notice },
-        { "egskip", (int*)&g_ld_eg_skip }, { "vrun", (int*)&g_ld_vtx_run }, { "texsw", (int*)&g_ld_tex_swatch },
+    static const struct { const char* name; int* v; } k[] = { { "llseq", (int*)&g_spu_ll_seq }, { "ldpf", &g_ld_prefetch }, { "wkns", &g_ld_wk_delay_ns }, { "flash", (int*)&g_ld_flash }, { "idx", &g_edge_idx }, { "ibirq", &g_spu_ib_sw.irq }, { "texdup", (int*)&g_ld_tex_dd_post }, { "gputhr", (int*)&g_ps5_gpu_threads }, { "texback", (int*)&g_ld_tex_back }, { "pknotice", &g_gcm_park_notice },
+        { "egskip", (int*)&g_ld_eg_skip }, { "vrun", (int*)&g_ld_vtx_run }, { "vpos", (int*)&g_ld_vtx_pos }, { "vhelp", (int*)&g_ld_vtx_help }, { "texsw", (int*)&g_ld_tex_swatch },
         { "texcrc", (int*)&g_ld_tex_miss_crc }, { "frun", (int*)&g_w2_frun }, { "repfast", (int*)&g_gcm_report_fast },
         { "fps2", (int*)&g_ld_fps_2way }, { "fp1", (int*)&g_ld_fp1 }, { "psoc", (int*)&g_ld_pso_count }, { "skeys", (int*)&g_ld_surf_keys }, { "smemo", (int*)&g_ld_surf_probe_memo }, { "pqueue", (int*)&g_ld_split_present_want },
         { "d640p", (int*)&g_edge_sw99[0] }, { "d640c", (int*)&g_edge_sw99[1] }, { "pl74c", (int*)&g_edge_sw99[2] },
@@ -1206,6 +1215,7 @@ void lab_sw(int fd, const char* arg)
         if (!strncmp(arg, k[i].name, l) && arg[l] == ' ') __atomic_store_n(k[i].v, atoi(arg + l + 1), __ATOMIC_RELAXED);
         o += snprintf(out + o, sizeof out - o, "%s %d%s", k[i].name, *k[i].v, i + 1 < sizeof k / sizeof k[0] ? ", " : "\n");
     }
+    ps5_kit_svc_apply();
     lab_send(fd, out, (size_t)o);
 }
 void lab_spusleep(int fd, const char* arg) {
@@ -1386,6 +1396,15 @@ void* lab_thread(void* arg) {
                 if (!strncmp(cmd, "stats", 5)) lab_stats(fd);
                 else if (!strncmp(cmd, "log", 3)) lab_tail(fd, dpath("logs/gowa.log"), cmd[3] ? atoi(cmd + 4) : 80, nullptr);
                 else if (!strncmp(cmd, "threads", 7)) ps4_kstate_report(fd, "lab", 500);
+#if defined(__PROSPERO__)
+                else if (!strncmp(cmd, "tprio ", 6)) {   // tprio <name prefix, ~ for a space> [priority 256-767] [processors, hex]
+                    static char out[16 * 1024]; char nm[40] = ""; int pr = 0; unsigned long long m = 0;
+                    if (sscanf(cmd + 6, "%39s %d %llx", nm, &pr, &m) >= 1) {
+                        for (char* q = nm; *q; q++) if (*q == '~') *q = ' ';
+                        ps5_kit_tprio(nm, pr, m, out, sizeof out); lab_say(fd, out[0] ? out : "no such thread\n");
+                    }
+                }
+#endif
                 else if (!strncmp(cmd, "profile", 7)) lab_profile(fd, cmd[7] ? cmd + 8 : "");
                 else if (!strncmp(cmd, "shot", 4)) lab_shot(fd);
                 else if (!strncmp(cmd, "pool", 4)) lab_pool(fd, cmd[4] ? cmd + 5 : "");
@@ -1509,6 +1528,11 @@ void* lab_thread(void* arg) {
                     sscanf(cmd + 3, "%i %d %d %d %d %d", (int*)&mask, &polls, &st[0], &st[1], &st[2], &st[3]);
                     char out[64];
                     snprintf(out, sizeof out, "pad: %d waiting\n", cellPad_lab_press(mask, polls, st));
+                    lab_say(fd, out);
+                }
+                else if (!strncmp(cmd, "joblog", 6)) {   // joblog [ms]: the EDGE jobs, the reports and the draws, to joblog.bin
+                    char out[512];
+                    ps3_jl_capture(cmd[6] ? atoi(cmd + 7) : 100, "/data/GOWA/joblog.bin", out, sizeof out);
                     lab_say(fd, out);
                 }
                 else if (!strncmp(cmd, "trace", 5)) {   // trace [ms]: a frame timeline (ps3_trace.h), to trace.bin

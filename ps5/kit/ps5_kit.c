@@ -364,6 +364,8 @@ static pthread_mutex_t s_pin_lock = PTHREAD_MUTEX_INITIALIZER;
 // one of the two does not run at all (the game stood still until the worker was moved away). SPU workers 0 and 4 change
 // places: 4 beside the main thread (any one: ZP_MUX=1 lets every worker run every SPU); gowa_ps4.cpp's place_governor moves it to
 // logical 11 where the main thread is the limit. PS5_PIN=v98 gives back the old rules, and stops the governor.
+// v01.05: the recorder stays beside the walker and also converts the vertices the walker hands it (LD_VTX_HELP): the two
+// share the data in their core's caches. A thread of its own for that, with the recorder at 0xaa0: no better in chapter 18, 0.2 ms worse elsewhere.
 static const char s_pin_default[] = "P1 main=1;rsx walker=8;"
                                     "SPU worker 0=400;SPU worker 1=10;SPU worker 2=40;SPU worker 3=100;"
                                     "SPU worker 4=2;SPU worker 5=1000;rsx record=4;menu picture=280;*=1ff0";
@@ -1187,6 +1189,104 @@ static int pin_sweep_locked(void) {
                (unsigned long long)rest, names);
     }
     return moved;
+}
+
+// --- The driver's own threads (v01.05) -----------------------------------------------------------------
+// vkd3d's fence worker (the only one that sees that the GPU has finished: every count of the hidden-object tests and every
+// frame's end waits for it), RADV's submit and kick threads and vkd3d's device worker are not made through
+// ps5_kit_pthread_create: they had their creator's processors and priority, and all of them were made by the draw thread: they
+// shared processor 3 (0x8) with it, FIFO at the same priority. It does not give way in a heavy frame, so a finished GPU was seen
+// only when the draw thread itself slept: in chapter 18 and the giant fights the fence worker's 20-100 us sleeps took 5-8 ms more
+// than asked ("radv/ps5 waits: ... oversleep"), 1-2 ms in the light scenes: the counts came 4-8 ms late, or past the 8 ms after
+// which an object counts as visible (its lighting job and its draw for nothing).
+// Now they run on the processors no SPU worker has (0x2a0: 5, 7, 9) and ahead of the game's threads.
+//   PS5_GPU_THREADS=0: as before. PS5_GPU_PRIO (500), PS5_GPU_CORES (2a0, hex): their priority and processors.
+// The threads name themselves (vkd3d_set_thread_name) or are known by what they call (--wrap, ps5.cmake).
+#define KIT_NSVC 16
+static struct { pthread_t th; char name[24]; int prio0, prio; uint64_t mask0, mask; int own; volatile int used; } s_svc[KIT_NSVC];
+static pthread_mutex_t s_svc_lock = PTHREAD_MUTEX_INITIALIZER;
+volatile int g_ps5_gpu_threads = 1;
+static int s_svc_on = -1, s_svc_prio = 500; static uint64_t s_svc_mask = 0x2a0;
+static void svc_register(const char* name) {
+    pthread_mutex_lock(&s_svc_lock);
+    if (s_svc_on < 0) {
+        const char* e = getenv("PS5_GPU_THREADS"); s_svc_on = !(e && e[0] == '0'); g_ps5_gpu_threads = s_svc_on;
+        if ((e = getenv("PS5_GPU_PRIO")) && atoi(e) >= 256 && atoi(e) <= 767) s_svc_prio = atoi(e);
+        if ((e = getenv("PS5_GPU_CORES"))) s_svc_mask = strtoull(e, NULL, 16);
+    }
+    const pthread_t me = pthread_self();
+    int k = -1;
+    for (int i = 0; i < KIT_NSVC && k < 0; i++)
+        if (s_svc[i].used && pthread_equal(s_svc[i].th, me)) k = i;
+    if (k < 0)
+        for (int i = 0; i < KIT_NSVC && k < 0; i++)
+            if (!s_svc[i].used) {
+                k = i;
+                s_svc[i].th = me; snprintf(s_svc[i].name, sizeof s_svc[i].name, "%s", name);
+                scePthreadGetprio((void*)me, &s_svc[i].prio0); scePthreadGetaffinity((void*)me, &s_svc[i].mask0);
+                int own = 0;   // one of the kit's threads that calls in here itself (the recorder) keeps its place
+                for (int j = 0; j < KIT_MAX_THREADS && !own; j++)
+                    own = __atomic_load_n(&s_threads[j].alive, __ATOMIC_ACQUIRE) == 1 && pthread_equal(s_threads[j].self, me);
+                s_svc[i].own = own;
+                if (s_svc_on && !own) {
+                    scePthreadSetprio((void*)me, s_svc_prio);
+                    if (s_svc_mask & s_all_cores) scePthreadSetaffinity((void*)me, s_svc_mask & s_all_cores);
+                }
+                scePthreadGetprio((void*)me, &s_svc[i].prio); scePthreadGetaffinity((void*)me, &s_svc[i].mask);
+                ps4_boot_tracef("driver thread \"%s\"%s: priority %d -> %d, processors 0x%llx -> 0x%llx", name, own ? " (the kit's)" : "", s_svc[i].prio0,
+                                s_svc[i].prio, (unsigned long long)s_svc[i].mask0, (unsigned long long)s_svc[i].mask);
+                __atomic_store_n(&s_svc[i].used, 1, __ATOMIC_RELEASE);
+            }
+    pthread_mutex_unlock(&s_svc_lock);
+}
+// The lab's "sw gputhr 0|1": the driver's threads as they were, or in their place.
+void ps5_kit_svc_apply(void) {
+    pthread_mutex_lock(&s_svc_lock);
+    const int on = g_ps5_gpu_threads != 0;
+    if (s_svc_on >= 0 && s_svc_on != on) {
+        s_svc_on = on;
+        for (int i = 0; i < KIT_NSVC; i++) {
+            if (!s_svc[i].used || s_svc[i].own) continue;
+            scePthreadSetprio((void*)s_svc[i].th, on ? s_svc_prio : s_svc[i].prio0);
+            scePthreadSetaffinity((void*)s_svc[i].th, on ? s_svc_mask & s_all_cores : s_svc[i].mask0);
+        }
+    }
+    pthread_mutex_unlock(&s_svc_lock);
+}
+void __real_vkd3d_set_thread_name(const char* name);
+void __wrap_vkd3d_set_thread_name(const char* name) { __real_vkd3d_set_thread_name(name); svc_register(name ? name : "vkd3d"); }
+int __real_sceAgcSuspendPoint(void);
+int __wrap_sceAgcSuspendPoint(void) {   // RADV's kick thread
+    static pthread_t seen;
+    if (!seen || !pthread_equal(seen, pthread_self())) { seen = pthread_self(); svc_register("radv kick"); }
+    return __real_sceAgcSuspendPoint();
+}
+int __real_sceAgcDriverSubmitDcb(void* description);
+int __wrap_sceAgcDriverSubmitDcb(void* description) {   // whoever submits: Mesa's queue thread, or the caller itself
+    static pthread_t seen[2];
+    const pthread_t me = pthread_self();
+    if (!(seen[0] && pthread_equal(seen[0], me)) && !(seen[1] && pthread_equal(seen[1], me))) { seen[1] = seen[0]; seen[0] = me; svc_register("gpu submit"); }
+    return __real_sceAgcDriverSubmitDcb(description);
+}
+// The lab's "tprio <name prefix> [priority] [processors, hex]": these threads, and the kit's own by name; priority and processors 0: only shown.
+int ps5_kit_tprio(const char* prefix, int prio, uint64_t mask, char* out, size_t size) {
+    size_t n = 0;
+    int hits = 0;
+    if (size) out[0] = 0;
+    for (int i = 0; i < KIT_NSVC + KIT_MAX_THREADS; i++) {
+        pthread_t th; const char* name;
+        if (i < KIT_NSVC) { if (!__atomic_load_n(&s_svc[i].used, __ATOMIC_ACQUIRE)) continue; th = s_svc[i].th; name = s_svc[i].name; }
+        else { struct kit_thread* t = &s_threads[i - KIT_NSVC]; if (__atomic_load_n(&t->alive, __ATOMIC_ACQUIRE) != 1) continue; th = t->self; name = t->name; }
+        if (strncmp(name, prefix, strlen(prefix))) continue;
+        hits++;
+        int p0 = -1, p1 = -1; uint64_t m0 = 0, m1 = 0;
+        scePthreadGetprio((void*)th, &p0); scePthreadGetaffinity((void*)th, &m0);
+        if (prio >= 256 && prio <= 767) scePthreadSetprio((void*)th, prio);
+        if (mask) scePthreadSetaffinity((void*)th, mask);
+        scePthreadGetprio((void*)th, &p1); scePthreadGetaffinity((void*)th, &m1);
+        if (n + 160 < size) n += (size_t)snprintf(out + n, size - n, "  %-24s priority %d -> %d, processors 0x%llx -> 0x%llx\n", name, p0, p1, (unsigned long long)m0, (unsigned long long)m1);
+    }
+    return hits;
 }
 
 // Two looks interval_ms apart, into fd (write() only): every thread, the CPU time it got in between first. "READY"

@@ -442,6 +442,8 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         extern void vm_write32(uint32_t a, uint32_t v);
         { extern int (*g_gcm_label_hook)(u32, u32, int);
           if (g_gcm_label_hook && g_gcm_label_hook(s_sem_off, data, 0)) return 0; }
+        { extern int rsx_live_draw_label_later(u32 addr, u32 val);   /* LD_VTX_HELP: behind the conversions of the draws before it */
+          if (rsx_live_draw_label_later(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), data)) return 0; }
         vm_write32(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), data);
         return 0;
       } }

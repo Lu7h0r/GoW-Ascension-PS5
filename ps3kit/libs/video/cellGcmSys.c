@@ -4247,7 +4247,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                      * label release and a report each show the guest how far
                      * the RSX has got: no conversion may still be pending
                      * (except at a ZPASS report: gcm_report_needs_vtx_join). */
-                    if (m == 0x50u || m == 0x1D70u || m == 0x1D74u ||
+                    if (m == 0x50u || m == 0x1D70u ||   /* (0x1D74: rsx_live_draw_label_later) */
                         (m == 0x1800u && gcm_report_needs_vtx_join(vm_read32(dea))))
                         rsx_live_draw_vtx_join();
                     rsx_process_method(&s_state, m, vm_read32(dea));

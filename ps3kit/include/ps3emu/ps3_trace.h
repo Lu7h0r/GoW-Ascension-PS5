@@ -21,6 +21,12 @@ void ps3_tr_turn(int kind, int id);      /* one turn of a polling loop: turns le
 void ps3_tr_set_ovl(int ovl);            /* the SPU code this thread's run had resident at its end */
 int  ps3_tr_ovl(void);
 int  ps3_tr_capture(int ms, const char* path, char* out, unsigned long size);   /* the lab */
+/* v01.05, the job log (the lab's "joblog <ms>"): records of 32-bit words, each led by kind << 16 | words, its first two
+ * after that the time in us. 1 = an EDGE job (edge_rgn.h), 2 = a report method of the walker, 3 = a draw of the walker,
+ * 4 = a flip. Off: one load a hook. */
+extern volatile int g_ps3_jl_on;
+void ps3_jl_put(int kind, const uint32_t* w, uint32_t n);
+int  ps3_jl_capture(int ms, const char* path, char* out, unsigned long size);
 #ifdef __cplusplus
 }
 #endif
