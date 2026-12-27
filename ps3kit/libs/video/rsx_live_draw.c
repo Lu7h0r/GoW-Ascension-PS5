@@ -204,6 +204,8 @@ static int ld_ps4_signal_event(void* event) { return SetEvent((HANDLE)event) ? 0
 #else
 #include "rsx_fsr3.h"   /* FSR3_FG: AMD FSR 3.1 frame generation (ar-fsr) */
 #endif
+#include "rsx_strstr.h"
+#define strstr rsx_strstr   /* v01.07: the shader texts' searches, 16 bytes at a time (the same answers) */
 static int s_fsr3_game_frame;   /* set by the caller of ld_present: 1 = a game frame, 0 = movie */
 /* In-game settings menu (rsx_ingame_menu.h, included before ld_pp_present; ovl 2026-11-11): what it changes while
  * playing lives here, above the code that reads it. */
@@ -289,6 +291,19 @@ static struct {
     unsigned long long watch_us, watch_n;   /* LD_TEX_WATCH: ps4_vm_watch_sync on this thread (mprotect, its lock) */
 } g_ld_ht;
 static __declspec(thread) int t_ld_ht_thread;
+/* LD_WALK_SAMPLE (below): what the walking thread did, one note a texture check ('T') or copy command ('B'), for the file. */
+typedef struct { unsigned long long t; unsigned kind, v[7]; } ld_ws_note_t;
+#define LD_WS_NOTES 8192u
+static ld_ws_note_t s_ws_notes[LD_WS_NOTES];
+static volatile unsigned s_ws_note_head;
+volatile int g_ld_ws_on;
+void ld_ws_note(unsigned kind, unsigned a, unsigned b, unsigned c, unsigned d, unsigned e, unsigned f, unsigned g)
+{
+    extern unsigned long long ps3_qpc_us(void);
+    ld_ws_note_t* n = &s_ws_notes[__atomic_fetch_add(&s_ws_note_head, 1u, __ATOMIC_ACQ_REL) & (LD_WS_NOTES - 1u)];   /* any thread */
+    n->t = ps3_qpc_us(); n->kind = kind;
+    n->v[0] = a; n->v[1] = b; n->v[2] = c; n->v[3] = d; n->v[4] = e; n->v[5] = f; n->v[6] = g;
+}
 static int g_ld_hitch_ms = -1;
 static unsigned long long ld_hitch_clock(void)
 {
@@ -650,6 +665,7 @@ typedef struct {
     u32 seen_frame;            /* the frame its source was last hashed in */
     u32 sw_ok, sw_sum, sw_frame;   /* LD_TEX_SWATCH: its last hash (made in sw_frame) is a baseline; its blocks'
                                     * written counts then */
+    u32 sw_held, sw_queued;    /* LD_TEX_READ_KB: that hash was made with all marks in place; waits to be read in the background */
 } texcache_t;
 typedef struct {
     u32 location, offset, format, width, height, pitch;
@@ -3727,15 +3743,50 @@ static volatile unsigned s_hs_head;         /* written by the handler only (one 
 static volatile unsigned long long s_hs_pending;   /* when the last signal went out, until its handler ran */
 static unsigned s_hs_us = 2000, s_hs_after_ms = 30, s_hs_seen;
 static int s_hs_on = -1;
+/* LD_WALK_SAMPLE=<file> (default off; v01.07): the same sampler without a threshold, every LD_HITCH_SAMPLE_US (then 500), and
+ * every sample and every frame's sums written to the file as they are: which work a 21 ms frame has that a 16 ms frame has not.
+ * Records of u32 kind, u32 bytes: 'S' an ld_hs_sample, 'F' an ld_ws_frame. Read by scripts/ps5/walk-sample.py. */
+typedef struct { unsigned long long t, gap, w[8], ht[15], flush_wait, present, draws, vtx, files, file_bytes; unsigned frame, zero; } ld_ws_frame;
+#define LD_WS_FRAMES 512u
+static ld_ws_frame s_ws_fr[LD_WS_FRAMES];
+static volatile unsigned s_ws_head;
+static FILE* s_ws_f;
+/* and the recorder's thread ("rsx record", rsx_ld_split.h) in the same way, as 'R' records: what it does while the walker waits for it */
+static ld_hs_sample s_hr[LD_HS_RING];
+static volatile unsigned s_hr_head;
+static volatile unsigned long long s_hr_pending;
+static void ld_ws_write(void)   /* the sampler's thread */
+{
+    static unsigned ts, tf, tn, tr;
+    const unsigned hr = __atomic_load_n(&s_hr_head, __ATOMIC_ACQUIRE);
+    const unsigned hn0 = __atomic_load_n(&s_ws_note_head, __ATOMIC_ACQUIRE), hn = hn0 > 32u ? hn0 - 32u : 0u /* the last may not be whole yet */, hs = __atomic_load_n(&s_hs_head, __ATOMIC_ACQUIRE), hf = __atomic_load_n(&s_ws_head, __ATOMIC_ACQUIRE);
+    if (hs - ts < 256u && hf - tf < 64u && hn - tn < 1024u) return;
+    if (hn - tn > LD_WS_NOTES) tn = hn - LD_WS_NOTES;
+    if (hs - ts > LD_HS_RING) ts = hs - LD_HS_RING;
+    if (hf - tf > LD_WS_FRAMES) tf = hf - LD_WS_FRAMES;
+    unsigned h[2] = { 'S', sizeof(ld_hs_sample) };
+    for (; ts != hs; ts++) { fwrite(h, 8, 1, s_ws_f); fwrite(&s_hs[ts & (LD_HS_RING - 1u)], sizeof(ld_hs_sample), 1, s_ws_f); }
+    h[0] = 'R';
+    if (hr - tr > LD_HS_RING) tr = hr - LD_HS_RING;
+    for (; tr != hr; tr++) { fwrite(h, 8, 1, s_ws_f); fwrite(&s_hr[tr & (LD_HS_RING - 1u)], sizeof(ld_hs_sample), 1, s_ws_f); }
+    h[0] = 'F'; h[1] = sizeof(ld_ws_frame);
+    for (; tf != hf; tf++) { fwrite(h, 8, 1, s_ws_f); fwrite(&s_ws_fr[tf & (LD_WS_FRAMES - 1u)], sizeof(ld_ws_frame), 1, s_ws_f); }
+    h[0] = 'N'; h[1] = sizeof(ld_ws_note_t);
+    for (; tn != hn; tn++) { fwrite(h, 8, 1, s_ws_f); fwrite(&s_ws_notes[tn & (LD_WS_NOTES - 1u)], sizeof(ld_ws_note_t), 1, s_ws_f); }
+    fflush(s_ws_f);
+}
 static void ld_hs_handler(int sig, siginfo_t* si, void* ctx)
 {
     (void)sig; (void)si;
     const int saved = errno;
     const ucontext_t* uc = (const ucontext_t*)ctx;
-    const uintptr_t hi = g_gcm_walk_pass_stack_hi, code_end = (uintptr_t)__eh_frame_hdr_start;
-    const unsigned i = s_hs_head;
-    ld_hs_sample* s = &s_hs[i & (LD_HS_RING - 1u)];
-    s->t = __atomic_load_n(&s_hs_pending, __ATOMIC_ACQUIRE);   /* when the sampler sent it (no clock read in here) */
+    const int rec = s_ws_f && g_lrs_thread == (uintptr_t)pthread_self();   /* the recorder (LD_WALK_SAMPLE only) */
+    const uintptr_t hi = rec ? g_lrs_stack_hi : g_gcm_walk_pass_stack_hi, code_end = (uintptr_t)__eh_frame_hdr_start;
+    volatile unsigned* const head = rec ? &s_hr_head : &s_hs_head;
+    volatile unsigned long long* const pending = rec ? &s_hr_pending : &s_hs_pending;
+    const unsigned i = *head;
+    ld_hs_sample* s = rec ? &s_hr[i & (LD_HS_RING - 1u)] : &s_hs[i & (LD_HS_RING - 1u)];
+    s->t = __atomic_load_n(pending, __ATOMIC_ACQUIRE);   /* when the sampler sent it (no clock read in here) */
     s->pc[0] = (uint64_t)uc->uc_mcontext.mc_rip;
     int n = 0;
     uintptr_t sp = (uintptr_t)uc->uc_mcontext.mc_rsp & ~(uintptr_t)7;
@@ -3748,8 +3799,8 @@ static void ld_hs_handler(int sig, siginfo_t* si, void* ctx)
         }
     }
     for (; n < LD_HS_DEPTH; n++) s->pc[1 + n] = 0;
-    __atomic_store_n(&s_hs_head, i + 1u, __ATOMIC_RELEASE);
-    __atomic_store_n(&s_hs_pending, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(head, i + 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(pending, 0ull, __ATOMIC_RELEASE);
     errno = saved;
 }
 static void* ld_hs_thread(void* arg)
@@ -3760,6 +3811,14 @@ static void* ld_hs_thread(void* arg)
     for (;;) {
         struct timespec ts = { 0, (long)s_hs_us * 1000L };
         nanosleep(&ts, NULL);
+        if (s_ws_f) {
+            ld_ws_write();
+            const uintptr_t rt = g_lrs_thread; const unsigned long long nr = ps3_qpc_us(), pr = __atomic_load_n(&s_hr_pending, __ATOMIC_ACQUIRE);
+            if (rt && (!pr || nr - pr >= 100000ull)) {
+                __atomic_store_n(&s_hr_pending, nr, __ATOMIC_RELEASE);
+                if (pthread_kill((pthread_t)rt, SIGRTMIN + 7) != 0) __atomic_store_n(&s_hr_pending, 0ull, __ATOMIC_RELEASE);
+            }
+        }
         const unsigned long long t0 = __atomic_load_n(&g_gcm_walk_pass_t0, __ATOMIC_ACQUIRE);
         const uintptr_t th = g_gcm_walk_pass_thread;
         if (!t0 || !th || g_ld_hitch_ms <= 0) continue;
@@ -3778,8 +3837,13 @@ static void ld_hs_start(void)
     const char* e = getenv("LD_HITCH_SAMPLE");
     s_hs_on = !(e && e[0] == '0');
     if (!s_hs_on) return;
+    const char* wf = getenv("LD_WALK_SAMPLE");
+    if (wf && wf[0] == '/' && (s_ws_f = fopen(wf, "wb")) != NULL) {
+        const unsigned h[2] = { 'H', 8 }; const unsigned long long eh = (unsigned long long)(uintptr_t)__eh_frame_hdr_start;
+        fwrite(h, 8, 1, s_ws_f); fwrite(&eh, 8, 1, s_ws_f); s_hs_us = 500; s_hs_after_ms = 0; g_ld_ws_on = 1;
+    }
     if ((e = getenv("LD_HITCH_SAMPLE_US")) && atoi(e) >= 200) s_hs_us = (unsigned)atoi(e);
-    if ((e = getenv("LD_HITCH_SAMPLE_AFTER_MS")) && atoi(e) >= 1) s_hs_after_ms = (unsigned)atoi(e);
+    if (!s_ws_f && (e = getenv("LD_HITCH_SAMPLE_AFTER_MS")) && atoi(e) >= 1) s_hs_after_ms = (unsigned)atoi(e);
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = ld_hs_handler;
@@ -3884,6 +3948,18 @@ static void ld_hitch_frame(long long gap_us)
     const unsigned long long fw = (unsigned long long)g_ld_flush_wait_us;
     const unsigned long long pr = (unsigned long long)g_ld_present_us;
     const unsigned long long dr = (unsigned long long)g_ld_draws_total;
+#if defined(__PROSPERO__)
+    if (s_ws_f && primed) {   /* LD_WALK_SAMPLE */
+        static unsigned long long vt0; const unsigned long long vt = (unsigned long long)g_ld_vtx_total;
+        ld_ws_frame* f = &s_ws_fr[s_ws_head & (LD_WS_FRAMES - 1u)];
+        f->t = now_w; f->gap = (unsigned long long)gap_us;
+        for (int i = 0; i < 8; i++) f->w[i] = w[i] - w0[i];
+        _Static_assert(sizeof g_ld_ht == sizeof f->ht, "ld_ws_frame.ht"); memcpy(f->ht, &g_ld_ht, sizeof f->ht);
+        f->flush_wait = fw - fw0; f->present = pr - pr0; f->draws = dr - dr0; f->vtx = vt - vt0; vt0 = vt;
+        f->files = (unsigned long long)(fc - fc0); f->file_bytes = (unsigned long long)(fb - fb0); f->frame = g_ld_frames; f->zero = 0;
+        __atomic_store_n(&s_ws_head, s_ws_head + 1u, __ATOMIC_RELEASE);
+    }
+#endif
     if (primed && !s_ld_hitch_quiet && gap_us >= (long long)g_ld_hitch_ms * 1000) {
         static unsigned n;
         if (++n <= 400 || n % 50 == 0) {
@@ -5893,6 +5969,24 @@ __attribute__((target("avx2"))) static u64 ld_th2_hash_avx2(const u8* src, u32 s
     _mm256_storeu_si256((__m256i*)(lane + 8), a2); _mm256_storeu_si256((__m256i*)(lane + 12), a3);
     return ld_th2_finish(lane, src, i, span);
 }
+/* LD_TEX_READ_KB (rsx_tex_swatch.h): n bytes more (whole 128-byte stripes) of a hash that is made in parts. */
+__attribute__((target("avx2"))) static void ld_th2_part_avx2(u64 lane[16], const u8* src, u32 n)
+{
+    const __m256i km = _mm256_set1_epi64x((long long)LD_TH2_M);
+    __m256i a0 = _mm256_loadu_si256((const __m256i*)(lane + 0)), a1 = _mm256_loadu_si256((const __m256i*)(lane + 4));
+    __m256i a2 = _mm256_loadu_si256((const __m256i*)(lane + 8)), a3 = _mm256_loadu_si256((const __m256i*)(lane + 12));
+    const u32 pf = g_ld_prefetch ? 1024u : 0u;
+    for (u32 i = 0; i + 128 <= n; i += 128) {
+        _mm_prefetch((const char*)src + i + pf, _MM_HINT_T0); _mm_prefetch((const char*)src + i + pf + 64u, _MM_HINT_T0);
+        const __m256i w0 = _mm256_loadu_si256((const __m256i*)(src + i));
+        const __m256i w1 = _mm256_loadu_si256((const __m256i*)(src + i + 32));
+        const __m256i w2 = _mm256_loadu_si256((const __m256i*)(src + i + 64));
+        const __m256i w3 = _mm256_loadu_si256((const __m256i*)(src + i + 96));
+        LD_TH2_V_STEP(a0, w0); LD_TH2_V_STEP(a1, w1); LD_TH2_V_STEP(a2, w2); LD_TH2_V_STEP(a3, w3);
+    }
+    _mm256_storeu_si256((__m256i*)(lane + 0), a0); _mm256_storeu_si256((__m256i*)(lane + 4), a1);
+    _mm256_storeu_si256((__m256i*)(lane + 8), a2); _mm256_storeu_si256((__m256i*)(lane + 12), a3);
+}
 #undef LD_TH2_V_STEP
 #endif
 static int s_ld_th2 = -1;   /* 0 off, 1 scalar, 2 AVX2 */
@@ -5917,6 +6011,23 @@ static u64 ld_th2_hash(const u8* src, u32 span)
     if (s_ld_th2 == 2) return ld_th2_hash_avx2(src, span);
 #endif
     return ld_th2_hash_scalar(src, span);
+}
+
+/* A hash in parts (ld_th2_seed first): after ld_th2_part over [0, whole), whole = span & ~127, ld_th2_end gives ld_th2_hash's value. */
+static void ld_th2_part(u64 lane[16], const u8* src, u32 n)
+{
+#if defined(__x86_64__) || defined(_M_X64)
+    if (s_ld_th2 == 2) { ld_th2_part_avx2(lane, src, n); return; }
+#endif
+    for (u32 i = 0; i + 128 <= n; i += 128)
+        for (int k = 0; k < 16; k++) { u64 w; memcpy(&w, src + i + 8u * (u32)k, 8); lane[k] = ld_th2_step(lane[k], w); }
+}
+static u64 ld_th2_end(u64 lane[16], const u8* src, u32 whole, u32 span)
+{
+    u32 i = whole;
+    for (; i + 32 <= span; i += 32)
+        for (int k = 0; k < 4; k++) { u64 w; memcpy(&w, src + i + 8u * (u32)k, 8); lane[k] = ld_th2_step(lane[k], w); }
+    return ld_th2_finish(lane, src, i, span);
 }
 
 volatile long long g_ld_tex_hash_skipped, g_ld_tex_hash_done;
@@ -7312,6 +7423,10 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
             const unsigned long long hh0 = ld_hitch_clock();   /* LD_HITCH_MS */
             const u64 hash = texture_content_hash(t, &readable);
             if (hh0) g_ld_ht.tex_hash_us += ld_hitch_clock() - hh0;
+            if (g_ld_ws_on)   /* LD_WALK_SAMPLE: why it was looked at */
+                ld_ws_note('T', t->offset, texture_source_span(t), t->location | (t->format & 0xFFu) << 8 | (readable && hash != entry->content_hash ? 2u : 0u) |
+                           (tex_back ? 4u : 0u) | (tex_young ? 8u : 0u), (u32)t->width << 16 | t->height,
+                           entry->dynamic_frame ? g_ld_frames - entry->dynamic_frame : ~0u, sw, g_ld_frames - entry->born_frame);
             if (sw) sw = ld_tsw_hashed(entry, t, sw, sw_mode, readable, hash);   /* LD_TEX_SWATCH: as the marks said? */
             if (tw_armed) g_ld_tw_armed++;   /* LD_TEX_WATCH (its baseline is set at the end of this block) */
             if (tw_verify && readable && hash != entry->content_hash) {
@@ -7428,6 +7543,7 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
             entry->tw_gen = tw_armed && readable && hash == entry->content_hash ? tw_gen_new : 0u;
             /* LD_TEX_SWATCH: likewise, and only with the marks long in place (TSW_TRUST) */
             entry->sw_ok = (sw & TSW_TRUST) != 0u && readable && hash == entry->content_hash;
+            entry->sw_held = sw != 0u && readable && hash == entry->content_hash;   /* LD_TEX_READ_KB: the marks were set before it */
             entry->sw_sum = sw_sum;
             entry->sw_frame = g_ld_frames;
         }
@@ -7556,10 +7672,11 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
             const u32 span = texture_source_span(t);
             (void)ld_dirty_sync(span ? guest_ptr(t->location, t->offset, span) : NULL, span);
             replacement.dirty_gen = s_dirty_gen;
-        } else ld_tsw_new(t);   /* LD_TEX_SWATCH */
+        } else ld_tsw_new(t, &replacement);   /* LD_TEX_SWATCH */
         const unsigned long long hh0 = ld_hitch_clock();   /* LD_HITCH_MS */
         const unsigned long long lh0 = ps3_qpc_us();
         replacement.content_hash = texture_content_hash(t, &readable);
+        if (!readable) replacement.sw_held = 0;
         g_lds_hash_us += ps3_qpc_us() - lh0;
         if (hh0) g_ld_ht.tex_hash_us += ld_hitch_clock() - hh0;
         /* LD_LOAD_STATS: is the new key's content already cached under another
@@ -18084,6 +18201,9 @@ static void ld_hm_put(u64 k0, u64 k1, const char* text, int ret, u32 extra)
 #if !defined(LD_HLSL_SRC_HASH)
 #define LD_HLSL_SRC_HASH ""
 #endif
+#if !defined(LD_HLSL_SRC_SAME)
+#define LD_HLSL_SRC_SAME LD_HLSL_SRC_HASH   /* v01.07: an earlier version whose texts are the same (CMakeLists.txt): its file goes on */
+#endif
 #define LD_HMF_MAX (144u << 20)   /* ~3 MB an area: the whole game */
 typedef struct { u32 magic, len; u64 k0, k1, sum; int ret; u32 extra; } ld_hmf_t;
 typedef struct { size_t n, cap; u8 b[]; } ld_hmf_buf;
@@ -18134,13 +18254,13 @@ static void ld_hm_file_open(void)
     if (once++ || !ld_hm_mode() || !path || !*path || !strcmp(path, "0") || !LD_HLSL_SRC_HASH[0]) return;
     static const char* const sw[] = { "LD_WPOS_SNAP", "LD_FP_PREC", "LD_FP_SRC2ABS", "LD_FP_FACE", "LD_FP_NRM_SAFE", "LD_FP_DP3_PRECISE",
         "LD_FP_BRANCH_ANY", "LD_FP_CC_PRED", "LD_FP_EXPORT_GATHER", "LD_FP_ALIAS_SYNC", "LD_EXP_TEX", "LD_FP_NO_PERSP_CORR", "LD_VP_CC_EITHER" };
-    u64 ver = fnv1a(LD_HLSL_SRC_HASH, sizeof LD_HLSL_SRC_HASH, 0x31545848ull);
+    u64 ver = fnv1a(LD_HLSL_SRC_HASH, sizeof LD_HLSL_SRC_HASH, 0x31545848ull), was = fnv1a(LD_HLSL_SRC_SAME, sizeof LD_HLSL_SRC_SAME, 0x31545848ull);
     for (u32 i = 0; i < sizeof sw / sizeof *sw; i++) {
         const char* v = getenv(sw[i]);
-        ver = fnv1a(&i, sizeof i, ver);
-        if (v && *v) ver = fnv1a(v, strlen(v), ver);
+        ver = fnv1a(&i, sizeof i, ver); was = fnv1a(&i, sizeof i, was);
+        if (v && *v) { ver = fnv1a(v, strlen(v), ver); was = fnv1a(v, strlen(v), was); }
     }
-    const u64 head[2] = { 0x3130545854584C48ull, ver };
+    const u64 head[2] = { 0x3130545854584C48ull, ver }, same[2] = { head[0], was };
     const u64 t0 = ld_pso_now_us();
     u32 n = 0; const char* why = "new";
     s_hmf.loading = 1;
@@ -18150,7 +18270,7 @@ static void ld_hm_file_open(void)
         if (fseek(f, 0, SEEK_END) == 0) size = ftell(f);
         why = "of another build, started over";
         if (size >= (long)sizeof head && size <= (long)LD_HMF_MAX + (1 << 20) && fseek(f, 0, SEEK_SET) == 0 && (b = (u8*)malloc((size_t)size)) != NULL &&
-            fread(b, 1, (size_t)size, f) == (size_t)size && !memcmp(b, head, sizeof head)) {
+            fread(b, 1, (size_t)size, f) == (size_t)size && (!memcmp(b, head, sizeof head) || !memcmp(b, same, sizeof same))) {
             size_t at = sizeof head;
             char* t = (char*)malloc(256u * 1024u);
             why = "whole";
@@ -22601,6 +22721,7 @@ static void ld_movie_capture_overlay(void)
     /* A guest flip still marks a new texture-generation boundary even though
      * the guest surface is not sent to the swap chain. */
     g_ld_frames++;
+    ld_tsr_frame();   /* LD_TEX_READ_KB */
     ld_movie_reset_rings();
 }
 
@@ -32689,7 +32810,7 @@ static void ld_tex_redo_poll(void)
         if (!e->tex) continue;
         e->content_hash = ~e->content_hash;    /* differs from any hash: decoded again */
         e->dirty_gen = 0;                       /* past the write-watch skip */
-        e->sw_ok = 0;                           /* and LD_TEX_SWATCH's */
+        e->sw_ok = e->sw_held = 0;              /* and LD_TEX_SWATCH's */
         e->last_hash_frame = g_ld_frames - 1u;
         n++;
     }
@@ -33421,6 +33542,7 @@ presented:
       packets_at_last_frame = g_ld_stats.packets_seen; }
     w2_ww_frame();   /* W2_WWMEAS */
     g_ld_frames++;
+    ld_tsr_frame();   /* LD_TEX_READ_KB */
 #if defined(YZ_PERF_PROFILE)
     ld_profile_present(g_ld_frames);
 #endif

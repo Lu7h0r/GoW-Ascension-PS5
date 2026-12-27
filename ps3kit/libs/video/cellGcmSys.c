@@ -1095,7 +1095,7 @@ static int gcm_local_extent_bad(int local, u32 offset, u64 end, const char* what
  * memmove. The SFENCE orders the rows before every later store of the walker (the label and report writes that
  * tell the guest the blit is done). SSE2 streaming stores: every x86-64 host has them. */
 #include <emmintrin.h>
-static int s_gcm_blit_nt = -1;
+volatile int g_gcm_blit_nt = -1;
 static void gcm_copy_lines_nt(u8* d, const u8* s, size_t n)   /* n >= 256, no overlap; no fence (the caller's) */
 {
     const size_t head = (64u - ((uintptr_t)d & 63u)) & 63u;
@@ -1108,6 +1108,46 @@ static void gcm_copy_lines_nt(u8* d, const u8* s, size_t n)   /* n >= 256, no ov
         _mm_stream_si128((__m128i*)(d + 32), c); _mm_stream_si128((__m128i*)(d + 48), e);
     }
     memcpy(d, s, n);
+}
+/* v01.07, LD_BLIT_NT=3 (the PS5's default; live: the lab's "sw blitnt"): and a blit whose rows follow each other without a gap on both
+ * sides, apart from each other in RSX local memory, is one copy. God of War: Ascension moves its textures about in video memory
+ * while an area loads, up to 4 MB in one such blit: row by row (a page each: the processor's own read-ahead stops at a page's
+ * end) that was 4.3-5.6 GB/s, up to 0.9 ms of the walker's time for each; as one block 7.7. Measured in shortcut 113, in turn (LD_BLIT_NT=9),
+ * ms a MB: 0.174 as before, 0.140 streaming rows (1), 0.128 a block with 512 bytes of read-ahead (3), 0.141-0.147 with 1024 (2), 2048 (4), 4096 (5). */
+#include <immintrin.h>
+__attribute__((target("avx2"))) static void gcm_copy_block_nt(u8* d, const u8* s, size_t n, int how)
+{
+    const size_t head = (64u - ((uintptr_t)d & 63u)) & 63u;
+    memcpy(d, s, head);
+    d += head; s += head; n -= head;
+    const size_t pf = how == 3 ? 512u : how == 4 ? 2048u : how == 5 ? 4096u : 1024u;
+    for (; n >= 128; n -= 128, d += 128, s += 128) {
+        _mm_prefetch((const char*)s + pf, _MM_HINT_T0); _mm_prefetch((const char*)s + pf + 64, _MM_HINT_T0);
+        const __m256i a = _mm256_loadu_si256((const __m256i*)s), b = _mm256_loadu_si256((const __m256i*)(s + 32));
+        const __m256i c = _mm256_loadu_si256((const __m256i*)(s + 64)), e = _mm256_loadu_si256((const __m256i*)(s + 96));
+        _mm256_stream_si256((__m256i*)d, a); _mm256_stream_si256((__m256i*)(d + 32), b);
+        _mm256_stream_si256((__m256i*)(d + 64), c); _mm256_stream_si256((__m256i*)(d + 96), e);
+    }
+    memcpy(d, s, n);
+    _mm_sfence();
+}
+/* The whole blit as one block? 1: done. Its marks (LD_TEX_SWATCH) go as a row's do; one that stays (an SPU's) sends it to the rows. */
+static int gcm_blit_block(u32 src, u32 dst, u64 n, int how)
+{
+    extern u8* vm_base;
+    extern unsigned char g_spu_coh_bitmap[];
+    if (n < 4096u || (src >> 28) != 0xCu || (dst >> 28) != 0xCu || ((src + n - 1u) >> 28) != 0xCu || ((dst + n - 1u) >> 28) != 0xCu ||
+        !(dst + n <= src || src + n <= dst)) return 0;
+    const u64* const map = (const u64*)(const void*)g_spu_coh_bitmap;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    for (u32 b = dst >> 13; b <= (u32)((dst + n - 1u) >> 13); b++)
+        if (__atomic_load_n(map + b, __ATOMIC_RELAXED)) {
+            const u64 lo = (u64)b << 13 > dst ? (u64)b << 13 : dst, hi = ((u64)b + 1u) << 13 < dst + n ? ((u64)b + 1u) << 13 : dst + n;
+            tex_swatch_wrote((u32)lo, hi - lo);
+            for (u64 l = lo & ~127ull; l < hi; l += 128u) if (spu_coh_is_reserved((u32)l)) return 0;
+        }
+    gcm_copy_block_nt(vm_base + dst, vm_base + src, (size_t)n, how);
+    return 1;
 }
 /* LD_BLIT_MAIN_SKIP (v01.02): LD_BLIT_GUEST_SKIP for a 1:1 copy into MAIN memory that the GPU made between its own
  * surfaces. God of War: Ascension copies every finished frame to 0x11AB0000 for its SPU anti-aliasing; with the patch
@@ -1315,9 +1355,16 @@ static void nv3089_blit(void)
     extern u8* vm_base;
     extern int spu_coh_is_reserved(u32 addr);
     const int row_copy = bpp == 4 && s_nv3089.ds_dx == 0x100000u;
-    if (s_gcm_blit_nt < 0) { const char* e = getenv("LD_BLIT_NT"); s_gcm_blit_nt = e && e[0] == '1'; }
+    if (g_gcm_blit_nt < 0) { const char* e = getenv("LD_BLIT_NT"); g_gcm_blit_nt = e && e[0] >= '1' && e[0] <= '9' ? e[0] - '0' : 0; }
     int nt_rows = 0;   /* LD_BLIT_NT: streaming rows written, fenced after the loop */
-    for (u32 y = 0; y < out_h; y++) {
+    extern volatile int g_ld_ws_on; extern unsigned long long ps3_qpc_us(void);
+    const unsigned long long ws_t0 = g_ld_ws_on ? ps3_qpc_us() : 0;
+    int nt_how = g_gcm_blit_nt;
+    if (nt_how == 9) { static int turn; static const int hows[6] = { 0, 1, 2, 3, 4, 5 }; nt_how = hows[turn++ % 6]; }   /* a measurement: each in turn */
+    const int block = nt_how >= 2 && row_copy && s_nv3089.dt_dy == 0x100000u && in_pitch == out_w * 4u && dst_pitch == in_pitch && !out_x &&
+                      !u0 && !v0 && !cx0 && cx1 >= out_w && cy0 <= out_y && cy1 >= out_y + out_h && !nv3089_main_check &&
+                      gcm_blit_block(src, dst + out_y * dst_pitch, (u64)out_h * in_pitch, nt_how);
+    for (u32 y = 0; y < out_h && !block; y++) {
         u32 dy = out_y + y;
         if (dy < cy0 || dy >= cy1) continue;
         u64 sv = ((u64)v0 << 8) + (u64)y * s_nv3089.dt_dy;         /* 20.12 */
@@ -1342,7 +1389,7 @@ static void nv3089_blit(void)
             }
             if (nv3089_main_check) { s_bm_rows++; if (memcmp(vm_base + d, vm_base + s, len)) s_bm_diff++; }
             if (!resv) {
-                if (s_gcm_blit_nt && len >= 256u && ((u64)d + len <= s || (u64)s + len <= d)) {   /* LD_BLIT_NT */
+                if (nt_how && len >= 256u && ((u64)d + len <= s || (u64)s + len <= d)) {   /* LD_BLIT_NT */
                     gcm_copy_lines_nt(vm_base + d, vm_base + s, len);
                     nt_rows = 1;
                 } else memmove(vm_base + d, vm_base + s, len);
@@ -1362,6 +1409,8 @@ static void nv3089_blit(void)
         }
     }
     if (nt_rows) _mm_sfence();   /* LD_BLIT_NT */
+    { extern volatile int g_ld_ws_on; extern void ld_ws_note(unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned);
+      if (g_ld_ws_on) ld_ws_note('B', src, dst, out_w << 16 | out_h, in_pitch, dst_pitch, (u32)(block ? 2 : row_copy) << 8 | bpp | (u32)nt_how << 16, (u32)(ps3_qpc_us() - ws_t0)); }   /* LD_WALK_SAMPLE */
     if (bpp == 4) {
         const u32 x0 = out_x > cx0 ? out_x : cx0, y0 = out_y > cy0 ? out_y : cy0;
         const u32 x1 = (out_x + out_w < cx1) ? out_x + out_w : cx1;

@@ -13,6 +13,8 @@
 #include "rsx_fp_decompiler.h"
 #include <stdio.h>
 #include <string.h>
+#include "rsx_strstr.h"
+#define strstr rsx_strstr   /* v01.07: the same answers, 16 bytes at a time */
 
 /* ---- DWORD 0 (OPDEST) --------------------------------------------------- */
 #define FP_END              (1u << 0)
@@ -367,14 +369,16 @@ int rsx_fp_apply_shader_window_scaled(char* hlsl, u32 out_size, u32 shader_windo
     if (!n) return 0;
     const size_t len = strlen(hlsl), dl = strlen(line);
     if (len + dl + 1 > out_size) return -1;
-    char* w = hlsl;
-    for (const char* r = hlsl; *r;) {
-        if (!strncmp(r, from, sizeof(from) - 1)) {
-            memcpy(w, to, sizeof(to) - 1); w += sizeof(to) - 1; r += sizeof(from) - 1;
-        } else *w++ = *r++;
+    char* w = hlsl;                       /* v01.07: a piece at a time (it was a strncmp for every character) */
+    for (const char* r = hlsl;;) {
+        const char* const at = strstr(r, from);
+        const size_t k = at ? (size_t)(at - r) : len - (size_t)(r - hlsl);
+        memmove(w, r, k); w += k;
+        if (!at) break;
+        memcpy(w, to, sizeof(to) - 1); w += sizeof(to) - 1; r = at + sizeof(from) - 1;
     }
     *w = '\0';
-    memmove(hlsl + dl, hlsl, strlen(hlsl) + 1);
+    memmove(hlsl + dl, hlsl, (size_t)(w - hlsl) + 1);
     memcpy(hlsl, line, dl);
     return (int)n;
 }
@@ -2090,9 +2094,7 @@ int rsx_fp_apply_srgb_output(char* hlsl, u32 capacity)
         "                         v.b < 0.0031308 ? lo.b : hi.b);\n"
         "    return float4(saturate(rgb), v.a);\n}\n";
     if (!hlsl || !capacity) return -1;
-    size_t len = 0;
-    while (len < capacity && hlsl[len]) ++len;
-    if (len == capacity || strstr(hlsl, "_rsx_srgb_output")) return -1;
+    if (!memchr(hlsl, 0, capacity) || strstr(hlsl, "_rsx_srgb_output")) return -1;
     char* marker = NULL;
     for (char* p = strstr(hlsl, "    return "); p;
          p = strstr(p + 1, "    return ")) marker = p;

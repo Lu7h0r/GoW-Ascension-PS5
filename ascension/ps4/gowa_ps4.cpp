@@ -593,6 +593,8 @@ __attribute__((constructor(200))) void gowa_early() {
     // 4.5 fps). A texture unchanged for 60 frames is now checked every 8th frame (a change shows within 8 frames);
     // one that changed lately, every frame as before. LD_TEX_HASH_EVERY=1 in env.txt: every frame again.
     set_default("LD_TEX_HASH_EVERY", "8");
+    // v01.07: the game's moves of textures within video memory (up to 4 MB in one blit) as one streaming copy (cellGcmSys.c).
+    set_default("LD_BLIT_NT", "3");
 
     // Pictures for the lab ("shot"): the renderer's frame dump (LD_FRAME_DUMP) into /data/GOWA/shots, only when
     // asked (no periodic dumps: LD_FRAME_DUMP_FROM past any frame).
@@ -1193,6 +1195,10 @@ extern "C" volatile int g_gcm_blit_main;   /* cellGcmSys.c, LD_BLIT_MAIN_SKIP */
 extern "C" volatile int g_ld_flash, g_ld_tex_back;   /* rsx_flash.inc, rsx_live_draw.c (v01.05) */
 extern "C" struct spu_ib_sw { int irq; char pad[60]; } g_spu_ib_sw;   /* spu_channels.c */
 extern "C" volatile int g_ld_tex_dd_post;   /* LD_TEX_DEDUP_POST (rsx_live_draw.c) */
+extern "C" volatile int g_ld_tex_read_kb, g_gcm_blit_nt;   /* rsx_tex_swatch.h, cellGcmSys.c */
+#if defined(__PROSPERO__)
+extern "C" volatile int g_ps5_gpu_mem_small_kb;   /* ps5/kit/ps5_gpumem.c */
+#endif
 extern "C" int g_edge_idx;   /* host/spu/edge_gowa/edge_idx.h */
 extern "C" volatile int g_edge6_on, g_edge6_prio, g_edge6_mask;   /* rsx_live_draw.c, cellSpurs.c (host/spu/edge6.c) */
 extern "C" volatile int g_spurs_poll_kick, g_lwm_spin_us, g_sys_usleep_spin_us, g_spurs_pm_fast;
@@ -1208,7 +1214,12 @@ void lab_sw(int fd, const char* arg)
         { "pollkick", (int*)&g_spurs_poll_kick }, { "jskick", (int*)&g_gowa_jstream_kick }, { "spin02", (int*)&g_spin_main02 },
         { "uspin", (int*)&g_sys_usleep_spin_us }, { "lwm", (int*)&g_lwm_spin_us }, { "pmfast", (int*)&g_spurs_pm_fast },
         { "edge6", (int*)&g_edge6_on }, { "e6prio", (int*)&g_edge6_prio }, { "e6mask", (int*)&g_edge6_mask },
-        { "vsync", (int*)&g_ld_vsync }, { "blitmain", (int*)&g_gcm_blit_main } };   // with "cap 0": measuring above 60 fps
+        { "vsync", (int*)&g_ld_vsync }, { "blitmain", (int*)&g_gcm_blit_main },
+        { "texread", (int*)&g_ld_tex_read_kb }, { "blitnt", (int*)&g_gcm_blit_nt },
+#if defined(__PROSPERO__)
+        { "gpumem", (int*)&g_ps5_gpu_mem_small_kb },
+#endif
+    };   // with "cap 0": measuring above 60 fps
     char out[1024]; int o = 0;
     for (unsigned i = 0; i < sizeof k / sizeof k[0] && o < (int)sizeof out - 48; i++) {
         const size_t l = strlen(k[i].name);

@@ -2731,11 +2731,18 @@ static void lrs_exec_special(const lrs_hdr* h, const u8* q)
 /* LD_VTX_HELP (rsx_vtx_help.h): vertex conversions the walker handed over, done by this thread between its records. */
 static int ld_vh_poll(void);          /* 1: one was done */
 static int ld_vh_awake(unsigned long long last);   /* more are likely: the last was a moment ago (__rdtsc) */
+#if defined(__PROSPERO__)
+#include <pthread.h>
+static volatile uintptr_t g_lrs_thread, g_lrs_stack_hi;
+#endif
 static DWORD WINAPI lrs_main(LPVOID unused)
 {
     (void)unused;
     extern unsigned long long ps3_qpc_us(void);
     ps3_host_thread_name("rsx record");
+#if defined(__PROSPERO__)
+    g_lrs_thread = (uintptr_t)pthread_self(); g_lrs_stack_hi = (uintptr_t)__builtin_frame_address(0);   /* LD_WALK_SAMPLE */
+#endif
     u64 r = 0;
     unsigned long long vh_t = 0;
     for (;;) {

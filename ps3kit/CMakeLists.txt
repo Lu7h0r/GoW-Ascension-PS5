@@ -137,6 +137,12 @@ if(DEFINED PS4_KIT_DIR)
             set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/${_f}")
         endforeach()
         string(SHA256 _txt "${_txt}")
+        # v01.07 only made them faster: its texts are v01.06's byte for byte (libs/video/tests/run_fp_text.sh), and so are the files kept by either.
+        # Another change to these sources ends that by itself: the first line below no longer holds.
+        if(_txt STREQUAL "71e171c5dce3c96f1baa1c85591627104bf4d6a0591d6ad5be9c04aa1f4e027e")
+            set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_live_draw.c" APPEND PROPERTY COMPILE_DEFINITIONS
+                         "LD_HLSL_SRC_SAME=\"8a068e2526da54e4fe13a516544f75c4a7be8b356392f06a8dd26340945321cf\"")
+        endif()
         set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_live_draw.c" APPEND PROPERTY COMPILE_DEFINITIONS "LD_HLSL_SRC_HASH=\"${_txt}\"")
         set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_live_draw.c" APPEND PROPERTY
                      INCLUDE_DIRECTORIES ${PS4_VKD3D_INCLUDE_DIRS} "${PS4_KIT_DIR}/gpu")
