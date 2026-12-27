@@ -781,10 +781,15 @@ unsigned long long mono_us() {
 // change is a trial: the frame time of its windows 2-6 against that of the four windows before it. Not faster by GAIN
 // per mille: back, and the next trial waits 10 s longer, then 20, 30 at most; a change that stays, or a load, clears that,
 // and shares that leave no doubt (SPUs >= 95%, own work <= 52%) do not wait.
+// v01.08: two of its trials went wrong where the view grows (chapter 22's opening: 24.8 against 22.3 ms a frame for 3 s at a time): more to
+// draw reads as "slower". So a trial compares the time a frame against the draws a frame of both sides (_DRAWS=0: the time alone), and
+// there is none where SPUs 0-3 are full and the main thread's own work is no more than _OWN_SURE% (45; 0: off): it cannot be the limit.
 // PS5_PIN_ADAPT=0: always as when full; PS5_PIN_ADAPT_UP / _DOWN / _OWN_LO / _OWN_HI (92, 88, 62, 67), _GAIN (5; 0:
-// no trials, the shares decide), _TIE (1; 0: as before v01.01, a trial of "room" at the 60 fps cap is undone). Off when PS5_PIN
+// no trials, the shares decide), _TIE (2; 1: as before v01.08, a trial of "full" at the 60 fps cap
+// is undone; 0: as before v01.01, one of "room" too). Off when PS5_PIN
 // gives other places. Live: the lab's "place 0|1|f|r" (off, on, held full, held room).
 extern "C" volatile long long g_perf_spu_lo_busy_us;   // cellSpurs.c
+extern "C" volatile long long g_ld_draws_total;        // rsx_live_draw.c
 extern "C" void spurs_lane_prio_enable(int on);
 extern "C" uint32_t cellGcm_flip_request_count(void);
 extern "C" int zp_helper_allow(int on);   // zp_helper.inc: 1 windows open / none does and the helper is idle
@@ -817,7 +822,7 @@ void place_tasks() {
 }  // namespace
 namespace {
 int s_pa_pins = 0;   // PS5_PIN gives the places: only the job order changes here
-int s_pa_on = -1, s_pa_up = 92, s_pa_down = 88, s_pa_own_lo = 62, s_pa_own_hi = 67, s_pa_gain = 5, s_pa_tie = 1, s_pa_full = 1;
+int s_pa_on = -1, s_pa_up = 92, s_pa_down = 88, s_pa_own_lo = 62, s_pa_own_hi = 67, s_pa_gain = 5, s_pa_tie = 2, s_pa_full = 1, s_pa_sure = 45, s_pa_draws = 1;
 std::atomic<int> g_pa_own{0}, g_pa_wait{0}, g_pa_walker{0}, g_pa_lo{0}, g_pa_moves{0}, g_pa_kept{0}, g_pa_back{0};
 void place_mode(int full) {
     s_pa_full = full;
@@ -838,7 +843,9 @@ void place_governor() {
     static int trial;                           // the windows since the change on trial, 0: none
     static unsigned long long w_us[4], tr_us;   // the last four windows: their time and frames; the trial's
     static unsigned w_n[4], tr_n, w_at, fl0;
-    static double before;                       // us a frame before the change
+    static double before, before_d;             // us and draws a frame before the change
+    static long long w_d[4], tr_d, d0;          // the windows' and the trial's draws
+    static int run_sure;                        // windows in a row that leave no doubt about "full"
     if (s_pa_on < 0) {
         const char* e = getenv("PS5_PIN_ADAPT");
         const char* const pin = getenv("PS5_PIN");
@@ -852,6 +859,8 @@ void place_governor() {
         e = getenv("PS5_PIN_ADAPT_OWN_HI"); if (e && atoi(e) > 0) s_pa_own_hi = atoi(e);
         e = getenv("PS5_PIN_ADAPT_GAIN"); if (e && *e) s_pa_gain = atoi(e);
         e = getenv("PS5_PIN_ADAPT_TIE"); if (e && *e) s_pa_tie = atoi(e);
+        e = getenv("PS5_PIN_ADAPT_OWN_SURE"); if (e && *e) s_pa_sure = atoi(e);
+        e = getenv("PS5_PIN_ADAPT_DRAWS"); if (e && *e) s_pa_draws = atoi(e);
         printf("[place] SPU worker 4 and the job order %s (PS5_PIN_ADAPT; full: SPUs 0-3 from %d%% and the main thread's own "
                "work to %d%%; room: under %d%% or from %d%%)\n", s_pa_on ? "follow the bottleneck" : "stay as they are",
                s_pa_up, s_pa_own_lo, s_pa_down, s_pa_own_hi);
@@ -865,6 +874,7 @@ void place_governor() {
     const unsigned long long spin = g_spin_wait_us[3].load() + g_spin_wait_us[4].load() + g_spin_wait_us[5].load();
     const unsigned long long park = cellGcm_park_clock_us(now);
     const long long lo = __atomic_load_n(&g_perf_spu_lo_busy_us, __ATOMIC_RELAXED);
+    const long long dn = __atomic_load_n(&g_ld_draws_total, __ATOMIC_RELAXED);
     if (t0 && now - t0 < 2000000) {   // a longer gap is a load: a new window
         const unsigned long long wall = now - t0, busy = cpu - cpu0, waits = spin - spin0;
         const int own = (int)((busy > waits ? busy - waits : 0) * 100 / wall);
@@ -875,36 +885,47 @@ void place_governor() {
         g_pa_lo.store(lop, std::memory_order_relaxed);
         run_up = lop >= s_pa_up && own <= s_pa_own_lo ? run_up + 1 : 0;
         run_down = lop < s_pa_down || own >= s_pa_own_hi ? run_down + 1 : 0;
+        run_sure = lop >= s_pa_up && own <= s_pa_sure ? run_sure + 1 : 0;
         since++;
-        w_us[w_at & 3] = wall; w_n[w_at & 3] = fl - fl0; w_at++;
+        w_us[w_at & 3] = wall; w_n[w_at & 3] = fl - fl0; w_d[w_at & 3] = dn - d0; w_at++;
         if (s_pa_on <= 0) {
             trial = 0;   // the lab holds a mode
         } else if (trial) {
-            if (++trial > 2) { tr_us += wall; tr_n += fl - fl0; }   // (the first window still has the other mode's jobs)
+            if (++trial > 2) { tr_us += wall; tr_n += fl - fl0; tr_d += dn - d0; }   // (the first window still has the other mode's jobs)
             if (trial == 7) {
                 trial = 0; since = 0; run_up = run_down = 0;
                 // v01.01: at the 60 fps cap no trial is faster. "Room" stays then as long as it is not slower and SPUs 0-3
                 // have room: "full" holds the render graph's jobs back behind EDGE (~1 ms a frame in the bull fight's dips).
-                const int gain = !s_pa_full && s_pa_tie && lop < s_pa_down ? -s_pa_gain : s_pa_gain;
-                if (tr_n && (double)tr_us / tr_n * 1000.0 <= before * (1000 - gain)) {
+                // v01.08: the same for "full" while the shares still ask for it. A scene that grows (chapter 22's opening) tries it before it
+                // falls under 60, and "not faster" sent it into its heaviest part the other way round, for 10 s: 24.3 against 22.5 ms.
+                const bool cap = s_pa_tie > 1 && before <= 16900.0;
+                const int gain = !s_pa_full && s_pa_tie && lop < s_pa_down ? -s_pa_gain : s_pa_full && cap && lop >= s_pa_down ? -s_pa_gain : s_pa_gain;
+                const double after = tr_n ? (double)tr_us / tr_n : 0.0;
+                double grown = s_pa_draws && tr_n && before_d > 100.0 ? (double)tr_d / tr_n / before_d : 1.0;
+                grown = grown < 0.7 ? 0.7 : grown > 1.5 ? 1.5 : grown;
+                if (grown < 1.0 && after <= 16900.0) grown = 1.0;   // at the 60 fps cap less to draw is no faster
+                if (tr_n && after * 1000.0 <= before * grown * (1000 - gain)) {
                     hold = 0; g_pa_kept.fetch_add(1, std::memory_order_relaxed);
                 } else {
-                    hold = hold < 60 ? hold + 20 : 60; g_pa_back.fetch_add(1, std::memory_order_relaxed);
+                    hold = cap ? 0 : hold < 60 ? hold + 20 : 60; g_pa_back.fetch_add(1, std::memory_order_relaxed);
                     place_mode(!s_pa_full);
                 }
             }
-        } else if (since >= 6 + (!s_pa_full && lop >= 95 && own <= 52 ? 0 : hold) && (s_pa_full ? run_down : run_up) >= 2) {
+        } else if (since >= 6 + (!s_pa_full && ((lop >= 95 && own <= 52) || run_sure >= 2) ? 0 : hold) && (s_pa_full ? run_down : run_up) >= 2) {
             const unsigned long long us = w_us[0] + w_us[1] + w_us[2] + w_us[3];
             const unsigned n = w_n[0] + w_n[1] + w_n[2] + w_n[3];
             before = n ? (double)us / n : 0.0;
+            before_d = n ? (double)(w_d[0] + w_d[1] + w_d[2] + w_d[3]) / n : 0.0;
+            const bool sure = !s_pa_full && run_sure >= 2;
             place_mode(!s_pa_full); since = 0;
-            if (s_pa_gain > 0 && n) { trial = 1; tr_us = 0; tr_n = 0; }
+            if (sure) hold = 0;
+            else if (s_pa_gain > 0 && n) { trial = 1; tr_us = 0; tr_n = 0; tr_d = 0; }
         }
     } else {
-        run_up = run_down = hold = trial = since = 0;
+        run_up = run_down = run_sure = hold = trial = since = 0;
     }
     fl0 = fl;
-    t0 = now; cpu0 = cpu; spin0 = spin; park0 = park; lo0 = lo;
+    t0 = now; cpu0 = cpu; spin0 = spin; park0 = park; lo0 = lo; d0 = dn;
 }
 void place_report(char* out, size_t size) {
     snprintf(out, size, "place %s, %s%s; SPUs 0-3 busy %d%%; main thread's own work %d%%, waiting for jobs %d%%; walker busy %d%%; %d moves (trials kept %d, undone %d)\n",
@@ -1183,7 +1204,7 @@ extern "C" int g_ld_prefetch, g_ld_wk_delay_ns;
 extern "C" int g_gcm_park_notice;
 extern "C" volatile int g_spu_ll_seq;   // v01.00: spu_coherency.c, SPU_LL_SEQ
 // v00.99's own switches: rsx_vtx_late.h, rsx_vtx_run.h, rsx_tex_swatch.h, rsx_live_draw.c, rsx_ld_present.h, edge_sw99.h
-extern "C" volatile int g_ld_eg_skip, g_ld_vtx_run, g_ld_vtx_pos, g_ld_vtx_help, g_ld_tex_swatch, g_ld_tex_miss_crc, g_ld_split_present_want, g_edge_sw99[16];
+extern "C" volatile int g_ld_eg_skip, g_ld_vtx_run, g_ld_vtx_pos, g_ld_vtx_help, g_ld_vtx_list, g_ld_vtx_labels, g_ld_fd_early, g_ld_vtx_idle, g_ld_vtx_behind, g_ld_vtx_leave, g_ld_idx_note_on, g_ld_vtx_wide, g_w2_merge, g_ld_tex_swatch, g_ld_tex_miss_crc, g_ld_split_present_want, g_edge_sw99[16];
 extern "C" volatile int g_w2_frun, g_gcm_report_fast;   // rsx_fifo_run.h, gcm_walk_fast.h
 extern "C" volatile int g_ld_fps_2way, g_ld_fp1, g_ld_pso_count, g_ld_surf_keys, g_ld_surf_probe_memo;   // rsx_ld_fps2way.h, _fp1pass.h, _psocount.h, _surfkeys.h
 extern "C" void spurs_lane_prio_lab(const char* arg, char* out, size_t size);   // the lab's "spr" (cellSpurs.c)
@@ -1205,7 +1226,7 @@ extern "C" volatile int g_spurs_poll_kick, g_lwm_spin_us, g_sys_usleep_spin_us, 
 void lab_sw(int fd, const char* arg)
 {
     static const struct { const char* name; int* v; } k[] = { { "llseq", (int*)&g_spu_ll_seq }, { "ldpf", &g_ld_prefetch }, { "wkns", &g_ld_wk_delay_ns }, { "flash", (int*)&g_ld_flash }, { "idx", &g_edge_idx }, { "ibirq", &g_spu_ib_sw.irq }, { "texdup", (int*)&g_ld_tex_dd_post }, { "gputhr", (int*)&g_ps5_gpu_threads }, { "texback", (int*)&g_ld_tex_back }, { "pknotice", &g_gcm_park_notice },
-        { "egskip", (int*)&g_ld_eg_skip }, { "vrun", (int*)&g_ld_vtx_run }, { "vpos", (int*)&g_ld_vtx_pos }, { "vhelp", (int*)&g_ld_vtx_help }, { "texsw", (int*)&g_ld_tex_swatch },
+        { "egskip", (int*)&g_ld_eg_skip }, { "vrun", (int*)&g_ld_vtx_run }, { "vpos", (int*)&g_ld_vtx_pos }, { "vhelp", (int*)&g_ld_vtx_help }, { "vlist", (int*)&g_ld_vtx_list }, { "vlabel", (int*)&g_ld_vtx_labels }, { "fdearly", (int*)&g_ld_fd_early }, { "vidle", (int*)&g_ld_vtx_idle }, { "vbehind", (int*)&g_ld_vtx_behind }, { "vleave", (int*)&g_ld_vtx_leave }, { "idxnote", (int*)&g_ld_idx_note_on }, { "vwide", (int*)&g_ld_vtx_wide }, { "merge", (int*)&g_w2_merge }, { "texsw", (int*)&g_ld_tex_swatch },
         { "texcrc", (int*)&g_ld_tex_miss_crc }, { "frun", (int*)&g_w2_frun }, { "repfast", (int*)&g_gcm_report_fast },
         { "fps2", (int*)&g_ld_fps_2way }, { "fp1", (int*)&g_ld_fp1 }, { "psoc", (int*)&g_ld_pso_count }, { "skeys", (int*)&g_ld_surf_keys }, { "smemo", (int*)&g_ld_surf_probe_memo }, { "pqueue", (int*)&g_ld_split_present_want },
         { "d640p", (int*)&g_edge_sw99[0] }, { "d640c", (int*)&g_edge_sw99[1] }, { "pl74c", (int*)&g_edge_sw99[2] },

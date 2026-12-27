@@ -20,6 +20,7 @@
  */
 
 #include "ps3emu/ps3_trace.h"
+#include "ps3emu/ld_idx_note.h"
 #include "../../runtime/platform/host_thread_name.h"   /* ps3_host_thread_name */
 #include <math.h>
 #include "rsx_live_draw.h"
@@ -203,6 +204,36 @@ static int ld_ps4_signal_event(void* event) { return SetEvent((HANDLE)event) ? 0
 #include "rsx_fsr3_ps4.h"   /* no FSR 3 on the PS4: the same state, every entry point a no-op */
 #else
 #include "rsx_fsr3.h"   /* FSR3_FG: AMD FSR 3.1 frame generation (ar-fsr) */
+#endif
+
+/* v01.08: the console's memcmp goes byte by byte (5% of the draw thread in chapter 22's opening, two thirds of it in the "same draw as
+ * before?" test). The same result, 16 bytes at a time; small fixed sizes are the compiler's. LD_LIBC_MEMCMP at build time: libc's. */
+#if defined(__SSE2__) && defined(__clang__) && !defined(LD_LIBC_MEMCMP)
+static int ld_memcmp(const void* pa, const void* pb, size_t n)
+{
+    const unsigned char *a = (const unsigned char*)pa, *b = (const unsigned char*)pb;
+    #define LD_MC(o) _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i*)(a + (o))), _mm_loadu_si128((const __m128i*)(b + (o))))
+    while (n >= 64u) {
+        const __m128i e = _mm_and_si128(_mm_and_si128(LD_MC(0), LD_MC(16)), _mm_and_si128(LD_MC(32), LD_MC(48)));
+        if (_mm_movemask_epi8(e) != 0xFFFF) break;
+        a += 64; b += 64; n -= 64u;
+    }
+    while (n >= 16u) {
+        const unsigned m = (unsigned)_mm_movemask_epi8(LD_MC(0)) ^ 0xFFFFu;
+        if (m) { const unsigned k = (unsigned)__builtin_ctz(m); return (int)a[k] - (int)b[k]; }
+        a += 16; b += 16; n -= 16u;
+    }
+    #undef LD_MC
+    while (n >= 8u) {
+        unsigned long long x, y; __builtin_memcpy(&x, a, 8); __builtin_memcpy(&y, b, 8);
+        if (x != y) { const unsigned k = (unsigned)__builtin_ctzll(x ^ y) >> 3; return (int)a[k] - (int)b[k]; }
+        a += 8; b += 8; n -= 8u;
+    }
+    for (; n; n--, a++, b++) if (*a != *b) return (int)*a - (int)*b;
+    return 0;
+}
+#undef memcmp
+#define memcmp(a, b, n) (__builtin_constant_p(n) && (n) <= 32u ? __builtin_memcmp((a), (b), (n)) : ld_memcmp((a), (b), (n)))
 #endif
 #include "rsx_strstr.h"
 #define strstr rsx_strstr   /* v01.07: the shader texts' searches, 16 bytes at a time (the same answers) */
@@ -15537,6 +15568,7 @@ static struct {
 static int g_ld_pso_skip;           /* get_pso returned NULL for a pipeline not built yet */
 static u32 g_ld_pso_pending_slot;   /* with it: that pipeline's slot + 1 (0: no slot, the request was not queued) */
 static u32 g_ld_cur_slot;           /* UBER: the slot + 1 get_pso_full found or made last (0: none) */
+volatile int g_ld_fd_early = 1;
 static int ld_fd_on(void);           /* LD_FLOOR_DEFER, below */
 static SRWLOCK s_fd_joblock = SRWLOCK_INIT;   /* LD_FLOOR_DEFER: a queued request's job is freed under it (exclusive) */
 static volatile LONG64 s_fd_sync_builds;      /* LD_FLOOR_DEFER: pipelines built on the drawing thread (no builder to ask) */
@@ -16344,7 +16376,8 @@ static int ld_fd_on(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char* e = getenv("LD_FLOOR_DEFER");
+        const char* e = getenv("LD_FLOOR_DEFER"), *fe = getenv("LD_FD_EARLY");
+        if (fe && *fe == '0') g_ld_fd_early = 0;
         if (g_ldr_flags < 0) ldr_init();
         const int want = !(e && e[0] == '0');
         const int v = want && ld_floor_zero_on() && !g_ldr_flags;
@@ -16380,6 +16413,7 @@ static void ld_oc_park_rebegin(void);       /* after the switch: the segment's n
 static void ld_oc_park_end(ID3D12GraphicsCommandList* L, int q, u64 seq, int lost);   /* at the resolve */
 static void ld_oc_draw_lost(void);          /* a draw inside an open part that will never be drawn */
 static volatile LONG64 s_fd_async_held;     /* OCCL early submits not made while draws were parked (stream order) */
+static u64 s_fd_early;   /* LD_FD_EARLY: early submits that took parked lists along */
 static u64 s_oc_parked_parts, s_oc_parked_lost, s_oc_parked_rebegin_fail;   /* OCCL parts parked; lost; no new part */
 static struct {
     ld_fd_t h[LD_FD_MAX];
@@ -16492,6 +16526,20 @@ static int ld_fd_park(u32 slot, int indexed, u32 n, int ub_ok)   /* UBER2: + ub_
     return 1;
 }
 static ID3D12CommandList** ld_fd_lists(void) { return s_fd.sub; }
+/* v01.08, LD_FD_EARLY (default on; the lab's "sw fdearly 0|1"): the pipelines the parked draws wait for are all there: the lists can go to
+ * the GPU now, in order, with an early submit (ld_flush_async). They used to stay until the next full flush, the frame's end, and
+ * with them every hidden-object test of the frame: its answers came after the 8 ms limit, everything counted as visible, and
+ * after half a second of that the governor stopped the tests for two seconds (chapter 22's opening, where new things come into view in
+ * nearly every frame: 4,700 draws instead of 4,100). A build takes a millisecond or so. */
+static int ld_fd_ready(void)
+{
+    if (!g_ld_fd_early) return 0;
+    for (u32 i = 0; i < s_fd.n; i++) {
+        ID3D12PipelineState* const p = *(ID3D12PipelineState* volatile*)&g.psos[s_fd.h[i].slot].pso;
+        if (!p || p == LD_PSO_PENDING) return 0;   /* being built, or failed: the full flush sees to it */
+    }
+    return 1;
+}
 /* v01.05: the pool made whole at the first submission, while the game still starts. A list opens on its new allocator and is
  * closed at once; the allocator is reset when it is handed out, in order with that. */
 static void __attribute__((noinline)) ld_fd_fill(void)
@@ -20100,6 +20148,7 @@ typedef struct {
     int     vx_pending;    /* LD_VTX_ASYNC: compact_verts not converted, a job will be */
     int     wk_vdefer;     /* SPEED-W W_VDIRECT: not converted yet; done at the upload (wk_vdefer_stage / direct) */
     int     ib16;          /* DRAWOPT_IDX: this draw's index buffer is 16-bit */
+    const u8* w2_src;      /* LD_IDX_NOTE: not NULL: the staging copy is not made yet (w2_idx_fill), the guest's indices are here */
     int     w2_idx;        /* W2_IDX: indices = s_w2_ib16[0..n_source_refs) raw, occurrence map not made; w2_lo */
     u32     w2_lo;
     /* LD_VTX_RAW: this draw's input slots (layout.raw set): raw_src[i] bytes
@@ -20136,7 +20185,7 @@ static void dc_reset(void)
     dc.n_arr = dc.n_idx = dc.n_verts = dc.n_refs = 0;
     dc.n_source_refs = 0;
     dc.refs_remapped = 0;
-    dc.w2_idx = 0;
+    dc.w2_idx = 0; dc.w2_src = NULL;
     dc.n_packets = 0;
     dc.n_cuts = 0;
     dc.fetch_ok = 1;
@@ -20577,8 +20626,40 @@ static int ld_vtx_range_enabled(void)
     return on;
 }
 volatile long long g_ld_vtx_range_draws, g_ld_vtx_range_sparse;
+/* LD_VTX_WIDE=<n> (v01.08; default 4; the lab's "sw vwide <n>"): the range form also for a range of up to n vertices an index. What EDGE's
+ * triangle culling leaves of a mesh is often sparse (chapter 22's opening: 264 draws a frame of 176 indices, 83 different ones in a range of
+ * 305). Making the list of the different ones cost the draw thread more than the helper's conversion of the others does.
+ * 1: only a range no larger than the count, as before. */
+volatile int g_ld_vtx_wide = -1;
+static inline int ld_vtx_range_fits(u32 range, u32 n)
+{
+    if (__builtin_expect(g_ld_vtx_wide < 0, 0)) { const char* e = getenv("LD_VTX_WIDE"); const int v = e && *e ? atoi(e) : 4; g_ld_vtx_wide = v < 1 ? 1 : v > 64 ? 64 : v; }
+    return range <= n || (range <= 4096u && (u64)range <= (u64)n * (u32)g_ld_vtx_wide);
+}
 /* W2_IDX: the 16-bit staging copy of the draw's indices, raw (not rebased). */
 static u16* s_w2_ib16; static u32 s_w2_ib16_cap;
+/* LD_IDX_NOTE (v01.08; default on; the lab's "sw idxnote 0|1|2"): EDGE's job says what range the indices it wrote have (edge_rgn.h
+ * edge_idx_out), where it has them at hand. The draw thread had to read each list for it, which is mostly waiting for the memory
+ * another core just wrote (7% of its time in chapter 22's opening); now it only looks here, and the helper copies the list
+ * (ld_vh_index). A note counts for the same address and number of indices, for a tenth of a second. =0: off. =2: the
+ * list is read all the same and compared ("[idx-note] ... different"). */
+ld_idx_note g_ld_idx_note[LD_IDX_NOTES] __attribute__((aligned(64)));
+volatile int g_ld_idx_note_on = -1;
+long long g_ld_idx_hit, g_ld_idx_miss, g_ld_idx_bad;
+extern uint8_t* vm_base;
+static int ld_idx_note_find(const u8* src, u32 n, u32* lo, u32* hi)
+{
+    if (__builtin_expect(g_ld_idx_note_on < 0, 0)) { const char* e = getenv("LD_IDX_NOTE"); g_ld_idx_note_on = e && *e ? atoi(e) : 1; }
+    if (!g_ld_idx_note_on) return 0;
+    const u32 ea = (u32)(src - vm_base);
+    const ld_idx_note* t = &g_ld_idx_note[LD_IDX_NOTE_AT(ea)];
+    if (__atomic_load_n(&t->ea, __ATOMIC_ACQUIRE) != ea) return 0;
+    const u32 m = t->n, r = t->range, w = t->when;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&t->ea, __ATOMIC_ACQUIRE) != ea || m != n || (u32)(__rdtsc() >> 10) - w > 156250u) return 0;
+    *lo = r & 0xFFFFu; *hi = r >> 16;
+    return *lo <= *hi;
+}
 static int w2_ib16_room(u32 n)
 {
     if (n <= s_w2_ib16_cap) return 1;
@@ -20624,10 +20705,18 @@ __attribute__((target("avx2"))) static int w2_idx16_pass(const u8* src, u32 coun
     return 1;
 }
 /* The occurrence map today's path would have made, from the staging copy (for any reader other than the upload). */
+static void w2_idx_fill(void)   /* LD_IDX_NOTE: the staging copy after all */
+{
+    if (!dc.w2_src) return;
+    u32 lo = UINT32_MAX, hi = 0;
+    (void)w2_idx16_pass(dc.w2_src, dc.n_source_refs, s_w2_ib16, &lo, &hi, 0, 0);
+    dc.w2_src = NULL;
+}
 static void w2_idx_materialize(void)
 {
     if (!dc.w2_idx) return;
-    dc.w2_idx = 0;
+    w2_idx_fill();
+    dc.w2_idx = 0; dc.w2_src = NULL;
     u32* occ = dc.ref_remap.occurrence_to_unique;
     const u32 lo = dc.w2_lo, n = dc.n_source_refs;
     for (u32 k = 0; k < n; k++) occ[k] = (u32)s_w2_ib16[k] - lo;
@@ -20661,17 +20750,32 @@ static int w2_idx_collect(void)
     if (!total || total > 0x7FFFFFFFu || !w2_ib16_room((u32)total) ||
         !rsx_vertex_remap_reserve(&dc.ref_remap, (u32)total)) { g_w2_idx_fallback[1]++; return -1; }
     u32 n = 0, lo = UINT32_MAX, hi = 0;
-    for (u32 b = 0; b < dc.n_idx; b++) {
+    dc.w2_src = NULL;
+    {   /* LD_IDX_NOTE */
+        const u8* at = src[0]; u32 k = 0, l2, h2;
+        while (k < dc.n_idx && dc.idx[k].count && src[k] == at) at += (size_t)dc.idx[k++].count * 2u;
+        if (k == dc.n_idx && src[0] && ld_idx_note_find(src[0], (u32)total, &l2, &h2) && !(chk && restart_value >= l2 && restart_value <= h2)) {
+            g_ld_idx_hit++;
+            if (g_ld_idx_note_on == 2) {
+                if (!w2_idx16_pass(src[0], (u32)total, s_w2_ib16, &lo, &hi, 0, 0) || lo != l2 || hi != h2) {
+                    if (++g_ld_idx_bad <= 12) fprintf(stderr, "[idx-note] MISMATCH frame %u: %u indices at 0x%08X: noted %u..%u, are %u..%u%c", g_ld_frames, (u32)total, (u32)(src[0] - vm_base), l2, h2, lo, hi, 10);
+                }
+            } else { lo = l2; hi = h2; dc.w2_src = src[0]; }
+            n = (u32)total;
+        } else if (g_ld_idx_note_on) g_ld_idx_miss++;
+    }
+    if (!n) for (u32 b = 0; b < dc.n_idx; b++) {
         const u32 count = dc.idx[b].count;
         if (!count) continue;
         if (!w2_idx16_pass(src[b], count, s_w2_ib16 + n, &lo, &hi, chk, restart_value)) { g_w2_idx_fallback[2]++; return -1; }
         n += count;
     }
     const u32 range = hi - lo + 1u;
-    if (!(hi >= lo && range <= n && range <= 65535u)) { g_w2_idx_fallback[3]++; return -1; }
+    if (!(hi >= lo && ld_vtx_range_fits(range, n) && range <= 65535u)) { g_w2_idx_fallback[3]++; return -1; }
     if (!reserve_refs(range)) return -1;
     const u32 base_index = rsx_dsp_vertex_data_base_index(&g.rsx);
     if (g_w2_idx_verify) {   /* today's decode, compared; its occurrence map stays (equal to the staging copy - lo) */
+        dc.n_source_refs = n; w2_idx_fill();
         const int r = ld_collect_index_range_old();
         const u32* occ = dc.ref_remap.occurrence_to_unique;
         int bad = r != 1 || dc.n_source_refs != n || dc.n_refs != range || dc.n_cuts != 0 || dc.refs[0].vertex_id != lo;
@@ -20746,7 +20850,7 @@ static int ld_collect_index_range_old(void)
     }
     if (!n) { dc.n_refs = 0; return 0; }
     const u32 range = hi - lo + 1u;
-    if (hi >= lo && range <= n && reserve_refs(range)) {
+    if (hi >= lo && ld_vtx_range_fits(range, n) && reserve_refs(range)) {
         if (ld_vrun_take(lo, base_index, range)) ;   /* LD_VTX_RUN */
         else if (rsx_vertex_fast_switch())   /* LD_VTX_FAST: the same references, 4 a store */
             rsx_vertex_fill_run_refs(dc.refs, lo, base_index, range);
@@ -21601,6 +21705,7 @@ static void wf_fetch_plan_init(rsx_vertex_fetch_plan* plan, const rsx_dispatch* 
     s_wf_fp.div = plan->divider_mask; s_wf_fp.valid = 1;
     s_wf_fp_miss++;
 }
+#include "rsx_vtx_forms.h"   /* LD_VTX_FORMS: a diagnostic */
 static void fetch_batches_hoisted(
     const rsx_vertex_layout_plan* layout, int packed_payload)
 {
@@ -21755,6 +21860,7 @@ static void fetch_batches_hoisted(
     }
     LD_DP(LDP_FPLAN);
     if (packed_payload) ld_vtx_cache_probe(layout);
+    if (__builtin_expect(ld_vf_on() != 0, 0) && packed_payload && dc.n_refs) ld_vf_note(layout, run);
     for (u32 slot = 0; slot < layout->count; slot++) {
         const u32 attr = layout->attrs[slot];
         if (dc.fetch_plan.attr[attr].desc.frequency >= 2)
@@ -24460,7 +24566,7 @@ static struct {
     int kick_open, fence_owed, leave;
     u32 kick_tick; u64 kick_t0, kick_fv, a_kicks;
     u64 defer_t0, defer_fence, last_def_gt, ev_target;   /* ev_target: the highest fence s_oc_event is registered for */
-    volatile u64 sl_gt[OC_NAS];   /* OCCL=2: when a deferred slot's GET came (us), for the watchdog */
+    volatile u64 sl_q[OC_NAS], sl_gt[OC_NAS];   /* OCCL=2: when a deferred slot's GET came (us), for the watchdog */
     u64 a_def, a_def_land0, a_def_landc, a_def_late, a_def_notpend, a_aflush, a_aflush_fail, a_pass_wait_us, a_pass_waits,
         a_def_lat[6], a_def_super, a_def_now, a_def_nolist, a_def_overdue, a_def_stale, a_def_stale0, a_def_other,
         a_pass_cap, a_pass_left, a_pass_stale, a_get_stale_seg, a_def_gov, a_gov_susp,
@@ -25293,6 +25399,7 @@ static int ld_oc_get_true(u32 idx, u32 off, u32 rea, u32* val, int reget)
     s->pred = 4; s->rea = rea;
     s_oc.sl_rea[idx] = rea;
     s_oc.sl_gt[idx] = gt;
+    s_oc.sl_q[idx] = s->q_last;
     s_oc.sl_seq[idx] = (u32)s->seq;
     s_oc.sl_wv[idx] = 0xFFFFFFFFu;
     s->tok = ld_oc_tok_new(idx, 4u);   /* published after the time and EA (finding 6) */
@@ -25658,7 +25765,7 @@ static int ld_flush_async(void)
      * the stream, and its resolve covers their query parts: both must reach the GPU after them (the next full
      * flush submits them all, in order). The GETs deferred meanwhile are answered at that flush or by the
      * watchdog (0xFFFF, visible). */
-    if (s_fd.n) { InterlockedIncrement64(&s_fd_async_held); return 0; }
+    if (s_fd.n && !ld_fd_ready()) { InterlockedIncrement64(&s_fd_async_held); return 0; }   /* (v01.08: ready: with this list, below) */
     if (!ld_oc_own_list()) { s_oc.a_aflush_fail++; return 0; }
     const int pr = s_async_ci;
     if (s_oc_alloc_used[pr] >= OC_NALLOC) { s_oc.a_aflush_fail++; return 0; }
@@ -25668,6 +25775,7 @@ static int ld_flush_async(void)
     s_oc_alloc[pr][s_oc_alloc_used[pr]] = a;
     ld_vx_join();
     ld_oc_flush_hook(0);   /* the open query part ends, the list's queries are resolved into the readback */
+    const u32 n_dd = ld_fd_resolve(LD_FLUSH_DEFER_FULL);   /* LD_FD_EARLY: the parked lists get their pipelines and draws (nothing to wait for) */
     ld_gt_end(g.fence_value + 1u);   /* LD_GPU_TIME */
     const HRESULT hr = LD_CL0(Close);
     if (FAILED(hr)) {
@@ -25677,10 +25785,19 @@ static int ld_flush_async(void)
     }
     ld_oc_stress_gpu();   /* OCCL_STRESS_GPU_MS: this list waits for the helper */
     ID3D12CommandList* const eg = ld_eg_take(g.fence_value + 1u);   /* GOWA_EDGE_GPU: EDGE's lighting pass first */
-    ID3D12CommandList* lists[] = {eg ? eg : (ID3D12CommandList*)g.list, (ID3D12CommandList*)g.list};
-    ld_q_exec(g.queue, eg ? 2u : 1u, lists);   /* LD_SPLIT: on the recorder, in order */
+    if (n_dd) {   /* as in ld_flush: in the order they were drawn */
+        if (eg) ld_q_exec(g.queue, 1, &eg);
+        ID3D12CommandList** fl = ld_fd_lists();
+        fl[n_dd] = (ID3D12CommandList*)g.list;
+        ld_q_exec(g.queue, n_dd + 1u, fl);
+        s_fd_early++;
+    } else {
+        ID3D12CommandList* lists[] = {eg ? eg : (ID3D12CommandList*)g.list, (ID3D12CommandList*)g.list};
+        ld_q_exec(g.queue, eg ? 2u : 1u, lists);   /* LD_SPLIT: on the recorder, in order */
+    }
     const u64 v = ++g.fence_value;
     ld_q_signal(g.queue, g.fence, v);
+    if (n_dd) ld_fd_submitted(v);   /* their allocators are free once v is reached */
     if (!s_oc.fence_owed) s_oc.defer_fence = v;
     s_oc_alloc_used[pr]++;
     g.alloc = a;
@@ -25797,6 +25914,20 @@ int rsx_live_draw_occl_poll(void)
  * whatever happens to the walker's side (A/B windows, a flush from another thread, a lost device), and it claims
  * the slot (state 4 -> 5) before it writes, so it answers each deferred GET at most once and never a later use
  * (review findings 2, 3, 6). */
+/* v01.08: why a count missed its time, for the [half] lines and the 5 s report: 0 its queries are in no submitted list yet, 1 submitted and
+ * the GPU not through them, 2 the GPU is through and the walker has not read them. (The rings' heads are read as they stand: a diagnostic.) */
+static volatile LONG64 s_oc_why[4];
+static void ld_oc_late_why(u32 idx)
+{
+    const u64 q = s_oc.sl_q[idx]; int k = 0;
+    if (q < s_oc.q_resolved) {
+        k = 2;
+        const u64 done = g.fence ? g.fence->lpVtbl->GetCompletedValue(g.fence) : 0;
+        for (u64 i = s_oc.pend_r, e = s_oc.pend_w; i < e && e - i <= OC_NPEND; i++)
+            if (s_oc.pend[i % OC_NPEND].q_end > q) { k = s_oc.pend[i % OC_NPEND].fence > done ? 1 : 2; break; }
+    }
+    InterlockedIncrement64(&s_oc_why[k]);
+}
 static DWORD WINAPI ld_oc_watchdog(LPVOID arg)
 {
     (void)arg;
@@ -25831,8 +25962,8 @@ static DWORD WINAPI ld_oc_watchdog(LPVOID arg)
                 }
             }
             if (!landed) { InterlockedIncrement64(&s_oc_wd_notpend); continue; }
-            const LONG64 n = InterlockedIncrement64(&s_oc_timeouts); InterlockedIncrement64(&s_oc_wd_total);
-            InterlockedIncrement64(&s_oc_wd_total);
+            const LONG64 n = InterlockedIncrement64(&s_oc_timeouts); InterlockedIncrement64(&s_oc_wd_total);   /* v01.08: once (it was counted twice: the governor tripped at half its share) */
+            ld_oc_late_why(i);
             static volatile LONG tn;
             if (n && InterlockedIncrement(&tn) <= 30)
                 fprintf(stderr, "[occl] watchdog: slot %u still pending %.1f ms after its GET (GET frame %u, walker frame %u, "
@@ -26186,7 +26317,7 @@ static int gg2_ceil_setup(const rsx_vertex_layout_plan* layout)
     dc.refs[0].vertex_id = 0;
     dc.refs[0].base_index = rsx_dsp_vertex_data_base_index(&g.rsx);
     dc.n_refs = 1; dc.n_verts = 1; dc.n_source_refs = (u32)n;
-    dc.refs_remapped = 1; dc.w2_idx = 1; dc.w2_lo = 0; dc.n_cuts = 0;
+    dc.refs_remapped = 1; dc.w2_idx = 1; dc.w2_lo = 0; dc.w2_src = NULL; dc.n_cuts = 0;
     dc.layout = *layout;
     g_ld_draws_total++;
     return 1;
@@ -26856,10 +26987,12 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
         if (g_ldp_on > 0) g_ldp_vbytes += (long long)draw_vb_bytes;
     }
     g_w2_bv = 0;
+    if (indexed) ld_vh_iring((const u8*)g.ib_mapped + g.ib_used);
     if (indexed && dc.ib16 && dc.w2_idx && prim == PRIM_TRIANGLES && n_tri == dc.n_source_refs - dc.n_source_refs % 3u) {
         /* W2_IDX: the raw 16-bit indices as they are, drawn with BaseVertexLocation = -lo */
         u16* const ib16_dst = (u16*)((u8*)g.ib_mapped + g.ib_used);
-        gg2_icopy(ib16_dst, s_w2_ib16, (size_t)n_tri * 2u);
+        if (dc.w2_src && !ld_dopt_verify_every() && ld_vh_index((u8*)ib16_dst, dc.w2_src, n_tri)) ;   /* LD_IDX_NOTE: by the helper */
+        else { w2_idx_fill(); gg2_icopy(ib16_dst, s_w2_ib16, (size_t)n_tri * 2u); }
         g_w2_bv = -(INT)dc.w2_lo;
         const int ve = ld_dopt_verify_every();
         if (ve && ((g_ld_ib16_draws + 1) % ve) == 0 && ld_ib16v_room(n_tri)) {   /* DRAWOPT_VERIFY: against the old 32-bit indices */
@@ -32040,6 +32173,17 @@ static int ld_gpu_pdh_open(PDH_HQUERY* q, PDH_HCOUNTER* c)
     return 0;
 }
 
+/* LD_PERF_HALF: the hidden-object answers of the half second: deferred, late (and why: ld_oc_late_why), not deferred while the governor held */
+static const char* ld_oc_half(void)
+{
+    static char t[200]; static u64 d0, g0, f0; static LONG64 h0; static LONG64 w0, y0[3];
+    const u64 d = s_oc.def_total, gv = s_oc.a_def_gov; const LONG64 w = s_oc_wd_total, y[3] = { s_oc_why[0], s_oc_why[1], s_oc_why[2] };
+    snprintf(t, sizeof t, " | answers %llu late %lld (unsent %lld, gpu %lld, unread %lld) held %llu parked early %llu kept %lld", (unsigned long long)(d - d0), (long long)(w - w0), (long long)(y[0] - y0[0]),
+             (long long)(y[1] - y0[1]), (long long)(y[2] - y0[2]), (unsigned long long)(gv >= g0 ? gv - g0 : gv),
+             (unsigned long long)(s_fd_early - f0), (long long)(s_fd_async_held - h0));
+    f0 = s_fd_early; h0 = s_fd_async_held; d0 = d; w0 = w; g0 = gv; for (int k = 0; k < 3; k++) y0[k] = y[k];
+    return t;
+}
 static void ld_perf_overlay(ID3D12Resource* bb)
 {
     /* s_ld_perf_on: measured (and the [perf] lines written); s_ld_perf_draw: also drawn. The in-game menu's
@@ -32138,6 +32282,11 @@ static void ld_perf_overlay(ID3D12Resource* bb)
         if (spu_pct > 100.0) spu_pct = 100.0;
         if (rsx_pct > 100.0) rsx_pct = 100.0;
         last_spu = sb; last_rsx = rb; last_hold = hb;
+        { static int all = -1; static long long d0, v0;   /* LD_PERF_HALF=1: every half second, with the draws and vertices a frame (scripts/ps5/flight-report.py) */
+          if (all < 0) { const char* e = getenv("LD_PERF_HALF"); all = e && *e && *e != '0'; }
+          const long long d1 = g_ld_draws_total, v1 = g_ld_vtx_total;
+          if (all) fprintf(stderr, "[half] f %u fps %.1f ms %.2f gpu %.0f spu %.0f rsx %.0f draws %.0f vtx %.0f%s%c", g_ld_frames, fps, ms, gpu, spu_pct, rsx_pct, (double)(d1 - d0) / (fps * dt + 1e-6), (double)(v1 - v0) / (fps * dt + 1e-6), all ? ld_oc_half() : "", 10);
+          d0 = d1; v0 = v1; }
         { static unsigned k = 0;    /* the same figures in the log, every 5 s (LD_PERF_LOG=0: not) */
           ld_gp_collect();
           if (++k % 10 == 0 && s_ld_perf_log != 0) {
@@ -32297,7 +32446,7 @@ static void ld_perf_overlay(ID3D12Resource* bb)
                 /* LD_NULL_DRAW_AB=1: draws translated and not translated in
                  * turns, one window each (sink_end_impl). */
                 { static int nab = -1;
-                  if (nab < 0) nab = getenv("LD_NULL_DRAW_AB") ? 1 : 0;
+                  if (nab < 0) { const char* e = getenv("LD_NULL_DRAW_AB"); nab = e ? 1 : 0; if (e && *e == '2') { nab = 0; g_ld_null_draw_on = 1; } }   /* 2: no draw at all, from the first window on */
                   if (nab) { fprintf(stderr, "[draws] per 5s: nulldraw window %s%c", g_ld_null_draw_on ? "ON" : "OFF", 10);
                              g_ld_null_draw_on = !g_ld_null_draw_on; s_reuse.valid = 0; } }
                 if (ld_ww_ab()) { fprintf(stderr, "[draws] per 5s: wwevery window %s%c", g_ld_ww_every_on ? "ON" : "OFF", 10);
@@ -32440,7 +32589,7 @@ static void ld_perf_overlay(ID3D12Resource* bb)
                       ld = g_w2_idx_draws; li = g_w2_idx_indices; for (int k = 0; k < 4; k++) lf[k] = g_w2_idx_fallback[k];
                       lc = g_w2_idx_vchecks; lb = g_w2_idx_vbad; lm = g_w2_idx_mat;
                   }
-                  ld_vtx_late_report();   /* [vtx-skip], [vtx-run] */
+                  ld_vtx_late_report(); ld_vf_report(); fr_merge_report();   /* [vtx-skip], [vtx-run] */
                   if (g_w2_noread_all) { static long long ln; fprintf(stderr, "[w2] noread-all per 5s: %lld draws given zeros%c", g_w2_noread_draws - ln, 10); ln = g_w2_noread_draws; }
                   if (g_w2_ab) {
                       if (g_w2_occl_narms) fprintf(stderr, "[draws] per 5s: w2 window %s arm=%d%c", g_w2_on ? "ON" : "OFF", g_w2_occl_arm, 10);

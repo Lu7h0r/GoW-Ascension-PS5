@@ -31,6 +31,12 @@
  * MEASURED on a PC only (the title's own code on a made-up stream of 30 packets, 112 words a draw; draws stubbed): 2,500
  * draws 1.77 ms -> 0.82 ms, with W2_FRUN=0 as before. The label releases taken here too: 0.03 ms, left out.
  *
+ * W2_MERGE (v01.08; default on; the lab's "sw merge 0|1"): the light and shadow passes send their screen tiles as triangles in the FIFO itself,
+ * each with a BEGIN_END of its own (chapter 22's opening: 400-520 draws of one triangle a frame), and between two of them only registers
+ * written with the value they already have. Two groups of whole triangles (or quads) with no change in between are one group: the RSX draws
+ * the same primitives in the same order. So at an END the packets behind it are looked at (fr_merge), up to the next group's first inline word,
+ * and if nothing in them changes anything the walk goes on there: no END, no BEGIN. =0: a draw for each, as before.
+ *
  * W2_FRUN=0: off. W2_FRUN=2: the check (rsx_live_draw_fifo_check below). W2_FRUN_STATS=1: the [frun] line every 5 s.
  */
 
@@ -204,6 +210,51 @@ static inline __attribute__((always_inline)) void fr_prog(const fr_file* f, u32 
     }
 }
 
+/* W2_MERGE: the group at hand ends with the packet at off (BEGIN_END 0). Returns the offset of the next group's first INLINE_ARRAY packet when
+ * the packets up to there change nothing, and how many they are (*n, this one included), or 0. lim: as in the loop below. */
+volatile int g_w2_merge = -1;
+static struct __attribute__((aligned(64))) { long long merged, looked, differ, form; } s_frm __attribute__((used));
+#define FR_MERGE_LOOK 12u
+static __attribute__((noinline)) u32 fr_merge(const rsx_dispatch* r, const u8* base, u32 off, u32 lim, u32 room, u32* n)
+{
+    if (g_w2_merge < 0) { const char* e = getenv("W2_MERGE"); g_w2_merge = !(e && *e == '0'); }
+    if (!g_w2_merge || dc.n_arr || dc.n_idx || dc.n_packets || !r->in_begin_end || r->inline_len > RSX_DSP_INLINE_MAX_BYTES - 8192u) return 0;
+    const u32 prim = r->current_primitive, per = prim == 5u ? 3u : prim == 8u ? 4u : 0u;   /* TRIANGLES, QUADS */
+    if (!per) return 0;
+    s_frm.looked++;
+    u32 o = off + 8u, k = 1;
+    for (; k < FR_MERGE_LOOK && k + 1u < room; k++) {
+        if (o + 8u > lim) return 0;
+        const u32 w = fr_be32(base + o), count = (w >> 18) & 0x7FFu, mi = (w >> 2) & 0x7FFu, ni = w & 0x40000000u;
+        if ((w & 0xA003E003u) || !count) { s_frm.form++; return 0; }
+        const u32 next = o + 4u + count * 4u;
+        const u8* const p = base + o + 4u;
+        if (next + 4u > lim) return 0;
+        if (mi == 0x1808u >> 2) {
+            if (count != 1u || fr_be32(p) != prim) { s_frm.form++; return 0; }
+            const u32 d = fr_be32(base + next), dn = (d >> 18) & 0x7FFu;   /* the inline words behind it */
+            if ((d & 0xE003FFFFu) != 0x40001818u || !dn || next + 4u + dn * 4u > lim) { s_frm.form++; return 0; }
+            u32 at[RSX_DSP_NUM_VERTEX_ATTR];
+            const u32 stride = rsx_vertex_inline_layout(r, at);
+            if (!stride || r->inline_len % (stride * per)) { s_frm.form++; return 0; }   /* a group with a rest: the RSX drops it */
+            *n = k + 1u;
+            s_frm.merged++;
+            return next;
+        }
+        if ((ni ? 1u : count) > s_frt.m[mi].run || (mi < (0x1C00u >> 2) && mi + count > (0x1A00u >> 2))) { s_frm.form++; return 0; }   /* not only stored; the texture offsets' notes */
+        for (u32 i = 0; i < count; i++) if (r->regs[mi + (ni ? 0u : i)] != fr_be32(p + i * 4u)) { s_frm.differ++; return 0; }
+        o = next;
+    }
+    return 0;
+}
+static void fr_merge_report(void)   /* W2_MERGE_STATS=1: a line every 5 s */
+{
+    static int on = -1; static long long l[4];
+    if (on < 0) { const char* e = getenv("W2_MERGE_STATS"); on = e && *e && *e != '0'; }
+    if (on) fprintf(stderr, "[merge] per 5s (W2_MERGE=%d): inline groups looked behind %lld, joined with the next %lld; a register changes %lld, something else between %lld%c", g_w2_merge,
+                    s_frm.looked - l[0], s_frm.merged - l[1], s_frm.differ - l[2], s_frm.form - l[3], 10);
+    l[0] = s_frm.looked; l[1] = s_frm.merged; l[2] = s_frm.differ; l[3] = s_frm.form;
+}
 /* The loop. check: W2_FRUN=2's run on the copy: it ends before the first word that would call anything. Returns the
  * budget left (one unit a packet). f->at holds the walk's position on entry and on return.
  * In registers: off (the offset in the IO page of the packet at hand) and ti (the trace index, one a header). The
@@ -285,6 +336,14 @@ static inline __attribute__((always_inline)) int fr_walk(const fr_file* f, const
             case FRC_CALL: call:
                 if (count != 1u && !fr_run_ok(ni, mi << 2, count)) { why = FRX_FORM; goto out; }   /* one word: its class says so */
                 if (check) { why = FRX_CALL; goto out; }
+                if (mi == 0x1808u >> 2 && count == 1u && f->r->inline_len && !fr_be32(p)) {   /* W2_MERGE */
+                    u32 n; const u32 to = fr_merge(f->r, base, off, lim, te - ti, &n);
+                    if (to) {
+                        for (u32 o = off, k = 0; k < n; k++, o += 4u + ((fr_be32(base + o) >> 18) & 0x7FFu) * 4u) { tr_off[(ti + k) & 63u] = io0 + o; tr_w[(ti + k) & 63u] = fr_be32(base + o); }
+                        ti += n; off = to;
+                        continue;
+                    }
+                }
                 FR_CALL(mea);
                 rsx_live_draw_method_run(mi << 2, ni ? 0u : 4u, ea0 + off + 4u, count);
                 s_frs.calls++;

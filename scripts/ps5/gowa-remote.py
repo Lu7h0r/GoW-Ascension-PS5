@@ -3,6 +3,7 @@
     py -3 scripts/ps5/gowa-remote.py status                  the running app (the agent) and the game's lab
     py -3 scripts/ps5/gowa-remote.py launch | kill | restart  start / close / close and start the title
     py -3 scripts/ps5/gowa-remote.py env                     /data/GOWA/env.txt as it is
+    py -3 scripts/ps5/gowa-remote.py restore                 env.txt as it was before a bench that was stopped in the middle
     py -3 scripts/ps5/gowa-remote.py env NAME=VALUE ...      set these lines (others kept); NAME= removes one
     py -3 scripts/ps5/gowa-remote.py bench [--seconds 60] [--env NAME=VALUE ...] [--name tag] [--profile]
                                            [--lab "command" ...]
@@ -38,6 +39,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 AGENT_ELF = os.path.join(ROOT, "ps5", "remote-ps5vkctl.elf")
 ENV_PATH = "/data/GOWA/env.txt"
+ENV_KEPT = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "logs", "ps5", "env-normal.txt")
 
 
 def agent(cmd, timeout=200):
@@ -141,7 +143,10 @@ def bench(args):
     ensure_agent()
     original = env_read()
     if "PAD_SCRIPT=" in original:   # 2026-12-26: a test stopped in the middle left its lines there
-        sys.exit("env.txt on the console still holds a test's lines (PAD_SCRIPT): restore it first")
+        sys.exit("env.txt on the console still holds a test's lines (PAD_SCRIPT): restore it first (gowa-remote.py restore)")
+    os.makedirs(os.path.dirname(ENV_KEPT), exist_ok=True)
+    with open(ENV_KEPT, "w", encoding="utf-8", newline="") as f:   # for "restore", should this run be stopped in the middle
+        f.write(original)
     presses = ",".join(f"{t}:0x4000" for t in range(args.press_from, args.press_to + 1, args.press_every))[:4000]
     extra = list(args.env or [])
     # PS3_PAD_NO_HOST=1: port 0 is a virtual pad, the real controller left out. With the DualSense asleep (the PS5 turns
@@ -254,6 +259,14 @@ def main():
         print("agent:", ensure_agent())
         print("app:", agent("status"))
         print("lab:", "up" if lab_up() else "down")
+        if "PAD_SCRIPT=" in env_read():
+            print("env.txt: STILL HOLDS A TEST'S LINES (a test is starting right now, or one was stopped in the middle: restore)")
+    elif args.cmd == "restore":
+        kept = open(ENV_KEPT, encoding="utf-8", newline="").read()
+        if "PAD_SCRIPT=" in kept:
+            sys.exit("the kept copy is a test's as well: " + ENV_KEPT)
+        env_write(kept)
+        print(env_read())
     elif args.cmd in ("launch", "kill", "restart"):
         ensure_agent()
         print(agent(f"{args.cmd} {TITLE}"))

@@ -72,6 +72,42 @@ static __attribute__((noinline)) void edge_idx_dcb0(spu_context* ctx)
 }
 #define jobmod_7868e9b847d1_e6D98_spu_func_0000DCB0 edge_idx_dcb0
 #endif
+/* v01.08, LD_IDX_NOTE (rsx_live_draw.c): the culled index list is about to go out (0xC340's transfer): the renderer is told its range here,
+ * where the list is at hand. One line in edge_rgn_gen.h, before that transfer (tools/spu_region.py --insert puts it there). */
+#ifndef RGN_TEST
+#include "ps3emu/ld_idx_note.h"
+extern ld_idx_note g_ld_idx_note[LD_IDX_NOTES] __attribute__((weak));
+extern volatile int g_ld_idx_note_on __attribute__((weak));
+__attribute__((target("avx2"))) static __attribute__((noinline)) void edge_idx_out(const uint8_t* ls, uint32_t lsa, uint32_t ea, uint32_t n)
+{
+    if (!&g_ld_idx_note_on || g_ld_idx_note_on <= 0 || !n || n > 16384u) return;
+    lsa &= 0x3FFFFu;
+    if (lsa + 2u * n > 0x40000u) return;
+    const uint8_t* const p = ls + lsa;
+    const __m256i sw = _mm256_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14, 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
+    uint32_t i = 0, mn = 0xFFFFu, mx = 0;
+    if (n >= 16u) {
+        __m256i a = _mm256_set1_epi16(-1), b = _mm256_setzero_si256();
+        for (; i + 16u <= n; i += 16u) {
+            const __m256i v = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(p + 2u * i)), sw);
+            a = _mm256_min_epu16(a, v); b = _mm256_max_epu16(b, v);
+        }
+        const __m128i a2 = _mm_min_epu16(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
+        const __m128i b2 = _mm_max_epu16(_mm256_castsi256_si128(b), _mm256_extracti128_si256(b, 1));
+        mn = (uint32_t)_mm_extract_epi16(_mm_minpos_epu16(a2), 0);
+        mx = 0xFFFFu - (uint32_t)_mm_extract_epi16(_mm_minpos_epu16(_mm_xor_si128(b2, _mm_set1_epi16(-1))), 0);
+    }
+    for (; i < n; i++) { const uint32_t e = ((uint32_t)p[2u * i] << 8) | p[2u * i + 1u]; if (e < mn) mn = e; if (e > mx) mx = e; }
+    ld_idx_note* const t = &g_ld_idx_note[LD_IDX_NOTE_AT(ea)];
+    __atomic_store_n(&t->ea, 0u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    t->n = n; t->range = mx << 16 | mn; t->when = (uint32_t)(__rdtsc() >> 10);
+    __atomic_store_n(&t->ea, ea, __ATOMIC_RELEASE);
+}
+#define EDGE_IDX_OUT(l, lsa, ea, n) edge_idx_out(l, lsa, ea, n)
+#else
+#define EDGE_IDX_OUT(l, lsa, ea, n) ((void)0)
+#endif
 #include "edge_rgn_gen.h"
 #undef jobmod_7868e9b847d1_e6D98_spu_func_0000DCB0
 #if EDGE_NATIVE_CHECK

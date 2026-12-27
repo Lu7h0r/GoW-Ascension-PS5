@@ -155,10 +155,10 @@ static int ld_vtx_convert(void)
 /* ---- GOWA_EDGE_GPU_SKIP ---- */
 #define LD_VL_SLOTS ((1u << 5) | (1u << 8) | (1u << 14) | (1u << 15))
 #define LD_VL_POISON 0xFFC0DEADu
-/* LD_VTX_HELP: any other draw whose conversion cannot fail waits too, for the helper. */
+/* LD_VTX_HELP: any other draw whose conversion cannot fail waits too, for the helper (LD_VTX_LIST: also one with a list). */
 static __attribute__((noinline)) int ld_vh_defer(const rsx_vertex_layout_plan* L)
 {
-    if (!s_vr.on || !L->stride || L->stride > 256u || !ld_vh_on()) return 0;
+    if (!L->stride || L->stride > 256u || !ld_vh_on() || (!s_vr.on && !ld_vh_list_ok())) return 0;
     const rsx_vertex_fetch_plan* fp = &dc.fetch_plan;
     if (!s_wk_init) wk_setup();
     if (s_wk_diag || dc.raw || dc.vx_pending || fp->inline_data || g_ld_edge_wait || s_gg_ceil_now || g_w2_noread_all || s_vr.chk ||
@@ -214,7 +214,7 @@ static __attribute__((noinline)) int ld_vp_defer_ok(void)
 }
 static inline int ld_vl_defer(const rsx_vertex_layout_plan* L)
 {
-    if (L->count == 1) return s_vr.on && L->stride == 16u && ld_vp_defer_ok();   /* LD_VTX_POS */
+    if (L->count == 1) return s_vr.on ? L->stride == 16u && ld_vp_defer_ok() : ld_vh_defer(L);   /* LD_VTX_POS; LD_VTX_LIST */
     const rsx_dsp_vertex_attr* a0 = &dc.fetch_plan.attr[0].desc;
     if (a0->stride != 54 || a0->type != RSX_VTX_TYPE_FLOAT || a0->size != 3) return ld_vh_defer(L);   /* most draws */
     return ld_vl_defer_ok(L);
@@ -240,6 +240,20 @@ static __attribute__((noinline, cold)) void ld_vp_compare(u8* dst, u64 bytes)
     if (rsx_vertex_fetch_many(&dc.fetch_plan, dc.refs, dc.n_refs, s_vlc.buf) && !memcmp(dst, s_vlc.buf, (size_t)bytes)) return;
     if (++s_vp.bad <= 12) fprintf(stderr, "[vtx-pos] MISMATCH %lld frame %u: %u vertices from %u, base %u%c", s_vp.bad, g_ld_frames, dc.n_refs, s_vr.v0, s_vr.base, 10);
     memcpy(dst, s_vlc.buf, (size_t)bytes);
+}
+/* LD_VTX_LIST=2: the helper's list in the ring against the draw thread's own conversion. */
+static __attribute__((noinline, cold)) void ld_vlist_compare(const rsx_vertex_layout_plan* L, u32 skip)
+{
+    ld_vh_join();
+    s_vh.lchk++;
+    if (!ld_vtx_convert()) return;
+    u8* const ring = g.vb_mapped + g.vb_used;
+    u32 bad = 0;
+    for (u32 v = 0; v < dc.n_refs; v++)
+        for (u32 s = 0; s < L->count; s++)
+            if (!((skip >> s) & 1u) && memcmp(ring + (size_t)v * L->stride + s * 16u, dc.compact_verts + (size_t)v * L->stride + s * 16u, 16) && !bad++ && s_vh.lbad < 12)
+                fprintf(stderr, "[vtx-list] MISMATCH frame %u: vertex %u of %u, slot %u of %u (left out 0x%X)%c", g_ld_frames, v, dc.n_refs, s, L->count, skip, 10);
+    if (bad) { s_vh.lbad++; memcpy(ring, dc.compact_verts, (size_t)dc.n_refs * L->stride); }
 }
 static int ld_vl_upload(const rsx_vertex_layout_plan* L, u64 bytes)
 {
@@ -287,6 +301,7 @@ static int ld_vl_upload(const rsx_vertex_layout_plan* L, u64 bytes)
     dc.fetch_plan.skip = skip;
     if (!s_vl.chk && bytes == (u64)dc.n_refs * L->stride && ld_vh_take(2u, L->stride, g.vb_mapped + g.vb_used, 0)) {   /* LD_VTX_HELP */
         dc.fetch_plan.skip = 0;
+        if (__builtin_expect(g_ld_vtx_list == 2 && !s_vr.on, 0)) ld_vlist_compare(L, skip);
         if (g_ldp_on > 0) { g_ldp_vverts += dc.n_refs; g_ldp_vbytes += (long long)bytes; }
         s_vl.skipped = skip;
         s_vl.bytes = (u32)bytes;

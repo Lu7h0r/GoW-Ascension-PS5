@@ -401,6 +401,27 @@ static inline int zp_spin(ZpThr* T, LONG seen)
     return 0;
 }
 
+/* v01.08: something else a worker without a lane may do before it sleeps (rsx_vtx_help.h LD_VTX_IDLE: the draws' vertices). 1: did
+ * a piece (some microseconds); 0: nothing at the moment, look again; -1: nothing to expect. NULL: nobody asked. */
+int (*volatile g_zp_idle_work)(unsigned me, int enter) = NULL;
+/* 1: the thread's word has changed (as zp_spin); 0: nothing to do any more, or us microseconds are over (us 0: no limit) */
+static int zp_idle_work(ZpThr* T, LONG seen, unsigned us, int* over)
+{
+    int (*const f)(unsigned, int) = g_zp_idle_work;
+    if (!f || f(T->idx, 1) < 0) return 0;
+    const unsigned long long t0 = ps3_qpc_us();
+    int hit = 0;
+    for (;;) {
+        if (__atomic_load_n(&T->word, __ATOMIC_ACQUIRE) != seen) { hit = 1; break; }
+        const int r = f(T->idx, 0);
+        if (r < 0) break;
+        if (us && ps3_qpc_us() - t0 >= us) { if (over) *over = 1; break; }
+        if (!r) for (int i = 0; i < 24; i++) YieldProcessor();
+    }
+    f(T->idx, -1);
+    return hit;
+}
+
 static DWORD WINAPI zp_worker(LPVOID p)
 {
     ZpThr* T = (ZpThr*)p;
@@ -468,8 +489,10 @@ static DWORD WINAPI zp_worker(LPVOID p)
             const unsigned us = zp_leader_wait_us(si, &is_due);
             T->idle = 1;
             ReleaseSRWLockExclusive(&si->lock);
-            int why = ZPW_KICK;
-            if (zp_spin(T, seen)) __atomic_add_fetch(&s_zs_spin_hit, 1, __ATOMIC_RELAXED);
+            int why = ZPW_KICK, over = 0;
+            if (zp_idle_work(T, seen, us, &over)) ;
+            else if (over) why = is_due ? ZPW_DUE : ZPW_SAFE;
+            else if (zp_spin(T, seen)) __atomic_add_fetch(&s_zs_spin_hit, 1, __ATOMIC_RELAXED);
             else {
                 __atomic_store_n(&T->in_wait, 1, __ATOMIC_SEQ_CST);
                 if (__atomic_load_n(&T->word, __ATOMIC_SEQ_CST) == seen && !__atomic_load_n(&si->stopping, __ATOMIC_RELAXED)) {
@@ -502,7 +525,8 @@ static DWORD WINAPI zp_worker(LPVOID p)
         const LONG seen = T->word;
         T->idle = 1;
         ReleaseSRWLockExclusive(&si->lock);
-        if (zp_spin(T, seen)) __atomic_add_fetch(&s_zs_spin_hit, 1, __ATOMIC_RELAXED);
+        if (zp_idle_work(T, seen, 0, NULL)) ;
+        else if (zp_spin(T, seen)) __atomic_add_fetch(&s_zs_spin_hit, 1, __ATOMIC_RELAXED);
         else if (__atomic_load_n(&T->word, __ATOMIC_ACQUIRE) == seen) {
             __atomic_add_fetch(&s_zs_sleep_n, 1, __ATOMIC_RELAXED);
             LONG cmp = seen;

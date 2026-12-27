@@ -1524,6 +1524,7 @@ def main():
     ap.add_argument('--icall', action='append', default=[]); ap.add_argument('--idirect', action='append', default=[])
     ap.add_argument('--entry', action='append', default=[]); ap.add_argument('--hand', action='append', default=[]); ap.add_argument('--step', action='append', default=[])
     ap.add_argument('--lanes', action='store_true'); ap.add_argument('--batch', action='store_true')
+    ap.add_argument('--insert', action='append', default=[])   # with_inserts() below
     o = ap.parse_args()
     ls = open(o.state, 'rb').read()[2048:2048 + 262144]; roots = [int(x, 16) for x in o.root.split(',')]; root = roots[0]
     args_ = {int(x) for x in o.args.split(',')} if o.args else None; left = int(o.left, 16).to_bytes(4, 'big') * 4
@@ -1701,4 +1702,24 @@ def main():
         print('passes', n, file=sys.stderr)
 
 
-if __name__ == '__main__': main()
+def with_inserts():
+    """--insert <function>:<callee>=<C statement>: the statement on a line of its own before that function's one call of that callee
+    (LD_IDX_NOTE in edge_rgn_gen.h). Its names are those of the generated code: gone or twice there is an error."""
+    ins = [sys.argv[i + 1] for i, a in enumerate(sys.argv[:-1]) if a == '--insert']
+    if not ins: return main()
+    import contextlib, io, re
+    with contextlib.redirect_stdout(io.StringIO()) as b: main()
+    t = b.getvalue()
+    for x in ins:
+        where, text = x.split('=', 1); fn, callee = (int(q, 16) for q in where.split(':'))
+        m = re.search(r'^static [^\n;]*\b%s_%05X\([^\n;]*\)\n\{\n.*?^\}' % (re.escape(sys.argv[3]), fn), t, re.M | re.S)
+        call = '    %s_%05X(ctx,' % (sys.argv[3], callee)
+        if not m or m[0].count(call) != 1: raise SystemExit('--insert %s: %s' % (where, 'no such function' if not m else '%d calls' % m[0].count(call)))
+        new = m[0].replace(call, '    ' + text.replace(',', ', ') + '\n' + call)
+        for v in set(re.findall(r'\br\d+(?:_\d+)?\b', text)):
+            if not re.search(r'\b%s\b' % v, m[0]): raise SystemExit('--insert %s: no %s there' % (where, v))
+        t = t[:m.start()] + new + t[m.end():]
+    sys.stdout.write(t)
+
+
+if __name__ == '__main__': with_inserts()

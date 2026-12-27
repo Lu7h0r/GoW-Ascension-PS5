@@ -20,6 +20,7 @@ REGIONS = {   # header: (module, spu_region.py's arguments; @JT: the table of 99
         "--direct A880=3,4,86,87,92 --direct 73E0=3,4,5,6,7,8,9,10,11,12,13,14 --direct F538=3,4,5,6,81,84,86,89 --direct BBC8=3,4 "
         "--direct D618=3,4,5,6,7 --direct DCB0=3,4 --direct CC98=3,4,5,6,7 --direct 9A60=3,4,5,6,7 --idirect 4554,4594,461C,467C,4A4C,4F7C,53A4=3,4,5,6 "
         "--idirect 887C,8844,86B4,993C,98EC,984C,9974,98B4,B00C=3,4 --idirect D1E0=3,4,5,6 --idirect 5D8C=3,4,5,6,7,8,9,10,79 --idirect D124=3,4 "
+        "--insert C340:AF38=EDGE_IDX_OUT(ls,r3_1,r83,spu_xw(r4)); "   # LD_IDX_NOTE (edge_rgn.h)
         "--idirect DBF4=3,4,5,6,7 --test-putback --tail 8694=B028 --entry 51D0=edge_gpu_nt_51d0 --entry 9080=edge_gpu_nt_9080"),
     "gj_ops_gen.h": ("jobmod_759dedc8269b_e9DA8", "5BA0,5C08,6300,60A8,5DB8,5ED8,63F8,6628,6DC0,7000,AC80,AE90,5AC0,7540,7840,96B0,9838,9AD8,C948,BB00,"
         "BE20,BBE0,BCD8,C560,B240,9F80,4980,DBD8,7F18,6B18,CE28,7240 gj --lqa --consts DF00-E850 --args 3,4 --left 3F800000 --batch --out ''"),
