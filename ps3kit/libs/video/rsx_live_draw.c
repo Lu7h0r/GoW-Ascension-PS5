@@ -243,6 +243,7 @@ static int s_fsr3_game_frame;   /* set by the caller of ld_present: 1 = a game f
 static int ld_menu_enabled(void);                 /* LD_INGAME_MENU (default 1) */
 static int ld_menu_present(u32 bbi, u32 dw, u32 dh, int draw);
 static void ld_menu_after_present(void);
+static int s_ld_bright_v = -1;                    /* LD_BRIGHTNESS: -1 not read yet, 0..100 */
 static int s_ld_vibrance_v = -1;                  /* LD_VIBRANCE: -1 not read yet, 0..100 */
 static int s_ld_aniso_v = -1;                     /* PS3_ANISO / LD_ANISO: -1 not read yet, 0 (the game's) or 2..16 */
 static int s_ld_perf_on = -1, s_ld_perf_draw = 1; /* LD_PERF_OVERLAY: measured (and logged) / drawn */
@@ -30967,6 +30968,18 @@ static int ld_vibrance(void)
     return s_ld_vibrance_v;
 }
 
+/* LD_BRIGHTNESS=<0..100> (0, off, when unset): a gamma lift in the same final
+ * pass. Black and white stay put; the dark tones rise, up to gamma 1.5 at 100. */
+static int ld_brightness(void)
+{
+    if (s_ld_bright_v < 0) {   /* at file level: the in-game menu changes it */
+        const char* e = getenv("LD_BRIGHTNESS");
+        long x = e ? atol(e) : 0;
+        s_ld_bright_v = x < 0 ? 0 : x > 100 ? 100 : (int)x;
+    }
+    return s_ld_bright_v;
+}
+
 static ID3D12PipelineState* ld_rcas_pso(void)
 {
     if (s_pp.rcas_pso) return s_pp.rcas_pso == (ID3D12PipelineState*)(uintptr_t)1 ? NULL : s_pp.rcas_pso;
@@ -30998,6 +31011,7 @@ static ID3D12PipelineState* ld_rcas_pso(void)
         "    float sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));\n"
         "    c = saturate(lerp(lum.xxx, c, 1.0 + pp_opt.y * (1.0 - sat)));\n"
         "    c = lerp(c, c * c * (3.0 - 2.0 * c), pp_opt.z);\n"
+        "    c = pow(max(c, 1e-6), pp_opt.w);\n"
         "    return float4(c, 1.0);\n"
         "}\n";
     if (!ld_pp_init()) return NULL;
@@ -31295,7 +31309,7 @@ static int ld_pp_present(ID3D12Resource* bb, u32 bbi, ID3D12Resource* src, D3D12
     (void)easu;
     const int strength = ld_sharpen_strength(), vibrance = ld_vibrance();
 #endif
-    ID3D12PipelineState* rcas = strength > 0 || vibrance > 0 ? ld_rcas_pso() : NULL;
+    ID3D12PipelineState* rcas = strength > 0 || vibrance > 0 || ld_brightness() > 0 ? ld_rcas_pso() : NULL;
     if (rcas && ld_pp_target(LD_PP_SHARP, dw, dh, DXGI_FORMAT_R8G8B8A8_UNORM)) {
         ID3D12Resource* sharp = s_pp.t[LD_PP_SHARP].res;
         ld_pp_barrier(sharp, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -31311,9 +31325,10 @@ static int ld_pp_present(ID3D12Resource* bb, u32 bbi, ID3D12Resource* src, D3D12
         /* pp_opt.x (the second float4) is the strength; the whole block is
          * written -- an unwritten pp_opt read the ring's stale bytes, and
          * the frames where they made a huge strength flickered with noise. */
-        /* pp_opt: x sharpening, y saturation gain, z contrast (LD_VIBRANCE). */
+        /* pp_opt: x sharpening, y saturation gain, z contrast (LD_VIBRANCE), w the brightness exponent (LD_BRIGHTNESS). */
         const float c[8] = { 0.0f, 0.0f, 0.0f, 0.0f, strength > 0 ? exp2f(-(2.0f - (float)strength / 50.0f)) : 0.0f,
-                             0.8f * (float)vibrance / 100.0f, 0.25f * (float)vibrance / 100.0f, 0.0f };
+                             0.8f * (float)vibrance / 100.0f, 0.25f * (float)vibrance / 100.0f,
+                             1.0f / (1.0f + 0.5f * (float)ld_brightness() / 100.0f) };
         D3D12_GPU_VIRTUAL_ADDRESS va;
         D3D12_GPU_DESCRIPTOR_HANDLE table = {0};
         if (copied && ld_pp_room(c, 2, 1, 1, &va))
@@ -33547,7 +33562,7 @@ void rsx_live_draw_present(u32 buffer_id)
     /* LD_RES_SCALE / LD_SMAA: the frame is drawn into the (larger) buffer,
      * through SMAA when it is on, instead of copied. Its top-left canvas,
      * as below; a pass failure falls back to the copy. */
-    if (g_ld_rs > 1u || ld_smaa_enabled() || ld_sharpen_strength() > 0 || ld_vibrance() > 0 || g.bb_w != g.width || g.bb_h != g.height) {
+    if (g_ld_rs > 1u || ld_smaa_enabled() || ld_sharpen_strength() > 0 || ld_vibrance() > 0 || ld_brightness() > 0 || g.bb_w != g.width || g.bb_h != g.height) {
         ld_surface_touch(target);
         const u32 psc = ld_sc(presented_surface);
         const u32 lw = presented_surface->w < g.width ? presented_surface->w : g.width;
