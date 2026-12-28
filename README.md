@@ -22,6 +22,33 @@
 
 ---
 
+## Jarvis Edition
+
+**This is a fork of [iHaiDeeZ/GoW-Ascension-PS5](https://github.com/iHaiDeeZ/GoW-Ascension-PS5).** The PS5 port is
+iHaiDeeZ's work, built on [BilalReloaded's PC port](https://github.com/bc160201983/GoW-Ascension-Recomp). This edition,
+by Lex, adds a few changes on top of version 01.08. Everything below this section is the original README, except the
+quick menu table.
+
+<!-- TRAILER -->
+
+| Change | Why |
+|---|---|
+| **Starts on firmware 14.42** | The thread-local storage self-check failed there and closed the game. It now writes its report to the log and goes on. |
+| **Depth shader fixed** | The depth snapshot shader called `GetDimensions` on its output texture and did not compile in our build. The call is gone. |
+| **Brightness setting** | New in the quick menu, under **Image**. It lifts the dark areas and leaves black and white where they are. `LD_BRIGHTNESS=0..100`, off by default. |
+| **Credit line** | "Jarvis Edition by Lex" next to "PS5 Port by iHaiDeeZ" on the About page and the About line. |
+
+Played on one base PS5 with firmware 14.42. Not tested on other firmware versions or on a PS5 Pro.
+
+> [!TIP]
+> **No voices, or the wrong language?** Copy the whole `PS3_GAME` folder of your disc, `PARAM.SFO` included, as step 4
+> says. For Latin American Spanish we also set `PS3_SYS_LANG=3`
+> in `/data/GOWA/env.txt`.
+
+As in the original, there is no game code, no game data and no ready-made build here: you build it from your own disc.
+
+---
+
 ## Overview
 
 This is a port of the PS3 game **God of War: Ascension** to jailbroken PS5 consoles, built on
@@ -176,8 +203,8 @@ The game pauses while the menu is open. **L1 / R1** changes the page, **up / dow
 |---|---|
 | **Display** | Internal resolution (HD, 2K, 4K; after a restart), VSync, Dynamic shadows |
 | **Upscaling** | AMD FSR 3.1 (anti-aliasing), Upscaler (bilinear, FSR 1, FSR 3 frame generation 2x / 3x), Edge smoothing (SMAA) |
-| **Frame rate** | Frame rate limit (none, 30, 40, 45, 60), FPS counter |
-| **Image** | Sharpening, Colour vibrance, Anisotropic filtering |
+| **Frame rate** | Frame rate limit (none, 30, 40, 45, 60), FPS counter, Anisotropic filtering |
+| **Image** | Brightness, Colour vibrance, Sharpening |
 | **Diagnostics** | Profiler, Performance log, Hitch log |
 | **About** | Who made the port, and its version |
 
