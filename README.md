@@ -1,55 +1,67 @@
 <p align="center">
-  <img src="docs/images/banner.png" alt="Ascension for PS5, a static recompilation" width="100%">
+  <img src="docs/images/jarvis-edition.jpg" alt="God of War: Ascension, Jarvis Edition. Running natively on PS5, built from your own disc." width="100%">
 </p>
 
 <p align="center">
-  <img alt="Status: playable" src="https://img.shields.io/badge/status-playable-6c9a5a">
-  <img alt="PS5 homebrew" src="https://img.shields.io/badge/PS5-homebrew-1f5fd6">
-  <img alt="Static recompilation" src="https://img.shields.io/badge/PS3-static%20recompilation-d6a860">
-  <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/license-MIT-6c9a5a"></a>
+  <img alt="Status: playable" src="https://img.shields.io/badge/status-playable-d1451b?style=for-the-badge&labelColor=120c0c">
+  <img alt="Played on firmware 14.42" src="https://img.shields.io/badge/PS5%20firmware-14.42-d1451b?style=for-the-badge&labelColor=120c0c">
+  <img alt="Based on version 01.08" src="https://img.shields.io/badge/based%20on-v01.08-d1451b?style=for-the-badge&labelColor=120c0c">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-d1451b?style=for-the-badge&labelColor=120c0c"></a>
 </p>
 
-<h3 align="center">God of War: Ascension, recompiled for the PS5. You build it from your own disc.</h3>
+<p align="center">
+  A fork of <a href="https://github.com/iHaiDeeZ/GoW-Ascension-PS5"><b>iHaiDeeZ/GoW-Ascension-PS5</b></a>,
+  the PS5 port built on <a href="https://github.com/bc160201983/GoW-Ascension-Recomp"><b>BilalReloaded's PC port</b></a>.<br>
+  The port is their work. This edition, by Lex, adds firmware 14.42 support and a brighter picture.
+</p>
 
 <p align="center">
-  <a href="#getting-started"><b>Getting started</b></a> ·
+  <a href="#getting-started"><b>Build it</b></a> ·
+  <a href="#what-this-edition-changes">What changes</a> ·
   <a href="#how-fast-it-runs">How fast it runs</a> ·
   <a href="#quick-menu">Quick menu</a> ·
-  <a href="#trophies">Trophies</a> ·
   <a href="#faq">FAQ</a> ·
   <a href="#thanks">Thanks</a>
 </p>
 
----
-
-## Jarvis Edition
-
-**This is a fork of [iHaiDeeZ/GoW-Ascension-PS5](https://github.com/iHaiDeeZ/GoW-Ascension-PS5).** The PS5 port is
-iHaiDeeZ's work, built on [BilalReloaded's PC port](https://github.com/bc160201983/GoW-Ascension-Recomp). This edition,
-by Lex, adds a few changes on top of version 01.08. Everything below this section is the original README, except the
-quick menu table.
-
+<!-- TRAILER START -->
 <p align="center">
   <a href="https://github.com/Lu7h0r/GoW-Ascension-PS5/blob/media/trailer.mp4"><img src="https://raw.githubusercontent.com/Lu7h0r/GoW-Ascension-PS5/media/trailer-poster.jpg" alt="Watch the trailer (1:28)" width="100%"></a>
 </p>
+<!-- TRAILER END -->
 
-| Change | Why |
+<table>
+  <tr>
+    <td width="50%"><img src="https://raw.githubusercontent.com/Lu7h0r/GoW-Ascension-PS5/media/shot-1.jpg" alt="Fighting on the steps in front of a great gate"></td>
+    <td width="50%"><img src="https://raw.githubusercontent.com/Lu7h0r/GoW-Ascension-PS5/media/shot-2.jpg" alt="A giant hand changing shape against the sky"></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="https://raw.githubusercontent.com/Lu7h0r/GoW-Ascension-PS5/media/shot-3.jpg" alt="Kratos fighting a giant creature up close"></td>
+    <td width="50%"><img src="https://raw.githubusercontent.com/Lu7h0r/GoW-Ascension-PS5/media/shot-4.jpg" alt="Opening a chest in the prison"></td>
+  </tr>
+</table>
+
+<p align="center"><sub>Captured on a base PS5, firmware 14.42, with the FPS counter on.</sub></p>
+
+## What this edition changes
+
+| | |
 |---|---|
 | **Starts on firmware 14.42** | The thread-local storage self-check failed there and closed the game. It now writes its report to the log and goes on. |
-| **Depth shader fixed** | The depth snapshot shader called `GetDimensions` on its output texture and did not compile in our build. The call is gone. |
-| **Brightness setting** | New in the quick menu, under **Image**. It lifts the dark areas and leaves black and white where they are. `LD_BRIGHTNESS=0..100`, off by default. |
-| **Credit line** | "Jarvis Edition by Lex" next to "PS5 Port by iHaiDeeZ" on the About page and the About line. |
+| **Brightness setting** | New in the quick menu, under **Image**. It lifts the dark areas and leaves black and white where they are. Off by default; `LD_BRIGHTNESS=0..100` sets it too. |
+| **Depth shader fixed** | The depth snapshot shader did not compile in our build because of a `GetDimensions` call on its output texture. The call is gone. |
+| **Credits in the game** | "Jarvis Edition by Lex" next to "PS5 Port by iHaiDeeZ". |
 
 Played on one base PS5 with firmware 14.42. Not tested on other firmware versions or on a PS5 Pro.
 
 > [!TIP]
 > **No voices, or the wrong language?** Copy the whole `PS3_GAME` folder of your disc, `PARAM.SFO` included, as step 4
-> says. For Latin American Spanish we also set `PS3_SYS_LANG=3`
-> in `/data/GOWA/env.txt`.
-
-As in the original, there is no game code, no game data and no ready-made build here: you build it from your own disc.
+> of [Getting started](#getting-started) says. For Latin American Spanish we also set `PS3_SYS_LANG=3` in
+> `/data/GOWA/env.txt`.
 
 ---
+
+<p align="center"><sub>From here on, this is iHaiDeeZ's README. Only the quick menu table was updated.</sub></p>
 
 ## Overview
 
