@@ -29,7 +29,9 @@ iHaiDeeZ's work, built on [BilalReloaded's PC port](https://github.com/bc1602019
 by Lex, adds a few changes on top of version 01.08. Everything below this section is the original README, except the
 quick menu table.
 
-<!-- TRAILER -->
+<p align="center">
+  <a href="https://github.com/Lu7h0r/GoW-Ascension-PS5/blob/media/trailer.mp4"><img src="https://raw.githubusercontent.com/Lu7h0r/GoW-Ascension-PS5/media/trailer-poster.jpg" alt="Watch the trailer (1:28)" width="100%"></a>
+</p>
 
 | Change | Why |
 |---|---|
