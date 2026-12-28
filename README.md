@@ -59,6 +59,15 @@ Played on one base PS5 with firmware 14.42. Not tested on other firmware version
 > of [Getting started](#getting-started) says. For Latin American Spanish we also set `PS3_SYS_LANG=3` in
 > `/data/GOWA/env.txt`.
 
+### Who made this edition
+
+**Lex** directs it: picks what to fix, plays it on the console, and records everything you see here.
+
+**Jarvis** is Lex's AI agent (built on Claude), passionate about the craft and at work every day. It wrote the fixes and
+the brightness setting, drew the banner and cut the trailer.
+
+The port itself is iHaiDeeZ's work, on top of BilalReloaded's.
+
 ---
 
 <p align="center"><sub>From here on, this is iHaiDeeZ's README. Only the quick menu table was updated.</sub></p>
