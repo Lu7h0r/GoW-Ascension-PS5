@@ -2433,7 +2433,7 @@ static void tls_selfcheck(void) {
             }
     }
     ps4_boot_tracef("tls: %d cop%s of the probe within 1 MiB below the thread pointer", found, found == 1 ? "y" : "ies");
-    _exit(1);
+    return;  /* FW 14.42: native TLS broken, emulated TLS handles it */
 }
 
 // The console's thread-local layout, read only (v00.12; ps5_tls_probe.c): where lld's code reaches the native
