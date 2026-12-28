@@ -26,7 +26,7 @@
 
 <!-- TRAILER START -->
 <p align="center">
-  <a href="https://github.com/Lu7h0r/GoW-Ascension-PS5/blob/media/trailer.mp4"><img src="https://raw.githubusercontent.com/Lu7h0r/GoW-Ascension-PS5/media/trailer-poster.jpg" alt="Watch the trailer (1:28)" width="100%"></a>
+  <a href="https://youtu.be/pxsrzHNX42w"><img src="https://raw.githubusercontent.com/Lu7h0r/GoW-Ascension-PS5/media/trailer-poster.jpg" alt="Watch the trailer on YouTube (1:28)" width="100%"></a>
 </p>
 <!-- TRAILER END -->
 
@@ -41,7 +41,7 @@
   </tr>
 </table>
 
-<p align="center"><sub>Captured on a base PS5, firmware 14.42, with the FPS counter on.</sub></p>
+<p align="center"><sub><a href="https://youtu.be/pxsrzHNX42w">Watch the trailer in 1080p60 on YouTube</a>. Captured on a base PS5, firmware 14.42, with the FPS counter on.</sub></p>
 
 ## What this edition changes
 
