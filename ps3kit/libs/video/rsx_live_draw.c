@@ -28787,10 +28787,7 @@ static int make_depth_snapshot_pipeline(void)
         "RWTexture2D<float> depth_destination : register(u0);\n"
         "[numthreads(8, 8, 1)]\n"
         "void main(uint3 id : SV_DispatchThreadID) {\n"
-        "    uint width, height;\n"
-        "    depth_destination.GetDimensions(width, height);\n"
-        "    if (id.x < width && id.y < height)\n"
-        "        depth_destination[id.xy] = "
+        "    depth_destination[id.xy] = "
         "depth_source.Load(int3(id.xy, 0));\n"
         "}\n";
     ID3DBlob* shader = NULL;
