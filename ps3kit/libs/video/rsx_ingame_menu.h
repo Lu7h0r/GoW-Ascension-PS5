@@ -1273,7 +1273,7 @@ static void ld_menu_view_make(ld_menu_view* v, u32 bw, u32 bh)
         v->about = 1;
 #define LD_ABOUT(k, ...) do { snprintf(v->about_k[v->nabout], sizeof v->about_k[0], "%s", k); \
                               snprintf(v->about_v[v->nabout], sizeof v->about_v[0], __VA_ARGS__); v->nabout++; } while (0)
-        LD_ABOUT(ML(LD_PORT_NAME " by"), "%s", LD_PORT_AUTHOR);
+        LD_ABOUT(ML(LD_PORT_NAME " by"), "%s", LD_PORT_AUTHOR " \xC2\xB7 Jarvis Edition by " LD_EDITION_AUTHOR);
         if (ld_app_version(ver, sizeof ver)) LD_ABOUT(ML("Version"), "%s", ver);
         LD_ABOUT(ML("Console"), "%s", LD_PORT_CONSOLE);
         LD_ABOUT(ML("Based on"), "%s", "Ascension Recomp by BilalReloaded");

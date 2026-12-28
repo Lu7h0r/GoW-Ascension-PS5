@@ -31121,6 +31121,7 @@ static int ld_credit_upload(const u8* bgra, u32 w, u32 h, u32 off)
 #define LD_PORT_CONSOLE "PC"
 #endif
 #define LD_PORT_AUTHOR "iHaiDeeZ"
+#define LD_EDITION_AUTHOR "Lex"
 #if defined(PS3RECOMP_VKD3D) && !defined(_WIN32)
 #define LD_ABOUT_LINE_BUILD 1   /* the consoles: the About line on the front end unless LD_ABOUT_LINE=0 */
 #else
@@ -31156,7 +31157,7 @@ static void ld_about_line_text(char* out, size_t n)
 {
     char ver[16], vs[24] = "";
     if (ld_app_version(ver, sizeof ver)) snprintf(vs, sizeof vs, " \xC2\xB7 v%s", ver);
-    snprintf(out, n, "God of War: Ascension \xC2\xB7 " LD_PORT_NAME " by " LD_PORT_AUTHOR "%s \xC2\xB7 Hold the touch pad: About", vs);
+    snprintf(out, n, "God of War: Ascension \xC2\xB7 " LD_PORT_NAME " by " LD_PORT_AUTHOR "%s \xC2\xB7 Jarvis Edition by " LD_EDITION_AUTHOR " \xC2\xB7 Hold the touch pad: About", vs);
 }
 static int ld_menu_is_open(void);   /* rsx_ingame_menu.h */
 
