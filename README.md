@@ -45,7 +45,7 @@
 
 ## What this edition changes
 
-| | |
+| Change | What it does |
 |---|---|
 | **Starts on firmware 14.42** | The thread-local storage self-check failed there and closed the game. It now writes its report to the log and goes on. |
 | **Brightness setting** | New in the quick menu, under **Image**. It lifts the dark areas and leaves black and white where they are. Off by default; `LD_BRIGHTNESS=0..100` sets it too. |
